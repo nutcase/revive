@@ -23,13 +23,19 @@ impl Cartridge {
         let variants_states = self.snapshot_variant_mapper_states();
         let expansion_states = self.snapshot_expansion_mapper_states();
 
+        // Preserve the original CHR RAM prefix for older saves and include
+        // any additional writable pattern storage (e.g. UxROM).
+        let mut chr_ram = self.chr_ram.clone();
+        if self.chr_rom_is_ram {
+            chr_ram.extend_from_slice(&self.chr_rom);
+        }
         CartridgeState {
             mapper: self.mapper,
             mirroring: self.mirroring,
             prg_bank: self.get_prg_bank(),
             chr_bank: self.get_chr_bank(),
             prg_ram: self.prg_ram.clone(),
-            chr_ram: self.chr_ram.clone(),
+            chr_ram,
             has_valid_save_data: self.has_valid_save_data,
             mmc1,
             mmc2,

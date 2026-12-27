@@ -117,6 +117,25 @@ impl Bus {
         }
     }
 
+    pub(crate) fn matches_rom(&self, other: &Self) -> bool {
+        self.rom == other.rom
+    }
+
+    pub(crate) fn snapshot_offset(&self) -> usize {
+        *self.current_display_x_offset
+    }
+    pub(crate) fn restore_offset(&mut self, x: usize) -> Result<(), &'static str> {
+        if x > FRAME_WIDTH
+            || self.current_display_width > FRAME_WIDTH - x
+            || self.current_display_height > FRAME_HEIGHT
+            || self.framebuffer.len() != FRAME_WIDTH * FRAME_HEIGHT
+        {
+            return Err("Invalid PC Engine frame");
+        }
+        self.current_display_x_offset = TransientUsize(x);
+        Ok(())
+    }
+
     pub(crate) fn post_load_fixup(&mut self) {
         if !self.large_hucard_mapper && self.rom_pages() >= LARGE_HUCARD_MAPPER_THRESHOLD_PAGES {
             self.enable_large_hucard_mapper();

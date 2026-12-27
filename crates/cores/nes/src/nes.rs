@@ -42,10 +42,32 @@ impl Nes {
             }
         }
 
+        self.install_cartridge(path, cartridge);
+        Ok(())
+    }
+
+    /// Let the frontend select battery storage independently of the ROM filename.
+    pub fn load_rom_bytes(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.install_cartridge(path, Cartridge::from_bytes(bytes)?);
+        Ok(())
+    }
+
+    pub fn battery_size(&self) -> Option<usize> {
+        self.bus.battery_size()
+    }
+
+    pub fn battery_data(&self) -> Option<Vec<u8>> {
+        self.bus.get_sram_data()
+    }
+
+    pub fn load_battery(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.bus.load_battery(bytes)
+    }
+
+    fn install_cartridge(&mut self, path: &str, cartridge: Cartridge) {
         self.bus.load_cartridge(cartridge);
         self.cpu.reset(&mut self.bus);
         self.current_rom_path = Some(path.to_string());
-        Ok(())
     }
 
     /// Persist battery-backed SRAM next to the loaded ROM when available.

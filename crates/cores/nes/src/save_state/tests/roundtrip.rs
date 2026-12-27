@@ -86,3 +86,36 @@ fn assert_state_timing(decoded: &SaveState) {
     assert_eq!(decoded.bus_dmc_stall_cycles, 3);
     assert!(decoded.ppu_frame_complete);
 }
+
+#[test]
+fn version_four_before_vrc7_preserves_apu_and_metadata() {
+    let mut rom = vec![0; 16 + 0x8000];
+    rom[..6].copy_from_slice(b"NES\x1a\x02\x00");
+    let mut state = sample_state();
+    state.cartridge_state = Some(
+        crate::cartridge::Cartridge::from_bytes(&rom)
+            .unwrap()
+            .snapshot_state(),
+    );
+    // Earlier v4 snapshots did not preserve the secondary CHR buffer either.
+    state.cartridge_state.as_mut().unwrap().chr_ram.clear();
+    state.apu_state = Some(crate::bus::Bus::new().get_apu_state());
+    state.apu_frame_counter = 0x42;
+
+    // Remove the final None tag of the cartridge to reproduce the old v4 layout.
+    let mut bytes = state.encode().unwrap();
+    let cartridge = bincode::serialize(&state.cartridge_state).unwrap();
+    let mut field = cartridge;
+    field.push(state.apu_frame_counter);
+    let start = bytes
+        .windows(field.len())
+        .position(|buf| buf == field)
+        .unwrap();
+    assert_eq!(bytes.remove(start + field.len() - 2), 0);
+    let decoded = SaveState::decode(&bytes).unwrap();
+    assert_eq!(decoded.apu_frame_counter, 0x42);
+    assert!(decoded.apu_state.is_some());
+    assert!(decoded.cartridge_state.as_ref().unwrap().vrc7.is_none());
+    assert_eq!(decoded.rom_filename(), "roundtrip");
+    assert_state_timing(&decoded);
+}

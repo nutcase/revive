@@ -294,3 +294,18 @@ fn load_state_invalidates_current_render_cache_round_trip() {
     }
     assert!(fresh_frame, "loaded emulator should produce a fresh frame");
 }
+
+#[test]
+fn new_state_restores_bram_and_legacy_state_keeps_current_bram() {
+    let mut emu = Emulator::new();
+    emu.bram_mut()[0x42] = 0x55;
+    let current = emu.save_state_bytes().unwrap();
+    let legacy = bincode::encode_to_vec(&emu, bincode::config::standard()).unwrap();
+    emu.bram_mut()[0x42] = 0xaa;
+    emu.load_state_bytes(&legacy).unwrap();
+    assert_eq!(emu.bram()[0x42], 0xaa);
+    emu.load_state_bytes(&current).unwrap();
+    assert_eq!(emu.bram()[0x42], 0x55);
+    assert!(emu.load_state_bytes(&current[..current.len() - 1]).is_err());
+    assert_eq!(emu.bram()[0x42], 0x55);
+}

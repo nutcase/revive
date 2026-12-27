@@ -7,7 +7,7 @@ const WORK_RAM_SIZE: usize = 0x400;
 
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
 pub struct Bus {
-    rom: Vec<u8>,
+    pub(super) rom: Vec<u8>,
     work_ram: [u8; WORK_RAM_SIZE],
     vdp: Vdp,
     audio: Audio,

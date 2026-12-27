@@ -3,9 +3,25 @@ use crate::apu::ApuState;
 use crate::cartridge::*;
 use serde::{Deserialize, Serialize};
 
+// The first v4 files used a 16-bit mapper but predate the VRC7 field.
+// Unit consumes no bytes in bincode, keeping the following APU data aligned.
+trait LegacyVrc7 {
+    fn into_vrc7(self) -> Option<Vrc7State>;
+}
+impl LegacyVrc7 for () {
+    fn into_vrc7(self) -> Option<Vrc7State> {
+        None
+    }
+}
+impl LegacyVrc7 for Option<Vrc7State> {
+    fn into_vrc7(self) -> Option<Vrc7State> {
+        self
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-pub(in crate::save_state) struct CartridgeStateU8Mapper {
-    pub(in crate::save_state) mapper: u8,
+pub(in crate::save_state) struct CartridgeStateU8Mapper<M = u8, V = Option<Vrc7State>> {
+    pub(in crate::save_state) mapper: M,
     pub(in crate::save_state) mirroring: Mirroring,
     pub(in crate::save_state) prg_bank: u8,
     pub(in crate::save_state) chr_bank: u8,
@@ -147,13 +163,13 @@ pub(in crate::save_state) struct CartridgeStateU8Mapper {
     #[serde(default)]
     pub(in crate::save_state) vrc6: Option<Vrc6State>,
     #[serde(default)]
-    pub(in crate::save_state) vrc7: Option<Vrc7State>,
+    pub(in crate::save_state) vrc7: V,
 }
 
-impl From<CartridgeStateU8Mapper> for CartridgeState {
-    fn from(state: CartridgeStateU8Mapper) -> Self {
+impl<M: Into<u16>, V: LegacyVrc7> From<CartridgeStateU8Mapper<M, V>> for CartridgeState {
+    fn from(state: CartridgeStateU8Mapper<M, V>) -> Self {
         Self {
-            mapper: u16::from(state.mapper),
+            mapper: state.mapper.into(),
             mirroring: state.mirroring,
             prg_bank: state.prg_bank,
             chr_bank: state.chr_bank,
@@ -228,13 +244,13 @@ impl From<CartridgeStateU8Mapper> for CartridgeState {
             mapper18: state.mapper18,
             mapper210: state.mapper210,
             vrc6: state.vrc6,
-            vrc7: state.vrc7,
+            vrc7: state.vrc7.into_vrc7(),
         }
     }
 }
 
 #[derive(Serialize, Deserialize)]
-pub(in crate::save_state) struct SaveStateRawU8Mapper {
+pub(in crate::save_state) struct SaveStateRawU8Mapper<M = u8, V = Option<Vrc7State>> {
     pub(in crate::save_state) cpu_a: u8,
     pub(in crate::save_state) cpu_x: u8,
     pub(in crate::save_state) cpu_y: u8,
@@ -264,7 +280,7 @@ pub(in crate::save_state) struct SaveStateRawU8Mapper {
     pub(in crate::save_state) cartridge_prg_bank: u8,
     pub(in crate::save_state) cartridge_chr_bank: u8,
     #[serde(default)]
-    pub(in crate::save_state) cartridge_state: Option<CartridgeStateU8Mapper>,
+    pub(in crate::save_state) cartridge_state: Option<CartridgeStateU8Mapper<M, V>>,
     pub(in crate::save_state) apu_frame_counter: u8,
     pub(in crate::save_state) apu_frame_interrupt: bool,
     #[serde(default)]
@@ -283,8 +299,8 @@ pub(in crate::save_state) struct SaveStateRawU8Mapper {
     pub(in crate::save_state) ppu_frame_complete: bool,
 }
 
-impl From<SaveStateRawU8Mapper> for SaveState {
-    fn from(state: SaveStateRawU8Mapper) -> Self {
+impl<M: Into<u16>, V: LegacyVrc7> From<SaveStateRawU8Mapper<M, V>> for SaveState {
+    fn from(state: SaveStateRawU8Mapper<M, V>) -> Self {
         Self {
             cpu_a: state.cpu_a,
             cpu_x: state.cpu_x,

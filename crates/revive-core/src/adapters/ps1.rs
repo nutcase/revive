@@ -1,19 +1,17 @@
-use super::common::{fixed_audio_spec, load_state_slot, save_state_slot};
+use super::common::fixed_audio_spec;
+use crate::slots::{atomic_write, Slots};
 use crate::{
     paths::rom_stem,
     ps1_disc::Ps1Disc,
     system::{AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton},
 };
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub struct Ps1Adapter {
     // Close native file handles before the extracted disc is removed.
     emulator: ps1_core::Emulator,
     _disc: Ps1Disc,
-    rom_path: PathBuf,
+    slots: Slots,
     card_path: PathBuf,
     saved_card: Vec<u8>,
     frames_since_save: u32,
@@ -22,21 +20,27 @@ pub struct Ps1Adapter {
 impl Ps1Adapter {
     pub fn load(path: &Path) -> Result<Self> {
         let disc = Ps1Disc::open(path)?;
-        let save_dir = Path::new("states").join("ps1").join(rom_stem(path));
-        std::fs::create_dir_all(&save_dir).map_err(|e| e.to_string())?;
+        let slots = Slots::with_digest(SystemKind::PlayStation, path, disc.digest);
+        let save_dir = &slots.dir;
+        std::fs::create_dir_all(save_dir).map_err(|e| e.to_string())?;
         let save_dir = std::fs::canonicalize(save_dir).map_err(|e| e.to_string())?;
         let card_path = save_dir.join("memory-card.mcd");
         let mut emulator = ps1_core::Emulator::load(&disc.path, &save_dir)?;
         match std::fs::read(&card_path) {
             Ok(data) => emulator.load_memory_card(&data)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(old) = slots.old_card(emulator.memory_card().len())? {
+                    let card = std::fs::read(old).map_err(|e| e.to_string())?;
+                    emulator.load_memory_card(&card)?;
+                }
+            }
             Err(e) => return Err(format!("Cannot load PS1 memory card: {e}")),
         }
         let saved_card = emulator.memory_card().to_vec();
         Ok(Self {
             emulator,
             _disc: disc,
-            rom_path: path.into(),
+            slots,
             card_path,
             saved_card,
             frames_since_save: 0,
@@ -54,6 +58,7 @@ impl Ps1Adapter {
     }
     pub fn step_frame(&mut self) -> Result<()> {
         self.emulator.step_frame()?;
+        self.slots.frame_advanced();
         self.frames_since_save += 1;
         if self.frames_since_save >= 60 {
             self.flush_persistent_save()?;
@@ -61,7 +66,10 @@ impl Ps1Adapter {
         }
         Ok(())
     }
-    pub fn frame(&mut self) -> FrameView<'_> {
+    pub fn frame(&self) -> FrameView<'_> {
+        if let Some(frame) = self.slots.restored_frame() {
+            return frame;
+        }
         let (data, width, height) = self.emulator.frame();
         FrameView {
             width,
@@ -104,25 +112,10 @@ impl Ps1Adapter {
     }
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
         let data = self.emulator.save_state()?;
-        save_state_slot(
-            SystemKind::PlayStation,
-            &self.rom_path,
-            slot,
-            "psst",
-            |path| atomic_write(path, &data),
-        )
+        self.slots.save(slot, &data, Some(self.frame()))
     }
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        load_state_slot(
-            SystemKind::PlayStation,
-            &self.rom_path,
-            slot,
-            "psst",
-            |path| {
-                let data = std::fs::read(path).map_err(|e| e.to_string())?;
-                self.emulator.load_state(&data)
-            },
-        )
+        self.slots.load(slot, |data| self.emulator.load_state(data))
     }
     pub fn flush_persistent_save(&mut self) -> Result<()> {
         let card = self.emulator.memory_card();
@@ -133,14 +126,6 @@ impl Ps1Adapter {
         }
         Ok(())
     }
-}
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("Save path has no parent")?)
-        .map_err(|e| e.to_string())?;
-    temp.write_all(data).map_err(|e| e.to_string())?;
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
 }
 fn button_id(button: VirtualButton) -> Option<u32> {
     Some(match button {

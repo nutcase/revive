@@ -1,11 +1,9 @@
-use std::path::{Path, PathBuf};
+use crate::slots::Slots;
+use std::path::Path;
 
 use pce::emulator::Emulator as PceEmulator;
 
-use super::common::{
-    argb8888_u32_frame_as_bgra8888_bytes, fixed_audio_spec, load_state_slot, save_state_slot,
-    write_byte, write_file, write_optional_file,
-};
+use super::common::{argb8888_u32_frame_as_bgra8888_bytes, fixed_audio_spec, write_byte};
 use crate::paths::rom_stem;
 use crate::system::{
     AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
@@ -13,7 +11,7 @@ use crate::system::{
 
 pub struct PceAdapter {
     emulator: PceEmulator,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     hucard: bool,
@@ -24,6 +22,7 @@ pub struct PceAdapter {
 impl PceAdapter {
     pub fn load(path: &Path) -> Result<Self> {
         let rom = std::fs::read(path).map_err(|err| err.to_string())?;
+        let slots = Slots::new(SystemKind::Pce, path, &rom);
         let mut emulator = PceEmulator::new();
         let hucard = path
             .extension()
@@ -35,7 +34,18 @@ impl PceAdapter {
             emulator
                 .load_hucard(&rom)
                 .map_err(|err| format!("failed to load HuCard: {err}"))?;
-            load_pce_persistent_saves(&mut emulator, path);
+            if let Some(ram) = emulator.backup_ram() {
+                if let Some(bytes) = slots.read_battery("sav", &[ram.len()])? {
+                    emulator
+                        .load_backup_ram(&bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(bytes) =
+                slots.read_battery("brm", &[emulator.bram().len(), pce::bus::PAGE_SIZE])?
+            {
+                emulator.load_bram(&bytes).map_err(|e| e.to_string())?;
+            }
         } else {
             emulator.load_program(0xC000, &rom);
         }
@@ -47,7 +57,7 @@ impl PceAdapter {
         let frame_len = emulator.display_width() * emulator.display_height();
         Ok(Self {
             emulator,
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title: rom_stem(path),
             hucard,
@@ -171,19 +181,20 @@ impl PceAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(SystemKind::Pce, &self.rom_path, slot, "pcst", |path| {
-            self.emulator
-                .save_state_to_file(path)
-                .map_err(|err| err.to_string())
-        })
+        let raw = self
+            .emulator
+            .save_state_bytes()
+            .map_err(|e| e.to_string())?;
+        self.slots.save(slot, &raw, None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        load_state_slot(SystemKind::Pce, &self.rom_path, slot, "pcst", |path| {
+        self.slots.load(slot, |bytes| {
             self.emulator
-                .load_state_from_file(path)
-                .map_err(|err| err.to_string())
+                .load_state_bytes(bytes)
+                .map_err(|e| e.to_string())
         })?;
+        self.emulator.bus.copy_frame_into(&mut self.latest_frame);
         self.emulator.bus.set_joypad_input(self.pad_state);
         Ok(())
     }
@@ -192,13 +203,9 @@ impl PceAdapter {
         if !self.hucard {
             return Ok(());
         }
-        write_optional_file(
-            &self.rom_path.with_extension("sav"),
-            self.emulator.save_backup_ram().as_deref(),
-        )?;
-        let bram = self.emulator.save_bram();
-        write_file(&self.rom_path.with_extension("brm"), &bram)?;
-        Ok(())
+        self.slots
+            .write_battery("sav", self.emulator.backup_ram())?;
+        self.slots.write_battery("brm", Some(self.emulator.bram()))
     }
 }
 fn pce_button_bit(button: VirtualButton) -> Option<u8> {
@@ -226,44 +233,6 @@ fn pce_button_bit(button: VirtualButton) -> Option<u8> {
         | VirtualButton::CRight => None,
     }
 }
-fn load_pce_persistent_saves(emulator: &mut PceEmulator, rom_path: &Path) {
-    let backup_path = rom_path.with_extension("sav");
-    if backup_path.exists() {
-        match std::fs::read(&backup_path) {
-            Ok(bytes) => {
-                if let Err(err) = emulator.load_backup_ram(&bytes) {
-                    eprintln!(
-                        "warning: failed to load PC Engine backup RAM from {}: {err}",
-                        backup_path.display()
-                    );
-                }
-            }
-            Err(err) => eprintln!(
-                "warning: could not read PC Engine backup RAM file {}: {err}",
-                backup_path.display()
-            ),
-        }
-    }
-
-    let bram_path = rom_path.with_extension("brm");
-    if bram_path.exists() {
-        match std::fs::read(&bram_path) {
-            Ok(bytes) => {
-                if let Err(err) = emulator.load_bram(&bytes) {
-                    eprintln!(
-                        "warning: failed to load PC Engine BRAM from {}: {err}",
-                        bram_path.display()
-                    );
-                }
-            }
-            Err(err) => eprintln!(
-                "warning: could not read PC Engine BRAM file {}: {err}",
-                bram_path.display()
-            ),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,7 +246,7 @@ mod tests {
         latest_frame[width * height - 1] = 0xFF12_3456;
         let mut adapter = PceAdapter {
             emulator,
-            rom_path: PathBuf::from("dummy.pce"),
+            slots: Slots::new(SystemKind::Pce, Path::new("dummy.pce"), &[]),
             audio_output_enabled: true,
             title: "dummy".to_string(),
             hucard: true,

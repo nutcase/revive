@@ -45,6 +45,9 @@
 #include "device/rcp/vi/vi_controller.h"
 #include "main/main.h"
 #include "main/savestates.h"
+#ifdef __LIBRETRO__
+#include <libretro_private.h>
+#endif
 
 
 /***************************************************************************
@@ -532,6 +535,24 @@ static void call_interrupt_handler(const struct cp0* cp0, size_t index)
     handler->callback(handler->opaque);
 }
 
+/* Revive pauses at a VI callback, before the VI interrupt is rescheduled.
+ * Complete the job at the normal interrupt-safe point, then yield immediately
+ * instead of running another frame. A backup and a load may be consecutive. */
+static void run_state_jobs(void)
+{
+    do {
+        if (savestates_get_job() == savestates_job_save)
+            savestates_save();
+        else
+            savestates_load();
+#ifdef __LIBRETRO__
+        retro_return();
+#else
+        break;
+#endif
+    } while (savestates_get_job() != savestates_job_nothing);
+}
+
 void gen_interrupt(struct r4300_core* r4300)
 {
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
@@ -552,7 +573,7 @@ void gen_interrupt(struct r4300_core* r4300)
     {
         if (savestates_get_job() == savestates_job_load)
         {
-            savestates_load();
+            run_state_jobs();
             return;
         }
 
@@ -667,7 +688,7 @@ void gen_interrupt(struct r4300_core* r4300)
     {
         if (savestates_get_job() == savestates_job_save)
         {
-            savestates_save();
+            run_state_jobs();
             return;
         }
     }

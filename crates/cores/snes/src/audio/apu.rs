@@ -44,6 +44,8 @@ pub struct Apu {
     pub(crate) port_latch: [u8; 4],
     // CPU->APU 書き込みの遅延適用キュー（APU側の同期遅延を近似）
     pending_port_writes: Vec<(u8, u8)>,
+    // At most one speculative echo wait per CPU write to each port.
+    echo_wait_pending: [bool; 4],
     boot_state: BootState,
     boot_hle_enabled: bool,
     fast_upload: bool,
@@ -112,6 +114,7 @@ impl Apu {
             apu_to_cpu_ports: [0; 4],
             port_latch: [0; 4],
             pending_port_writes: Vec::new(),
+            echo_wait_pending: [false; 4],
             boot_state: config.initial_boot_state(), // AA/BBを必ず経由
             boot_hle_enabled: config.boot_hle_enabled,
             fast_upload: config.fast_upload,
@@ -197,6 +200,7 @@ impl Apu {
         self.refresh_trace_latches();
         self.port_latch = [0; 4];
         self.pending_port_writes.clear();
+        self.echo_wait_pending = [false; 4];
         self.pending_cpu_cycles = 0;
         self.upload_addr = 0x0200;
         self.expected_index = 0;
@@ -577,6 +581,7 @@ impl Apu {
         st.cpu_to_apu_ports = core.cpu_to_apu_ports;
         st.apu_to_cpu_ports = self.apu_to_cpu_ports;
         st.port_latch = self.port_latch;
+        st.echo_wait_pending = self.echo_wait_pending;
         st.cycle_counter = self.total_smp_cycles;
         st.smp_pc = core.smp.pc;
         st.smp_a = core.smp.a;
@@ -683,6 +688,7 @@ impl Apu {
         } else {
             st.port_latch
         };
+        self.echo_wait_pending = st.echo_wait_pending;
         self.pending_port_writes = st
             .pending_port_writes
             .iter()

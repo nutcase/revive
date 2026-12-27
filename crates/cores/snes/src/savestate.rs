@@ -368,6 +368,8 @@ pub struct ApuSaveState {
     #[serde(default)]
     pub pending_port_writes: Vec<[u8; 2]>,
     #[serde(default)]
+    pub echo_wait_pending: [bool; 4],
+    #[serde(default)]
     pub zero_write_seen: bool,
     #[serde(default)]
     pub last_port1: u8,
@@ -669,7 +671,7 @@ impl SaveState {
         Self::decompress(&compressed_data)
     }
 
-    fn compress(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn compress(&self) -> Result<Vec<u8>, String> {
         let json = serde_json::to_string(self)
             .map_err(|e| format!("Failed to serialize save state: {}", e))?;
 
@@ -678,7 +680,7 @@ impl SaveState {
         Ok(json.into_bytes())
     }
 
-    fn decompress(data: &[u8]) -> Result<Self, String> {
+    pub(crate) fn decompress(data: &[u8]) -> Result<Self, String> {
         let json = String::from_utf8(data.to_vec())
             .map_err(|e| format!("Invalid save file format: {}", e))?;
 

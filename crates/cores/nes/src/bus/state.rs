@@ -14,6 +14,26 @@ pub struct BusFlatState<'a> {
 }
 
 impl Bus {
+    pub fn battery_size(&self) -> Option<usize> {
+        self.cartridge
+            .as_ref()
+            .filter(|c| c.has_battery_save())?
+            .prg_ram_ref()
+            .map(<[u8]>::len)
+    }
+
+    pub fn load_battery(&mut self, bytes: Vec<u8>) -> crate::Result<()> {
+        if self.battery_size() != Some(bytes.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid NES battery size",
+            )
+            .into());
+        }
+        self.cartridge.as_mut().unwrap().set_sram_data(bytes);
+        Ok(())
+    }
+
     pub fn get_sram_data(&self) -> Option<Vec<u8>> {
         if let Some(ref cartridge) = self.cartridge {
             cartridge.get_sram_data().map(|data| data.to_vec())

@@ -420,6 +420,12 @@ impl Bus {
             *buf = Self::synth_title_frame();
             return true;
         }
+        self.copy_frame_into(buf);
+        true
+    }
+
+    /// Rebuild the host view of a paused frame without consuming a frame event.
+    pub fn copy_frame_into(&self, buf: &mut Vec<u32>) {
         let w = self.current_display_width;
         let h = self.current_display_height;
         let x_off = *self.current_display_x_offset;
@@ -435,7 +441,6 @@ impl Bus {
             let dst = y * w;
             buf[dst..dst + w].copy_from_slice(&self.framebuffer[src..src + w]);
         }
-        true
     }
 
     pub fn take_frame(&mut self) -> Option<Vec<u32>> {

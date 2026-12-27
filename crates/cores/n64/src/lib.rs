@@ -9,7 +9,14 @@ use std::{
 };
 
 static INSTANCE: Mutex<()> = Mutex::new(());
-const STATE_MAGIC: &[u8; 8] = b"RVN64S01";
+const LEGACY_MAGIC: &[u8; 8] = b"RVN64S01";
+const STATE_MAGIC: &[u8; 8] = b"RVN64S02";
+// Keep in sync with the software framebuffer bounds in bridge.c.
+const MAX_WIDTH: usize = 1024;
+const MAX_HEIGHT: usize = 625;
+const FRAME_HEADER: usize = 8;
+// Two coverage/depth bits per 16-bit word of 8 MiB RDRAM.
+const HIDDEN_BYTES: usize = 1024 * 1024;
 const STATE_HEADER: usize = 72;
 
 macro_rules! api {
@@ -27,6 +34,9 @@ api! {
     close: unsafe extern "C" fn() ; "revive_n64_close",
     step: unsafe extern "C" fn() -> bool ; "revive_n64_step",
     pixels: unsafe extern "C" fn() -> *const u8 ; "revive_n64_pixels",
+    pack: unsafe extern "C" fn(*mut u8) ; "revive_n64_pack",
+    unpack: unsafe extern "C" fn(*const u8) ; "revive_n64_unpack",
+    restore_frame: unsafe extern "C" fn(*const u8, u32, u32) -> bool ; "revive_n64_restore_frame",
     width: unsafe extern "C" fn() -> u32 ; "revive_n64_width",
     height: unsafe extern "C" fn() -> u32 ; "revive_n64_height",
     audio: unsafe extern "C" fn() -> *const i16 ; "revive_n64_audio",
@@ -52,6 +62,7 @@ pub struct Emulator {
     _thread: PhantomData<Rc<()>>,
     rom_hash: [u8; 32],
     ram: Vec<u8>,
+    started: bool,
 }
 
 /// Normalize cartridge dumps to big-endian (.z64) independently of their name.
@@ -77,9 +88,31 @@ pub fn normalize_rom(mut bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// A validated cartridge, ready for save-path selection before native startup.
+pub struct Cartridge {
+    bytes: Vec<u8>,
+    hash: sha2::digest::Output<Sha256>,
+}
+
+impl Cartridge {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        let bytes = normalize_rom(bytes)?;
+        let hash = Sha256::digest(&bytes);
+        Ok(Self { bytes, hash })
+    }
+
+    pub fn id(&self) -> String {
+        format!("{:x}", self.hash)
+    }
+}
+
 impl Emulator {
     pub fn load(rom: Vec<u8>, save_directory: &Path) -> Result<Self, String> {
-        let rom = normalize_rom(rom)?;
+        Self::load_cartridge(Cartridge::new(rom)?, save_directory)
+    }
+
+    pub fn load_cartridge(cartridge: Cartridge, save_directory: &Path) -> Result<Self, String> {
+        let rom = cartridge.bytes;
         let lock = INSTANCE
             .try_lock()
             .map_err(|_| "An N64 core is already active")?;
@@ -114,8 +147,9 @@ impl Emulator {
             _directory: directory,
             _lock: lock,
             _thread: PhantomData,
-            rom_hash: Sha256::digest(&rom).into(),
+            rom_hash: cartridge.hash.into(),
             ram: vec![0; 8 * 1024 * 1024],
+            started: false,
         };
         emulator.refresh_ram();
         Ok(emulator)
@@ -124,6 +158,7 @@ impl Emulator {
         if !unsafe { (self.api.step)() } {
             return Err("N64 requested shutdown".into());
         }
+        self.started = true;
         self.refresh_ram();
         Ok(())
     }
@@ -230,22 +265,42 @@ impl Emulator {
             Err("N64 state save failed; run at least one frame first".into())
         }
     }
-    /// Exact on-disk state size, including the Revive envelope.
-    pub fn state_size(&self) -> usize {
-        STATE_HEADER + unsafe { (self.api.state_size)() }
+    /// Maximum on-disk size. Frames may change resolution between slots.
+    pub fn max_state_size(&self) -> usize {
+        STATE_HEADER
+            + unsafe { (self.api.state_size)() }
+            + HIDDEN_BYTES
+            + FRAME_HEADER
+            + MAX_WIDTH * MAX_HEIGHT * 4
     }
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         let raw = self.raw_state()?;
-        let mut data = Vec::with_capacity(STATE_HEADER + raw.len());
+        let (rgba, width, height) = self.frame();
+        let mut data =
+            Vec::with_capacity(STATE_HEADER + raw.len() + HIDDEN_BYTES + FRAME_HEADER + rgba.len());
         data.extend_from_slice(STATE_MAGIC);
         data.extend_from_slice(&self.rom_hash);
-        data.extend_from_slice(&Sha256::digest(&raw));
+        data.resize(STATE_HEADER, 0);
         data.extend_from_slice(&raw);
+        let offset = data.len();
+        data.resize(offset + HIDDEN_BYTES, 0);
+        unsafe { (self.api.pack)(data[offset..].as_mut_ptr()) };
+        data.extend_from_slice(&(width as u32).to_le_bytes());
+        data.extend_from_slice(&(height as u32).to_le_bytes());
+        data.extend_from_slice(rgba);
+        let checksum = Sha256::digest(&data[STATE_HEADER..]);
+        data[40..STATE_HEADER].copy_from_slice(&checksum);
         Ok(data)
     }
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         let size = unsafe { (self.api.state_size)() };
-        let raw = validate_state(data, &self.rom_hash, size)?;
+        let State { raw, frame, hidden } = validate_state(data, &self.rom_hash, size)?;
+        // The native coroutine is initialized lazily. Only boot it after the
+        // envelope is validated, before taking the rollback snapshot.
+        if !self.started {
+            self.step_frame()?;
+            unsafe { (self.api.clear_audio)() };
+        }
         let backup = self.raw_state()?;
         // Require precisely this core's native format/version and current ROM.
         if raw[..44] != backup[..44] {
@@ -258,8 +313,19 @@ impl Emulator {
             self.refresh_ram();
             return Err("N64 state load rejected; previous state restored".into());
         }
+        if let Some(bits) = hidden {
+            unsafe { (self.api.unpack)(bits.as_ptr()) };
+        }
+        // The host is paused here. Publish the saved image without stepping.
+        let (ptr, w, h) = match frame {
+            Some((pixels, width, height)) => (pixels.as_ptr(), width, height),
+            None => (std::ptr::null(), 0, 0),
+        };
         unsafe {
             (self.api.clear_audio)();
+            if !(self.api.restore_frame)(ptr, w, h) {
+                return Err("N64 framebuffer restore failed".into());
+            }
         }
         self.refresh_ram();
         Ok(())
@@ -273,41 +339,131 @@ impl Drop for Emulator {
     }
 }
 
+struct State<'a> {
+    raw: &'a [u8],
+    frame: Option<(&'a [u8], u32, u32)>,
+    hidden: Option<&'a [u8]>,
+}
+
 fn validate_state<'a>(
     data: &'a [u8],
     rom_hash: &[u8; 32],
     size: usize,
-) -> Result<&'a [u8], String> {
-    if size < 44 || data.len() != STATE_HEADER + size || &data[..8] != STATE_MAGIC {
-        return Err("Invalid N64 state size or format".into());
+) -> Result<State<'a>, String> {
+    if size < 44 || data.len() < STATE_HEADER + size {
+        return Err("Invalid N64 state size".into());
     }
     if &data[8..40] != rom_hash {
         return Err("N64 state belongs to a different ROM".into());
     }
-    let raw = &data[STATE_HEADER..];
-    if Sha256::digest(raw)[..] != data[40..STATE_HEADER] {
+    let payload = &data[STATE_HEADER..];
+    let (raw, image) = payload.split_at(size);
+    let mut hidden = None;
+    let frame = match &data[..8] {
+        magic if magic == LEGACY_MAGIC && image.is_empty() => None,
+        magic if magic == STATE_MAGIC && image.len() >= HIDDEN_BYTES + FRAME_HEADER => {
+            let (bits, image) = image.split_at(HIDDEN_BYTES);
+            hidden = Some(bits);
+            let width = u32::from_le_bytes(image[..4].try_into().unwrap());
+            let height = u32::from_le_bytes(image[4..8].try_into().unwrap());
+            let pixels = &image[FRAME_HEADER..];
+            if !(1..=MAX_WIDTH).contains(&(width as usize))
+                || !(1..=MAX_HEIGHT).contains(&(height as usize))
+                || pixels.len() != width as usize * height as usize * 4
+            {
+                return Err("Invalid N64 state framebuffer".into());
+            }
+            Some((pixels, width, height))
+        }
+        _ => return Err("Invalid N64 state format".into()),
+    };
+    if Sha256::digest(payload)[..] != data[40..STATE_HEADER] {
         return Err("N64 state checksum mismatch".into());
     }
-    Ok(raw)
+    Ok(State { raw, frame, hidden })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    static LOCAL_TEST: Mutex<()> = Mutex::new(());
+    #[test]
+    fn stereo_dma_preserves_guest_memory() {
+        run_native_test(b"revive_n64_test_audio\0");
+    }
     #[test]
     fn coroutine_preserves_host_floating_point_registers() {
+        run_native_test(b"revive_n64_test_coroutine\0");
+    }
+    fn run_native_test(symbol: &[u8]) {
         let _lock = INSTANCE.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test-core");
         std::fs::write(&path, include_bytes!(env!("REVIVE_N64_LIBRARY"))).unwrap();
         unsafe {
             let lib = libloading::Library::new(path).unwrap();
-            let test = lib
-                .get::<unsafe extern "C" fn() -> bool>(b"revive_n64_test_coroutine\0")
-                .unwrap();
+            let test = lib.get::<unsafe extern "C" fn() -> bool>(symbol).unwrap();
             assert!(test());
         }
     }
+    #[test]
+    #[ignore = "requires a local cartridge via REVIVE_N64_TEST_ROM"]
+    fn legacy_state_redraws_without_advancing_guest() {
+        let _guard = LOCAL_TEST.lock().unwrap();
+        let path = std::env::var_os("REVIVE_N64_TEST_ROM").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Emulator::load(std::fs::read(path).unwrap(), dir.path()).unwrap();
+        for _ in 0..600 {
+            core.step_frame().unwrap();
+        }
+        let saved_ram = core.ram().to_vec();
+        let raw = core.raw_state().unwrap();
+        let mut legacy = LEGACY_MAGIC.to_vec();
+        legacy.extend_from_slice(&core.rom_hash);
+        legacy.extend_from_slice(&Sha256::digest(&raw));
+        legacy.extend_from_slice(&raw);
+        for _ in 0..90 {
+            core.step_frame().unwrap();
+        }
+        let later = core.frame().0.to_vec();
+        core.load_state(&legacy).unwrap();
+        assert!(core.ram() == saved_ram);
+        let pixels = core.frame().0;
+        assert!(pixels != later);
+        assert!(pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] != [0; 3]));
+        core.step_frame().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a local cartridge via REVIVE_N64_TEST_ROM"]
+    fn reopened_state_preserves_rendering_and_guest_ram() {
+        let _guard = LOCAL_TEST.lock().unwrap();
+        let path = std::env::var_os("REVIVE_N64_TEST_ROM").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rom = std::fs::read(path).unwrap();
+        let mut core = Emulator::load(rom.clone(), dir.path()).unwrap();
+        for _ in 0..240 {
+            core.step_frame().unwrap();
+        }
+        let state = core.save_state().unwrap();
+        core.step_frame().unwrap();
+        let expected = core.frame().0.to_vec();
+        let ram = core.ram().to_vec();
+        drop(core);
+        let mut fresh = Emulator::load(rom, dir.path()).unwrap();
+        fresh.load_state(&state).unwrap();
+        fresh.step_frame().unwrap();
+        assert!(fresh.ram() == ram);
+        let pixels = fresh.frame().0;
+        assert_eq!(pixels.len(), expected.len());
+        let mismatches = pixels.iter().zip(&expected).filter(|(a, b)| a != b).count();
+        assert_eq!(mismatches, 0);
+    }
+
     #[test]
     fn normalizes_all_three_formats_and_rejects_invalid_roms() {
         let mut base = vec![0; 4096];
@@ -320,6 +476,9 @@ mod tests {
         for w in n.as_chunks_mut::<4>().0.iter_mut() {
             w.reverse();
         }
+        let id = Cartridge::new(base.clone()).unwrap().id();
+        assert_eq!(id, Cartridge::new(v.clone()).unwrap().id());
+        assert_eq!(id, Cartridge::new(n.clone()).unwrap().id());
         assert_eq!(normalize_rom(v).unwrap(), base);
         assert_eq!(normalize_rom(n).unwrap(), base);
         assert_eq!(normalize_rom(base.clone()).unwrap(), base);
@@ -329,10 +488,27 @@ mod tests {
         assert!(normalize_rom(base).is_err());
     }
     #[test]
+    fn validates_frame_dimensions_even_with_a_valid_checksum() {
+        let hash = [7; 32];
+        let mut data = vec![0; STATE_HEADER + 64 + HIDDEN_BYTES];
+        data[..8].copy_from_slice(STATE_MAGIC);
+        data[8..40].copy_from_slice(&hash);
+        for (w, h) in [(0u32, 1u32), (1, 0), (2, 1), (u32::MAX, u32::MAX), (1, 1)] {
+            data.truncate(STATE_HEADER + 64 + HIDDEN_BYTES);
+            data.extend_from_slice(&w.to_le_bytes());
+            data.extend_from_slice(&h.to_le_bytes());
+            data.extend_from_slice(&[1, 2, 3, 255]);
+            let checksum = Sha256::digest(&data[STATE_HEADER..]);
+            data[40..STATE_HEADER].copy_from_slice(&checksum);
+            assert_eq!(validate_state(&data, &hash, 64).is_ok(), (w, h) == (1, 1));
+        }
+    }
+
+    #[test]
     fn rejects_truncated_foreign_and_corrupt_states() {
         let hash = [7; 32];
         let raw = vec![0; 64];
-        let mut state = Vec::from(STATE_MAGIC.as_slice());
+        let mut state = Vec::from(LEGACY_MAGIC.as_slice());
         state.extend_from_slice(&hash);
         state.extend_from_slice(&Sha256::digest(&raw));
         state.extend_from_slice(&raw);

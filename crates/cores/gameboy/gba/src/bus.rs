@@ -1589,6 +1589,16 @@ impl GbaBus {
         self.update_keypad_irq_condition();
     }
 
+    pub fn backup_sizes(&self) -> &'static [usize] {
+        match self.save_type {
+            SaveType::Eeprom => &[EEPROM_512_SIZE, EEPROM_8K_SIZE],
+            SaveType::Sram => &[32 * 1024, SRAM_SIZE],
+            SaveType::Flash64K => &[SRAM_SIZE],
+            SaveType::Flash128K => &[SRAM_SIZE * 2],
+            SaveType::None => &[],
+        }
+    }
+
     pub fn has_backup(&self) -> bool {
         matches!(
             self.save_type,

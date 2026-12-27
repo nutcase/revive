@@ -58,6 +58,22 @@ requirements applicable to the bundled emulator.
 - `libretro/libretro.c`: validate the native state buffer size, return the
   actual load result instead of unconditional success, and delete the inactive
   coroutine at teardown. These changes do not select individual game titles.
+- `custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c`:
+  copy stereo samples in channel order into private conversion buffers. Split
+  large transfers into bounded blocks. Never swap samples in guest RDRAM.
+  Reset the converter and restore the DAC rate after loading. The reserved
+  `RVA1` block in `savestates.c` preserves both pending AI DMA addresses.
+- `mupen64plus-core/src/device/r4300/interrupt.c`: yield at the end of a state
+  job, before another frame executes. Accept chained jobs at the same safe point
+  for backup, restore and rollback. The host includes dimensions and RGBA bytes
+  in the checksummed v2 payload. For v1 states, `libretro/libretro.c` asks
+  Angrylion to refresh the VI output without stepping the CPU.
+- `mupen64plus-core/src/main/savestates.c` and Angrylion's `n64video.c`
+  preserve each worker's VI and RDP dither seeds in the reserved end of
+  the native extension block. Only blocks tagged `RVS1` restore the seeds.
+  The v2 envelope also stores 1 MiB of packed RDRAM coverage and depth
+  bits from Angrylion. These bits are invisible to the CPU and affect
+  antialiasing when loading a slot into a fresh renderer.
 - The build injects `bridge.c` into the private library and pins the revision
   string. Native objects are invalidated on build-script reruns because the
   upstream make rules do not track all nested C/header dependencies.
@@ -66,6 +82,7 @@ requirements applicable to the bundled emulator.
 
 `cargo test -p n64-core` checks ROM byte ordering, malformed state envelopes
 and coroutine floating-point register preservation without retail assets.
+It also checks stereo channel order and DMA input immutability.
 The coroutine test deliberately keeps a distinct d8 value live on each stack.
 
 A local cartridge can be tested without modifying its normal save directory:
@@ -75,6 +92,8 @@ cargo run --release -p n64-core --example n64_probe -- \
   "roms/nintendo64/Super Mario 64 (USA).z64" 6000 /tmp/revive-n64-frames
 REVIVE_N64_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
   cargo test --release -p revive-core --test n64_local_rom -- --ignored --nocapture
+REVIVE_N64_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
+  cargo test --release -p n64-core legacy_state_redraws -- --ignored
 ```
 
 The probe produces optional PPM screenshots, frame timing, audio evidence,

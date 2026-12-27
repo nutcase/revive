@@ -12,6 +12,7 @@ fn make_bandai_eeprom_cart(mapper: u8, size: usize) -> Cartridge {
     let mut cart = Cartridge {
         prg_rom: vec![0; 0x8000],
         chr_rom: vec![0; 0x2000],
+        chr_rom_is_ram: false,
         chr_ram: vec![],
         prg_ram: vec![0xFF; size],
         has_valid_save_data: false,

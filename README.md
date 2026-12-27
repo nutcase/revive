@@ -366,47 +366,76 @@ backup RAM.
 
 ## Save States
 
-Save states are also separated per game.
+Each game has a directory under the current working directory. The SHA-256
+digest separates different games with the same filename. Revive uses the
+cartridge contents (normalized byte order on N64 and no copier header on SNES)
+or the disc layout and ordered track contents for a PS1 CUE or ZIP.
 
 ```text
-states/<system>/<rom>/slot<N>.<ext>
+states/<system>/<rom-stem>/<sha256>/slot<N>.<ext>
 ```
 
-Examples:
+| System directory | Slot extension |
+| --- | --- |
+| nes | .sav |
+| snes | .sns |
+| sg1000 | .sgs |
+| mastersystem | .smsst |
+| megadrive | .mdst |
+| pce | .pcst |
+| gb | .gbst |
+| gbc | .gbcst |
+| gba | .gbas |
+| ps1 | .psst |
+| n64 | .n64st |
+
+Revive writes slots atomically and checks the game identity and checksum
+before restoring a new-format slot. Loading while paused restores the saved
+image. Older builds cannot read the new format.
+
+If the new slot is missing, Revive looks for older files in these locations.
+Saving again writes to the new directory and keeps the old file intact.
 
 ```text
-states/snes/Super F1 Circus Gaiden (Japan)/slot1.sns
-states/sg1000/Champion Boxing/slot1.sgs
-states/mastersystem/Alex Kidd in Miracle World/slot1.smsst
-states/megadrive/Sonic The Hedgehog/slot1.mdst
-states/nes/Super Mario Bros/slot1.sav
-states/pce/Adventure Island/slot1.pcst
-states/gb/Tetris/slot1.gbst
-states/gbc/Dragon Warrior Monsters/slot1.gbcst
-states/gba/Example/slot1.gbas
-states/n64/Example/slot1.n64st
+states/<system>/<rom-stem>/slot<N>.<ext>
+states/<system>/<rom-stem>.slot<N>.<ext>  # non-NES
+states/<rom-stem>.slot<N>.sav            # NES
 ```
 
-Legacy save-state files are used as load-only fallbacks.
-
-```text
-states/<system>/<rom>.slot<N>.<ext>
-states/<rom>.slot<N>.sav  # legacy NES format
-```
+Older NES and PS1 slots have no saved image. Resume emulation to refresh
+the display. Some older NES saves also omit writable tile memory. In that
+case, graphics may remain incomplete until the game rewrites its tiles.
+Older PC Engine snapshots omit BRAM, so loading one preserves the current BRAM.
 
 ## Persistent Saves
 
-SRAM and backup RAM are handled according to each core's API.
+NES, GB, GBC and GBA use a sibling `.sav` when the cartridge has backup
+storage. SNES uses `.srm` and PC Engine HuCards use `.sav` and `.brm`.
+If another cartridge owns that file, Revive uses `cartridge.<ext>` in
+the game's slot directory. PS1 uses `memory-card.mcd` and N64 uses
+`cartridge.srm` in their slot directories. Changes to those two files are
+flushed every 60 emulated frames. Exit normally to flush pending saves.
 
-- SNES: `.srm`
-- PC Engine: `.sav`, `.brm`
-- Game Boy / Game Boy Color: `.sav`
-- Game Boy Advance: `.sav`
-- NES: SRAM persistence is handled by the core
-- Nintendo 64: `states/n64/<rom-stem>/cartridge.srm` (cartridge and Controller Pak)
+**When upgrading games with duplicate names**, open the game that owns each
+older battery save or memory card first. Load its old slots first as well.
+For files without a reliable game identifier, including legacy NES and PS1
+slots, Revive records the first game's identity in a sibling `.owner` file.
+Keep that marker with the original. If an unmarked battery save or memory
+card has an incompatible size, Revive reports an error and leaves it unclaimed.
+Open the game that created the file first, then retry the other game. Legacy PS1 and N64 persistent saves
+remain in place after import. Future writes go to the game's slot directory.
 
-Persistent saves are usually flushed on normal exit. A crash may prevent the
-latest save data from being written.
+### Checking local games
+
+The opt-in test copies ROMs to a temporary directory, checks RAM before and
+after draining audio, then compares the paused and next frames and exposed
+memory after loading and reopening. It scans the standard ROM folders for
+`.nes`, `.sfc`, `.sg`, `.sms`, `.md`, `.pce`, `.gb`, `.gbc`, `.gba`, PS1 `.zip`
+and N64 `.z64` files. Missing GB or GBC games use a small test program.
+
+```sh
+REVIVE_TEST_ROMS="$PWD/roms" cargo test --release -p revive-core --test system_states -- --ignored --nocapture
+```
 
 ## Design
 
@@ -536,7 +565,7 @@ Mega Drive BIN detection.
 | Start | Enter or Space |
 | Select | Shift or Backspace |
 
-Memory card 1 is stored as `states/ps1/<original-file-stem>/memory-card.mcd`.
+Memory card 1 is stored as `states/ps1/<original-file-stem>/<sha256>/memory-card.mcd`.
 Changed card data is saved atomically every 60 emulated frames and on clean
 exit. ZIP extraction paths never determine save names. Save slots use the
 existing shortcuts: **Cmd+Shift+1–9** to save and **Cmd+1–9** to load on macOS;
@@ -596,11 +625,22 @@ input has a radial deadzone; keyboard diagonals have a normalized magnitude.
 Focus loss and UI keyboard capture release both buttons and the stick.
 
 Cartridge EEPROM/SRAM/FlashRAM and Controller Pak data share
-`states/n64/<rom-stem>/cartridge.srm`, written atomically every 60 frames when
+`states/n64/<rom-stem>/<rom-sha256>/cartridge.srm`, written atomically every 60 frames when
 changed and on clean exit. Existing saves are loaded at startup; invalid save
 sizes report an error instead of silently replacing the file. State slots use
 `slot<N>.n64st` in the same directory and the existing platform save/load keys.
-States are tied to the ROM contents and include an integrity checksum.
+The hash is computed after byte-order normalization. Different games with the
+same filename use separate saves and slots. Equivalent dumps with the same
+stem share them. New states include the displayed frame in the checksum so
+loading while paused immediately restores both the image and memory. Older
+states remain readable. Their image is redrawn from the restored video memory.
+
+**Upgrading old saves:** The old `states/n64/<rom-stem>/cartridge.srm` has no
+ROM identifier. If you have several games with the same stem, open the game
+that owns the old save first. Revive records its ID in `cartridge.srm.owner`
+beside the original and writes future saves in the new directory. The original
+is preserved. Old state slots are read only as a fallback and checked against
+the ROM hash. Older Revive builds cannot load the new state format.
 
 The memory panel exposes `rdram` in N64 guest byte-address order; existing
 1-byte searches and frozen cheats work with

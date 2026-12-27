@@ -441,6 +441,10 @@ impl Cartridge {
         })
     }
 
+    pub(crate) fn same_rom(&self, other: &Self) -> bool {
+        self.rom == other.rom
+    }
+
     pub fn len(&self) -> usize {
         self.rom.len()
     }

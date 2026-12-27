@@ -1,8 +1,9 @@
-use std::path::{Path, PathBuf};
+use crate::slots::Slots;
+use std::path::Path;
 
 use megadrive_core::{Button as MdButton, Cartridge as MdCartridge};
 
-use super::common::{fixed_audio_spec, load_state_slot, save_state_slot, write_byte};
+use super::common::{fixed_audio_spec, write_byte};
 use crate::paths::rom_stem;
 use crate::system::{
     AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
@@ -10,7 +11,7 @@ use crate::system::{
 
 pub struct MegaDriveAdapter {
     emulator: megadrive_core::Emulator,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     audio_sample_rate_hz: u32,
@@ -19,6 +20,7 @@ pub struct MegaDriveAdapter {
 impl MegaDriveAdapter {
     pub fn load(path: &Path) -> Result<Self> {
         let rom = std::fs::read(path).map_err(|err| err.to_string())?;
+        let slots = Slots::new(SystemKind::MegaDrive, path, &rom);
         let cartridge = MdCartridge::from_bytes(rom).map_err(|err| err.to_string())?;
         let mut emulator = megadrive_core::Emulator::new(cartridge);
         emulator.set_controller_type(1, megadrive_core::ControllerType::SixButton);
@@ -26,7 +28,7 @@ impl MegaDriveAdapter {
         let title = md_display_title(&emulator, path);
         Ok(Self {
             emulator,
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title,
             audio_sample_rate_hz: 44_100,
@@ -115,23 +117,13 @@ impl MegaDriveAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(
-            SystemKind::MegaDrive,
-            &self.rom_path,
-            slot,
-            "mdst",
-            |path| self.emulator.save_state_to_file(path),
-        )
+        self.slots
+            .save(slot, &self.emulator.save_state_bytes()?, None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        load_state_slot(
-            SystemKind::MegaDrive,
-            &self.rom_path,
-            slot,
-            "mdst",
-            |path| self.emulator.load_state_from_file(path),
-        )
+        self.slots
+            .load(slot, |bytes| self.emulator.load_state_bytes(bytes))
     }
 
     pub fn flush_persistent_save(&mut self) -> Result<()> {

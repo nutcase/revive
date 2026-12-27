@@ -102,13 +102,16 @@ impl Emulator {
     }
 
     pub fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        *self = emulator::load_state_bytes(&STATE_MAGIC, "SG-1000", bytes)?;
+        let state: Self = emulator::load_state_bytes(&STATE_MAGIC, "SG-1000", bytes)?;
+        if self.bus.rom != state.bus.rom {
+            return Err("State belongs to another cartridge".into());
+        }
+        *self = state;
         Ok(())
     }
 
     pub fn load_state_from_file(&mut self, path: &Path) -> Result<(), String> {
-        *self = emulator::load_state_from_file(&STATE_MAGIC, "SG-1000", path)?;
-        Ok(())
+        self.load_state_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)
     }
 }
 

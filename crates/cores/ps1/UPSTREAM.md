@@ -20,6 +20,10 @@ Local upstream changes:
   the previous state after a rejected load.
 - `libpcsxcore/misc.c`: reject invalid SPU state lengths and identify libretro
   state buffers as streams in error logs instead of treating bytes as a path.
+  Store interpreter subcycles and pending loads in reserved bytes to avoid
+  advancing the CPU during a save. Validate them before restoring the pipeline.
+- `libpcsxcore/psxcounters.c` preserves the starting cycle of a running
+  counter when its saved phase and rate are still valid.
 - `libpcsxcore/cdriso.c`: resolve relative track paths against the CUE parent,
   preserving subdirectories and avoiding process-working-directory lookup.
 - `Makefile`: pin the generated revision string to `8625c39-revive` instead of

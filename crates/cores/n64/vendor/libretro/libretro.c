@@ -2134,9 +2134,21 @@ size_t retro_serialize_size (void)
     return 16788288 + 1024 + 4 + 4096;
 }
 
+/* Version 1 Revive states predate the saved RGBA image. Regenerate the
+ * current VI output from restored RDRAM without advancing the guest CPU. */
+void revive_redraw_vi(void)
+{
+#ifdef HAVE_THR_AL
+   libretro_swap_buffer = false;
+   gfx.updateScreen();
+   if (libretro_swap_buffer)
+      video_cb(prescale, retro_screen_width, retro_screen_height, screen_pitch);
+#endif
+}
+
 bool retro_serialize(void *data, size_t size)
 {
-   if (initializing)
+   if (size != retro_serialize_size() || initializing)
       return false;
 
    retro_savestate_complete = false;

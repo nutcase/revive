@@ -1,6 +1,7 @@
 use super::legacy::{LegacySaveState, SaveStateRawU8Mapper, SaveStateV1, SaveStateV2};
 use super::types::SaveState;
 use crate::Result;
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 
 const SAVE_STATE_MAGIC: [u8; 4] = *b"NESS";
@@ -39,7 +40,13 @@ pub(super) fn encode_current(state: &SaveState) -> Result<Vec<u8>> {
 }
 
 pub(super) fn decode_any(data: &[u8]) -> Result<(SaveState, LoadedSaveStateFormat)> {
-    if let Ok(file) = bincode::deserialize::<SaveStateFile>(data) {
+    let exact = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(data.len() as u64)
+    };
+    if let Ok(file) = exact().deserialize::<SaveStateFile>(data) {
         if file.magic == SAVE_STATE_MAGIC && file.version == SaveState::FORMAT_VERSION {
             return Ok((
                 file.state,
@@ -48,7 +55,13 @@ pub(super) fn decode_any(data: &[u8]) -> Result<(SaveState, LoadedSaveStateForma
         }
     }
 
-    if let Ok(file) = bincode::deserialize::<SaveStateFileU8Mapper>(data) {
+    if data.starts_with(b"NESS\x04\x00") {
+        if let Ok(state) = exact().deserialize::<SaveStateRawU8Mapper<u16, ()>>(&data[6..]) {
+            return Ok((state.into(), LoadedSaveStateFormat::CurrentWrapper(4)));
+        }
+    }
+
+    if let Ok(file) = exact().deserialize::<SaveStateFileU8Mapper>(data) {
         if file.magic == SAVE_STATE_MAGIC {
             return Ok((
                 file.state.into(),
