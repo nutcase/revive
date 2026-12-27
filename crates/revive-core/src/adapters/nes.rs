@@ -1,14 +1,16 @@
-use std::path::{Path, PathBuf};
+use crate::slots::Slots;
+use std::path::Path;
 
 use nes_emulator::Nes;
 
 use super::common::write_byte;
-use crate::paths::{ensure_readable_nes_state_path, rom_stem};
+use crate::paths::rom_stem;
 use crate::system::{AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, VirtualButton};
+use crate::SystemKind;
 
 pub struct NesAdapter {
     nes: Nes,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     controllers: [u8; 2],
@@ -22,10 +24,18 @@ impl NesAdapter {
             .to_str()
             .ok_or_else(|| format!("ROM path is not valid UTF-8: {}", path.display()))?;
         let mut nes = Nes::new();
-        nes.load_rom(path_str).map_err(|err| err.to_string())?;
+        let rom = std::fs::read(path).map_err(|e| e.to_string())?;
+        let slots = Slots::new(SystemKind::Nes, path, &rom);
+        nes.load_rom_bytes(path_str, &rom)
+            .map_err(|e| e.to_string())?;
+        if let Some(size) = nes.battery_size() {
+            if let Some(data) = slots.read_battery("sav", &[size])? {
+                nes.load_battery(data).map_err(|e| e.to_string())?;
+            }
+        }
         Ok(Self {
             nes,
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title: rom_stem(path),
             controllers: [0, 0],
@@ -48,13 +58,17 @@ impl NesAdapter {
         const MAX_STEPS_PER_FRAME: usize = 50_000;
         for _ in 0..MAX_STEPS_PER_FRAME {
             if self.nes.step() {
+                self.slots.frame_advanced();
                 return Ok(());
             }
         }
         Err("NES frame did not complete before step limit".to_string())
     }
 
-    pub fn frame(&mut self) -> FrameView<'_> {
+    pub fn frame(&self) -> FrameView<'_> {
+        if let Some(frame) = self.slots.restored_frame() {
+            return frame;
+        }
         FrameView {
             width: 256,
             height: 240,
@@ -144,18 +158,19 @@ impl NesAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        self.nes
-            .save_state(slot, &rom_stem(&self.rom_path))
-            .map_err(|err| err.to_string())
+        let data = self.nes.save_state_bytes().map_err(|e| e.to_string())?;
+        self.slots.save(slot, &data, Some(self.frame()))
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        ensure_readable_nes_state_path(&self.rom_path, slot)?;
-        self.nes.load_state(slot).map_err(|err| err.to_string())
+        self.slots.load(slot, |data| {
+            self.nes.load_state_bytes(data).map_err(|e| e.to_string())
+        })
     }
 
     pub fn flush_persistent_save(&mut self) -> Result<()> {
-        self.nes.save_sram().map_err(|err| err.to_string())
+        self.slots
+            .write_battery("sav", self.nes.battery_data().as_deref())
     }
 }
 fn f32_to_i16(value: f32) -> i16 {

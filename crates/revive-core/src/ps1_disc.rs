@@ -1,5 +1,6 @@
 //! Disc archives are extracted into an owned, temporary directory for the core.
 use crate::system::Result;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io,
@@ -10,6 +11,7 @@ use zip::ZipArchive;
 
 pub(crate) struct Ps1Disc {
     pub path: PathBuf,
+    pub digest: [u8; 32],
     _extracted: Option<TempDir>,
 }
 const MAX_FILES: usize = 4096;
@@ -60,11 +62,14 @@ impl Ps1Disc {
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
         {
             let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-            if is_cue(&path) {
-                validate_cue(&path, None)?;
-            }
+            let digest = if is_cue(&path) {
+                validate_cue(&path, None)?
+            } else {
+                hash_file(&path)?
+            };
             return Ok(Self {
                 path,
+                digest,
                 _extracted: None,
             });
         }
@@ -105,14 +110,25 @@ impl Ps1Disc {
                 .map_err(|e| format!("Disc ZIP extraction failed: {e}"))?;
         }
         let path = temp.path().join(&cues[0]);
-        validate_cue(&path, Some(temp.path()))?;
+        let digest = validate_cue(&path, Some(temp.path()))?;
         Ok(Self {
             path,
+            digest,
             _extracted: Some(temp),
         })
     }
 }
-fn validate_cue(path: &Path, root: Option<&Path>) -> Result<()> {
+fn hash_file(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    Ok(hash.finalize().into())
+}
+
+// Hash the disc layout and ordered track contents, independent of ZIP paths.
+fn validate_cue(path: &Path, root: Option<&Path>) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut seen = std::collections::HashMap::new();
     if fs::metadata(path).map_err(|e| e.to_string())?.len() > 1024 * 1024 {
         return Err("CUE exceeds the 1 MiB size limit".into());
     }
@@ -128,6 +144,18 @@ fn validate_cue(path: &Path, root: Option<&Path>) -> Result<()> {
             continue;
         };
         if !keyword.eq_ignore_ascii_case("FILE") {
+            if matches!(
+                keyword.to_ascii_uppercase().as_str(),
+                "TRACK" | "INDEX" | "PREGAP" | "POSTGAP" | "FLAGS"
+            ) {
+                hash.update(
+                    line.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_ascii_uppercase(),
+                );
+                hash.update(b"\n");
+            }
             continue;
         }
         let rest = rest.trim_start();
@@ -154,12 +182,24 @@ fn validate_cue(path: &Path, root: Option<&Path>) -> Result<()> {
         if !track.is_file() {
             return Err(format!("CUE track '{name}' is not a file"));
         }
+        if !seen.contains_key(&track) {
+            seen.insert(track.clone(), hash_file(&track)?);
+        }
+        hash.update(b"FILE");
+        hash.update(seen[&track]);
+        hash.update(
+            rest.split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_ascii_uppercase(),
+        );
+        hash.update(b"\n");
         tracks += 1;
     }
     if tracks == 0 {
         return Err("CUE contains no FILE entries".into());
     }
-    Ok(())
+    Ok(hash.finalize().into())
 }
 
 #[cfg(test)]
@@ -214,4 +254,33 @@ mod tests {
         let (_temp, path) = archive(&[("game.nes", b"NES")]);
         assert!(!zip_has_cue(&path).unwrap());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn identity_tracks_disc_contents_and_layout_not_directory_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let cue = dir.path().join("disc.cue");
+    let bin = dir.path().join("track.bin");
+    let original = b"FILE \"track.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n";
+    fs::write(&cue, original).unwrap();
+    fs::write(&bin, b"one").unwrap();
+    let key = || Ps1Disc::open(&cue).unwrap().digest;
+    let first = key();
+    fs::write(&bin, b"two").unwrap();
+    assert_ne!(key(), first);
+    fs::write(&bin, b"one").unwrap();
+    fs::write(
+        &cue,
+        b"FILE \"track.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    assert_ne!(key(), first);
+    fs::rename(&bin, dir.path().join("renamed.bin")).unwrap();
+    fs::write(
+        &cue,
+        b"FILE \"renamed.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    assert_eq!(key(), first);
 }

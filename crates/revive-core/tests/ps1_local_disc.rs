@@ -66,7 +66,13 @@ fn zipped_disc_hle_audio_input_and_save_round_trip() {
     );
     core.step_frame().unwrap();
     core.flush_persistent_save().unwrap();
-    let saves = PathBuf::from("states/ps1").join(stem);
+    let root = PathBuf::from("states/ps1").join(stem);
+    let saves = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let card = std::fs::read(saves.join("memory-card.mcd")).unwrap();
     assert_eq!(card.len(), 128 * 1024);
     drop(core);
@@ -127,9 +133,10 @@ fn zipped_disc_hle_audio_input_and_save_round_trip() {
     }
     nested.finish().unwrap();
     let mut core = CoreInstance::load_rom(&rom, None).unwrap();
+    core.load_state_from_slot(9).unwrap();
     core.step_frame().unwrap();
     drop(core);
-    std::fs::remove_dir_all(saves).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
     println!(
         "PS1 ZIP/HLE 2400 frames + reopen/state/card: {:.2}s",
         started.elapsed().as_secs_f64()

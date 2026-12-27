@@ -22,6 +22,9 @@ pub use state::*;
 pub struct Cartridge {
     prg_rom: Vec<u8>,
     chr_rom: Vec<u8>,
+    // Some mapper implementations use this buffer as writable CHR storage
+    // when the cartridge header specifies no CHR ROM.
+    chr_rom_is_ram: bool,
     chr_ram: Vec<u8>, // CHR-RAM for MMC1 and other mappers
     prg_ram: Vec<u8>, // Battery-backed SRAM for save data
     has_valid_save_data: bool,

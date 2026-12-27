@@ -569,7 +569,8 @@ impl Rtc4513 {
                 self.base_epoch = current_epoch;
                 self.base_host_epoch = now;
                 if !self.is_paused() {
-                    self.sync_to_regs(now);
+                    let time = Self::time_regs_from_epoch(current_epoch, self.is_24_hour_mode());
+                    self.regs[..0x0D].copy_from_slice(&time[..0x0D]);
                 }
             }
             0x00..=0x0C => {
@@ -578,7 +579,15 @@ impl Rtc4513 {
                     Self::epoch_from_regs_with_format(&self.regs, self.is_24_hour_mode());
                 self.base_host_epoch = now;
                 if !self.is_paused() {
-                    self.sync_to_regs(now);
+                    if self.is_stopped() {
+                        // Preserve individual BCD digits while programming the stopped
+                        // clock. An intermediate value (December -> 18 -> August)
+                        // may not be a valid date yet. Weekday follows the date.
+                        self.regs[0x0C] =
+                            (self.base_epoch.div_euclid(86_400) + 4).rem_euclid(7) as u8;
+                    } else {
+                        self.sync_to_regs(now);
+                    }
                 }
             }
             _ => {}
@@ -586,7 +595,7 @@ impl Rtc4513 {
     }
 
     fn sync_to_regs(&mut self, now: i64) {
-        if self.is_paused() {
+        if self.is_paused() || self.is_stopped() {
             return;
         }
         let time_regs = Self::time_regs_from_epoch(self.current_epoch(now), self.is_24_hour_mode());
@@ -1681,6 +1690,25 @@ mod tests {
 
         assert_eq!(actual, expected);
         assert_eq!(spc.read_register(0x4842, &rom), 0x80);
+    }
+
+    #[test]
+    fn stopped_rtc_keeps_partial_date_across_save_and_load() {
+        let mut rtc = Rtc4513::new();
+        rtc.write_enable(1);
+        for byte in [0x03, 0x0F, RTC_CTRL_24H | RTC_CTRL_STOP] {
+            rtc.write_data(byte);
+        }
+        rtc.index = 8;
+        rtc.write_data(2);
+        rtc.write_data(1);
+        rtc.index = 8;
+        rtc.write_data(8);
+        let mut restored = Rtc4513::new();
+        restored.load_data(&rtc.save_data());
+        restored.write_data(0);
+        restored.index = 8;
+        assert_eq!([restored.read_data(), restored.read_data()], [8, 0]);
     }
 
     #[test]

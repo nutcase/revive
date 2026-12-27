@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use crate::slots::Slots;
+use std::path::Path;
 
 use mastersystem_core::{Button as SmsButton, Emulator as SmsEmulator};
 use sg1000_core::{Button as SgButton, Emulator as SgEmulator};
 
-use super::common::{fixed_audio_spec, load_state_slot, save_state_slot, write_byte};
+use super::common::{fixed_audio_spec, write_byte};
 use crate::paths::rom_stem;
 use crate::system::{
     AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
@@ -11,7 +12,6 @@ use crate::system::{
 
 trait Sega8Emulator: Sized {
     const SYSTEM: SystemKind;
-    const STATE_EXT: &'static str;
     const FRAME_TIMEOUT_LABEL: &'static str;
 
     fn from_rom(rom: Vec<u8>) -> Result<Self>;
@@ -23,8 +23,8 @@ trait Sega8Emulator: Sized {
     fn set_audio_output_sample_rate_hz(&mut self, hz: u32);
     fn set_audio_output_enabled(&mut self, enabled: bool);
     fn drain_audio_samples_into(&mut self, max_samples: usize, out: &mut Vec<i16>);
-    fn save_state_to_file(&self, path: &Path) -> Result<()>;
-    fn load_state_from_file(&mut self, path: &Path) -> Result<()>;
+    fn save_state_bytes(&self) -> Result<Vec<u8>>;
+    fn load_state_bytes(&mut self, data: &[u8]) -> Result<()>;
 }
 
 trait Sega8Platform {
@@ -36,7 +36,6 @@ trait Sega8Platform {
 
 impl Sega8Emulator for SgEmulator {
     const SYSTEM: SystemKind = SystemKind::Sg1000;
-    const STATE_EXT: &'static str = "sgs";
     const FRAME_TIMEOUT_LABEL: &'static str = "SG-1000";
 
     fn from_rom(rom: Vec<u8>) -> Result<Self> {
@@ -74,18 +73,17 @@ impl Sega8Emulator for SgEmulator {
         SgEmulator::drain_audio_samples_into(self, max_samples, out);
     }
 
-    fn save_state_to_file(&self, path: &Path) -> Result<()> {
-        SgEmulator::save_state_to_file(self, path)
+    fn save_state_bytes(&self) -> Result<Vec<u8>> {
+        SgEmulator::save_state_bytes(self)
     }
 
-    fn load_state_from_file(&mut self, path: &Path) -> Result<()> {
-        SgEmulator::load_state_from_file(self, path)
+    fn load_state_bytes(&mut self, data: &[u8]) -> Result<()> {
+        SgEmulator::load_state_bytes(self, data)
     }
 }
 
 impl Sega8Emulator for SmsEmulator {
     const SYSTEM: SystemKind = SystemKind::MasterSystem;
-    const STATE_EXT: &'static str = "smsst";
     const FRAME_TIMEOUT_LABEL: &'static str = "Master System";
 
     fn from_rom(rom: Vec<u8>) -> Result<Self> {
@@ -123,12 +121,12 @@ impl Sega8Emulator for SmsEmulator {
         SmsEmulator::drain_audio_samples_into(self, max_samples, out);
     }
 
-    fn save_state_to_file(&self, path: &Path) -> Result<()> {
-        SmsEmulator::save_state_to_file(self, path)
+    fn save_state_bytes(&self) -> Result<Vec<u8>> {
+        SmsEmulator::save_state_bytes(self)
     }
 
-    fn load_state_from_file(&mut self, path: &Path) -> Result<()> {
-        SmsEmulator::load_state_from_file(self, path)
+    fn load_state_bytes(&mut self, data: &[u8]) -> Result<()> {
+        SmsEmulator::load_state_bytes(self, data)
     }
 }
 
@@ -226,7 +224,7 @@ impl Sega8Platform for SmsEmulator {
 
 struct Sega8Adapter<E: Sega8Emulator> {
     emulator: E,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     audio_sample_rate_hz: u32,
@@ -235,10 +233,11 @@ struct Sega8Adapter<E: Sega8Emulator> {
 impl<E: Sega8Emulator> Sega8Adapter<E> {
     fn load(path: &Path) -> Result<Self> {
         let rom = std::fs::read(path).map_err(|err| err.to_string())?;
+        let slots = Slots::new(E::SYSTEM, path, &rom);
         let emulator = E::from_rom(rom)?;
         Ok(Self {
             emulator,
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title: rom_stem(path),
             audio_sample_rate_hz: 44_100,
@@ -292,15 +291,13 @@ impl<E: Sega8Emulator> Sega8Adapter<E> {
     }
 
     fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(E::SYSTEM, &self.rom_path, slot, E::STATE_EXT, |path| {
-            self.emulator.save_state_to_file(path)
-        })
+        self.slots
+            .save(slot, &self.emulator.save_state_bytes()?, None)
     }
 
     fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        load_state_slot(E::SYSTEM, &self.rom_path, slot, E::STATE_EXT, |path| {
-            self.emulator.load_state_from_file(path)
-        })
+        self.slots
+            .load(slot, |bytes| self.emulator.load_state_bytes(bytes))
     }
 }
 

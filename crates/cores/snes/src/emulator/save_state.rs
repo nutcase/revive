@@ -195,7 +195,22 @@ impl Emulator {
     #[allow(dead_code)]
     /// Load full emulator state from an arbitrary file path.
     pub fn load_state_from_file(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let save_state = SaveState::load_from_file(&path.to_string_lossy())?;
+        self.load_state_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)
+    }
+
+    pub fn sram_dirty(&self) -> bool {
+        self.bus.is_sram_dirty()
+    }
+    pub fn mark_sram_saved(&mut self) {
+        self.bus.clear_sram_dirty()
+    }
+
+    pub fn save_state_bytes(&self) -> Result<Vec<u8>, String> {
+        self.create_save_state().compress()
+    }
+
+    pub fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let save_state = SaveState::decompress(bytes)?;
         if !save_state.validate_rom_checksum(self.rom_checksum) {
             return Err("Save state is from a different ROM".to_string());
         }

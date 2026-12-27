@@ -42,6 +42,11 @@ impl Cartridge {
             self.chr_ram[..chr_len].copy_from_slice(&state.chr_ram[..chr_len]);
         }
 
+        if self.chr_rom_is_ram && state.chr_ram.len() == self.chr_ram.len() + self.chr_rom.len() {
+            self.chr_rom
+                .copy_from_slice(&state.chr_ram[self.chr_ram.len()..]);
+        }
+
         self.restore_mmc_states(state);
 
         self.restore_mapper_states(state);

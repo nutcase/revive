@@ -1,12 +1,10 @@
-use std::path::{Path, PathBuf};
+use crate::slots::Slots;
+use std::path::Path;
 
 use snes_emulator::cartridge::Cartridge as SnesCartridge;
 use snes_emulator::emulator::Emulator as SnesEmulator;
 
-use super::common::{
-    argb8888_u32_frame_as_bgra8888_bytes, fixed_audio_spec, load_state_slot, save_state_slot,
-    write_byte,
-};
+use super::common::{argb8888_u32_frame_as_bgra8888_bytes, fixed_audio_spec, write_byte};
 use crate::paths::rom_stem;
 use crate::system::{
     AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
@@ -14,7 +12,7 @@ use crate::system::{
 
 pub struct SnesAdapter {
     emulator: SnesEmulator,
-    rom_path: PathBuf,
+    slots: Slots,
     title: String,
     key_states: snes_emulator::input::KeyStates,
     audio_source: snes_emulator::audio::SnesAudioCallbackSource,
@@ -33,8 +31,13 @@ impl SnesAdapter {
     pub fn load_with_audio(path: &Path, audio_enabled: bool) -> Result<Self> {
         let cartridge = SnesCartridge::load_from_file(path).map_err(|err| err.to_string())?;
         let title = snes_display_title(&cartridge, path);
-        let mut srm_path = path.to_path_buf();
-        srm_path.set_extension("srm");
+        let slots = Slots::new(SystemKind::Snes, path, &cartridge.rom);
+        let size = cartridge.header.ram_size;
+        let srm_path = slots.battery_path(
+            "srm",
+            std::env::var_os("SRAM_AUTOSAVE_FRAMES").is_some(),
+            &[size, size.max(8192)],
+        )?;
 
         let previous_audio_backend = std::env::var("AUDIO_BACKEND").ok();
         let previous_no_audio = std::env::var("NO_AUDIO").ok();
@@ -57,7 +60,7 @@ impl SnesAdapter {
 
         Ok(Self {
             emulator,
-            rom_path: path.to_path_buf(),
+            slots,
             title,
             key_states: snes_emulator::input::KeyStates::default(),
             audio_source,
@@ -194,19 +197,23 @@ impl SnesAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(SystemKind::Snes, &self.rom_path, slot, "sns", |path| {
-            self.emulator.save_state_to_file(path)
-        })
+        self.slots
+            .save(slot, &self.emulator.save_state_bytes()?, None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        load_state_slot(SystemKind::Snes, &self.rom_path, slot, "sns", |path| {
-            self.emulator.load_state_from_file(path)
-        })
+        self.slots
+            .load(slot, |bytes| self.emulator.load_state_bytes(bytes))
     }
 
     pub fn flush_persistent_save(&mut self) -> Result<()> {
-        self.emulator.flush_sram();
+        if self.emulator.sram_dirty() {
+            let path = self
+                .slots
+                .battery_path("srm", true, &[self.emulator.sram().len()])?;
+            crate::slots::atomic_write(&path, self.emulator.sram())?;
+            self.emulator.mark_sram_saved();
+        }
         Ok(())
     }
 }

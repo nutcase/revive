@@ -189,6 +189,23 @@ REVIVE_EXPORT bool revive_n64_load(const void *rom, size_t rom_size, const char 
 REVIVE_EXPORT void revive_n64_close(void) { retro_unload_game(); retro_deinit(); }
 REVIVE_EXPORT bool revive_n64_step(void) { sample_count = 0; retro_run(); return !shutdown_requested; }
 REVIVE_EXPORT const uint8_t *revive_n64_pixels(void) { return pixels; }
+extern void revive_video_pack(uint8_t *out);
+extern void revive_video_unpack(const uint8_t *in);
+REVIVE_EXPORT void revive_n64_pack(uint8_t *out) { revive_video_pack(out); }
+REVIVE_EXPORT void revive_n64_unpack(const uint8_t *in) { revive_video_unpack(in); }
+extern void revive_redraw_vi(void);
+REVIVE_EXPORT bool revive_n64_restore_frame(const uint8_t *data, unsigned w, unsigned h) {
+    if (!data) {
+        memset(pixels, 0, sizeof(pixels));
+        revive_redraw_vi();
+        return true;
+    }
+    if (!w || w > MAX_WIDTH || !h || h > MAX_HEIGHT) return false;
+    memcpy(pixels, data, w * h * 4);
+    width = w;
+    height = h;
+    return true;
+}
 REVIVE_EXPORT unsigned revive_n64_width(void) { return width; }
 REVIVE_EXPORT unsigned revive_n64_height(void) { return height; }
 REVIVE_EXPORT const int16_t *revive_n64_audio(void) { return samples; }
@@ -235,5 +252,31 @@ REVIVE_EXPORT bool revive_n64_test_coroutine(void) {
     bool ok = true;
 #endif
     co_delete(child);
+    return ok;
+}
+
+/* Feed repeated DMA reads through the production converter, including a
+ * transfer larger than one conversion block. No ROM or sound device needed. */
+extern void init_audio_libretro(unsigned);
+extern void deinit_audio_libretro(void);
+extern void push_audio_samples_via_libretro(void *, const void *, size_t);
+REVIVE_EXPORT bool revive_n64_test_audio(void) {
+    int16_t input[2 * 4608];
+    for (size_t i = 0; i < 4608; ++i) {
+        input[2*i] = 1000;
+        input[2*i+1] = -2000;
+    }
+    retro_set_audio_sample_batch(audio_batch);
+    audio_enabled = true;
+    init_audio_libretro(2048);
+    bool ok = true;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        sample_count = 0;
+        push_audio_samples_via_libretro(NULL, input, sizeof(input));
+        for (size_t i = 0; i < 4608; ++i)
+            if (input[2*i] != 1000 || input[2*i+1] != -2000) ok = false;
+        if (sample_count < 4608 * 2 || samples[2048] >= 0 || samples[2049] <= 0) ok = false;
+    }
+    deinit_audio_libretro();
     return ok;
 }

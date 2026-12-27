@@ -116,6 +116,49 @@ static STRICTINLINE uint32_t irand(uint32_t* state)
 #include "n64video/rdp.c"
 #include "n64video/vi.c"
 
+// Worker-local dither generators are part of the next frame's output.
+// Workers have joined at the VI boundary where the host snapshots the core.
+#if PARALLEL_MAX_WORKERS != 64
+#error "Update REVIVE_SEED_WORDS in savestates.c when changing worker capacity"
+#endif
+void revive_video_seeds(uint32_t *values, int restore)
+{
+    for (unsigned i = 0; i < PARALLEL_MAX_WORKERS; i++) {
+        uint32_t *vi = &rseed[i * (VI_CACHE_LINE_SIZE / 4)];
+        if (restore) {
+            *vi = values[2*i];
+            state[i].rseed = values[2*i+1];
+        } else {
+            values[2*i] = *vi;
+            values[2*i+1] = state[i].rseed;
+        }
+    }
+}
+
+// RDRAM has two extra bits per halfword for pixel coverage and depth.
+// Mupen serializes only the CPU-visible data. Pack four entries per byte.
+#if RDRAM_MAX_SIZE != 0x800000
+#error "Update HIDDEN_BYTES for the new RDRAM capacity"
+#endif
+void revive_video_pack(uint8_t *out)
+{
+    for (size_t i = 0; i < sizeof(rdram_hidden) / 4; i++) {
+        const uint8_t *h = rdram_hidden + 4*i;
+        out[i] = h[0] | (h[1] << 2) | (h[2] << 4) | (h[3] << 6);
+    }
+}
+
+void revive_video_unpack(const uint8_t *in)
+{
+    for (size_t i = 0; i < sizeof(rdram_hidden) / 4; i++) {
+        uint8_t *h = rdram_hidden + 4*i;
+        h[0] = in[i] & 3;
+        h[1] = (in[i] >> 2) & 3;
+        h[2] = (in[i] >> 4) & 3;
+        h[3] = in[i] >> 6;
+    }
+}
+
 static uint32_t rdp_cmd_buf[CMD_BUFFER_SIZE][CMD_MAX_INTS];
 static uint32_t rdp_cmd_buf_pos;
 

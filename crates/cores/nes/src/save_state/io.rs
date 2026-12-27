@@ -3,6 +3,13 @@ use super::types::SaveState;
 use crate::Result;
 
 impl SaveState {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        format::encode_current(self)
+    }
+    pub(crate) fn decode(data: &[u8]) -> Result<Self> {
+        Ok(format::decode_any(data)?.0)
+    }
+
     /// Write this snapshot using the current wrapped save-state format.
     pub fn save_to_file(&self, filename: &str) -> Result<()> {
         let data = format::encode_current(self)?;

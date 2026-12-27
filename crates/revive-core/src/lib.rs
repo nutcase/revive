@@ -1,6 +1,7 @@
 mod adapters;
 mod paths;
 mod ps1_disc;
+mod slots;
 mod system;
 
 pub use adapters::{

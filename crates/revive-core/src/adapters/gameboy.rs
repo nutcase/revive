@@ -1,3 +1,4 @@
+use crate::slots::Slots;
 use std::path::{Path, PathBuf};
 
 use emulator_core::{EmulatorCore, RomImage};
@@ -11,9 +12,7 @@ use emulator_gba::{
     GBA_LCD_WIDTH,
 };
 
-use super::common::{
-    fixed_audio_spec, load_state_slot, save_state_slot, write_byte, write_file, write_optional_file,
-};
+use super::common::{fixed_audio_spec, write_byte};
 use crate::paths::rom_stem;
 use crate::system::{
     AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
@@ -21,7 +20,7 @@ use crate::system::{
 
 pub struct GameBoyAdapter {
     emulator: GbEmulator,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     system: SystemKind,
@@ -32,13 +31,18 @@ pub struct GameBoyAdapter {
 impl GameBoyAdapter {
     pub fn load(path: &Path, model: GbModel, system: SystemKind) -> Result<Self> {
         let rom = RomImage::from_file(path).map_err(|err| err.to_string())?;
+        let slots = Slots::new(system, path, rom.bytes());
         let mut emulator = GbEmulator::new(model);
         emulator.load_rom(rom).map_err(|err| err.to_string())?;
-        load_gameboy_backup(&mut emulator, path);
+        if let Some(ram) = emulator.backup_data() {
+            if let Some(data) = slots.read_battery("sav", &[ram.len()])? {
+                emulator.load_backup_data(&data);
+            }
+        }
         let audio_sample_rate_hz = emulator.debug_audio_sample_rate_hz().max(8_000);
         Ok(Self {
             emulator,
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title: rom_stem(path),
             system,
@@ -177,49 +181,26 @@ impl GameBoyAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(
-            self.system,
-            &self.rom_path,
-            slot,
-            self.system.state_extension(),
-            |path| {
-                let state_data = self.emulator.save_state();
-                write_file(path, &state_data)
-            },
-        )
+        self.slots.save(slot, &self.emulator.save_state(), None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        let mut state_data = Vec::new();
-        load_state_slot(
-            self.system,
-            &self.rom_path,
-            slot,
-            self.system.state_extension(),
-            |path| {
-                state_data = std::fs::read(path).map_err(|err| err.to_string())?;
-                Ok(())
-            },
-        )?;
-        self.emulator
-            .load_state(&state_data)
-            .map_err(|err| err.to_string())?;
+        self.slots.load(slot, |bytes| {
+            self.emulator.load_state(bytes).map_err(|e| e.to_string())
+        })?;
         self.emulator.set_keyinput_pressed_mask(self.pressed_mask);
         Ok(())
     }
 
     pub fn flush_persistent_save(&mut self) -> Result<()> {
-        write_optional_file(
-            &self.rom_path.with_extension("sav"),
-            self.emulator.backup_data(),
-        )
+        self.slots.write_battery("sav", self.emulator.backup_data())
     }
 }
 
 pub struct GameBoyAdvanceAdapter {
     emulator: GbaEmulator,
     frame_buffer: GbaFrameBuffer,
-    rom_path: PathBuf,
+    slots: Slots,
     audio_output_enabled: bool,
     title: String,
     pressed_mask: u16,
@@ -229,15 +210,20 @@ pub struct GameBoyAdvanceAdapter {
 impl GameBoyAdvanceAdapter {
     pub fn load(path: &Path) -> Result<Self> {
         let rom = RomImage::from_file(path).map_err(|err| err.to_string())?;
+        let slots = Slots::new(SystemKind::GameBoyAdvance, path, rom.bytes());
         let mut emulator = GbaEmulator::new();
         load_gameboy_advance_bios(&mut emulator);
         emulator.load_rom(rom).map_err(|err| err.to_string())?;
-        load_gameboy_advance_backup(&mut emulator, path);
+        if emulator.has_backup() {
+            if let Some(data) = slots.read_battery("sav", emulator.backup_sizes())? {
+                emulator.load_backup_data(&data);
+            }
+        }
         let audio_sample_rate_hz = emulator.debug_audio_sample_rate_hz().max(8_000);
         Ok(Self {
             emulator,
             frame_buffer: GbaFrameBuffer::new(),
-            rom_path: path.to_path_buf(),
+            slots,
             audio_output_enabled: true,
             title: rom_stem(path),
             pressed_mask: 0,
@@ -358,43 +344,21 @@ impl GameBoyAdvanceAdapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
-        save_state_slot(
-            SystemKind::GameBoyAdvance,
-            &self.rom_path,
-            slot,
-            "gbas",
-            |path| {
-                let state_data = self.emulator.save_state();
-                write_file(path, &state_data)
-            },
-        )
+        self.slots.save(slot, &self.emulator.save_state(), None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
-        let mut state_data = Vec::new();
-        load_state_slot(
-            SystemKind::GameBoyAdvance,
-            &self.rom_path,
-            slot,
-            "gbas",
-            |path| {
-                state_data = std::fs::read(path).map_err(|err| err.to_string())?;
-                Ok(())
-            },
-        )?;
-        self.emulator
-            .load_state(&state_data)
-            .map_err(|err| err.to_string())?;
+        self.slots.load(slot, |bytes| {
+            self.emulator.load_state(bytes).map_err(|e| e.to_string())
+        })?;
         self.emulator.set_keyinput_pressed_mask(self.pressed_mask);
         self.emulator.render_frame_rgba8888(&mut self.frame_buffer);
         Ok(())
     }
 
     pub fn flush_persistent_save(&mut self) -> Result<()> {
-        write_optional_file(
-            &self.rom_path.with_extension("sav"),
-            self.emulator.backup_data().as_deref(),
-        )
+        self.slots
+            .write_battery("sav", self.emulator.backup_data().as_deref())
     }
 }
 fn gameboy_button_mask(button: VirtualButton) -> Option<u8> {
@@ -463,20 +427,6 @@ fn gameboy_video_ram_len(system: SystemKind) -> usize {
     }
 }
 
-fn load_gameboy_backup(emulator: &mut GbEmulator, rom_path: &Path) {
-    let save_path = rom_path.with_extension("sav");
-    if let Ok(bytes) = std::fs::read(save_path) {
-        emulator.load_backup_data(&bytes);
-    }
-}
-
-fn load_gameboy_advance_backup(emulator: &mut GbaEmulator, rom_path: &Path) {
-    let save_path = rom_path.with_extension("sav");
-    if let Ok(bytes) = std::fs::read(save_path) {
-        emulator.load_backup_data(&bytes);
-    }
-}
-
 fn load_gameboy_advance_bios(emulator: &mut GbaEmulator) {
     let candidates = std::env::var_os("GBA_BIOS")
         .map(PathBuf::from)
@@ -503,7 +453,7 @@ mod tests {
     fn gameboy_adapter_exposes_writable_memory_regions() {
         let mut adapter = GameBoyAdapter {
             emulator: GbEmulator::new(GbModel::Dmg),
-            rom_path: PathBuf::from("dummy.gb"),
+            slots: Slots::new(SystemKind::GameBoy, Path::new("dummy.gb"), &[]),
             audio_output_enabled: true,
             title: "dummy".to_string(),
             system: SystemKind::GameBoy,
@@ -524,7 +474,7 @@ mod tests {
         let mut adapter = GameBoyAdvanceAdapter {
             emulator: GbaEmulator::new(),
             frame_buffer: GbaFrameBuffer::new(),
-            rom_path: PathBuf::from("dummy.gba"),
+            slots: Slots::new(SystemKind::GameBoyAdvance, Path::new("dummy.gba"), &[]),
             audio_output_enabled: true,
             title: "dummy".to_string(),
             pressed_mask: 0,

@@ -25,6 +25,10 @@ fn n64_and_ps1_are_isolated_and_n64_adapter_round_trips() {
     data[0x800..0x804].copy_from_slice(&0x08004000u32.to_le_bytes());
     std::fs::write(&exe, data).unwrap();
     let mut ps1 = ps1_core::Emulator::load(&exe, dir.path()).unwrap();
+    let rom = std::fs::read(&path).unwrap();
+    let id = n64_core::Cartridge::new(rom.clone()).unwrap().id();
+    let legacy = std::path::Path::new("states/n64").join(path.file_stem().unwrap());
+    let state_dir = legacy.join(&id);
     let mut n64 = CoreInstance::load_rom(&path, None).unwrap();
     assert_eq!(n64.system(), SystemKind::Nintendo64);
     for _ in 0..120 {
@@ -35,10 +39,19 @@ fn n64_and_ps1_are_isolated_and_n64_adapter_round_trips() {
     assert!(n64.write_memory_byte("rdram", 0x700000, 0x12));
     n64.set_stick(1, 1234, -5678);
     n64.set_button(1, VirtualButton::CUp, true);
+    let image = n64.frame().data.to_vec();
+    let ram = n64.read_memory("rdram").unwrap().to_vec();
     n64.save_state_to_slot(9).unwrap();
+    assert!(ram == n64.read_memory("rdram").unwrap());
+    for _ in 0..90 {
+        n64.step_frame().unwrap();
+    }
+    assert!(image != n64.frame().data);
     n64.write_memory_byte("rdram", 0x700000, 0x34);
     n64.load_state_from_slot(9).unwrap();
     assert_eq!(n64.read_memory("rdram").unwrap()[0x700000], 0x12);
+    assert!(image == n64.frame().data);
+    assert!(ram == n64.read_memory("rdram").unwrap());
     // A successful deserialize must leave the CPU/coroutine runnable.
     let mut heard_audio = false;
     let mut audio = vec![];
@@ -50,14 +63,20 @@ fn n64_and_ps1_are_isolated_and_n64_adapter_round_trips() {
     assert!(heard_audio);
     assert_eq!(n64.read_memory("rdram").unwrap()[0x700000], 0x12);
     assert_eq!(ps1.ram()[123], 0x42);
-    let state_dir = std::path::Path::new("states/n64").join(path.file_stem().unwrap());
     let good_state = std::fs::read(state_dir.join("slot9.n64st")).unwrap();
     let bad_slot = state_dir.join("slot8.n64st");
     let before_rejection = n64.read_memory("rdram").unwrap().to_vec();
-    for mutation in ["checksum", "foreign-rom", "truncated", "oversized"] {
+    for mutation in [
+        "checksum",
+        "foreign-rom",
+        "truncated",
+        "oversized",
+        "pixels",
+    ] {
         let mut bad_state = good_state.clone();
         match mutation {
             "checksum" => bad_state[100] ^= 1,
+            "pixels" => *bad_state.last_mut().unwrap() ^= 1,
             "foreign-rom" => bad_state[8] ^= 1,
             "truncated" => bad_state.truncate(100),
             "oversized" => bad_state.push(0),
@@ -73,9 +92,7 @@ fn n64_and_ps1_are_isolated_and_n64_adapter_round_trips() {
     assert!(!n64.write_memory_byte("rdram", 8 * 1024 * 1024, 1));
     assert!(!n64.write_memory_byte("invalid", 0, 1));
     n64.flush_persistent_save().unwrap();
-    let save = std::path::Path::new("states/n64")
-        .join(path.file_stem().unwrap())
-        .join("cartridge.srm");
+    let save = state_dir.join("cartridge.srm");
     let before = std::fs::read(&save).unwrap();
     assert!(!before.is_empty());
     drop(n64);
@@ -95,6 +112,43 @@ fn n64_and_ps1_are_isolated_and_n64_adapter_round_trips() {
     let mut restored = CoreInstance::load_rom(&path, None).unwrap();
     restored.step_frame().unwrap();
     drop(restored);
+
+    // Simulate upgrading a stem-only installation, preserving both originals.
+    let old_save = legacy.join("cartridge.srm");
+    let old_slot = legacy.join("slot9.n64st");
+    let mut marked = before.clone();
+    *marked.last_mut().unwrap() ^= 0x5a;
+    std::fs::write(&old_save, &marked).unwrap();
+    std::fs::remove_file(&save).unwrap();
+    std::fs::rename(state_dir.join("slot9.n64st"), &old_slot).unwrap();
+    let mut upgraded = CoreInstance::load_rom(&path, None).unwrap();
+    upgraded.step_frame().unwrap();
+    upgraded.load_state_from_slot(9).unwrap();
+    assert!(upgraded.frame().data == image);
+    upgraded.save_state_to_slot(9).unwrap();
+    upgraded.flush_persistent_save().unwrap();
+    drop(upgraded);
+    assert!(std::fs::read(&save).unwrap() == marked);
+    assert!(std::fs::read(&old_slot).unwrap() == good_state);
+
+    // Two different cartridges with the same filename must not share data.
+    // Change an unused header byte in a temporary copy.
+    let other = dir.path().join(path.file_name().unwrap());
+    let mut alternate = rom;
+    alternate[0x18] ^= 1;
+    let other_id = n64_core::Cartridge::new(alternate.clone()).unwrap().id();
+    std::fs::write(&other, alternate).unwrap();
+    let mut second = CoreInstance::load_rom(&other, None).unwrap();
+    second.step_frame().unwrap();
+    assert!(second.load_state_from_slot(9).is_err());
+    second.save_state_to_slot(9).unwrap();
+    second.flush_persistent_save().unwrap();
+    drop(second);
+    assert!(legacy.join(&other_id).join("slot9.n64st").is_file());
+    assert!(std::fs::read(legacy.join(other_id).join("cartridge.srm")).unwrap() != marked);
+    assert!(std::fs::read(&save).unwrap() == marked);
+    assert!(std::fs::read(&old_save).unwrap() == marked);
+    assert!(std::fs::read(&old_slot).unwrap() == good_state);
     drop(ps1);
     std::env::set_current_dir(old_dir).unwrap();
 }

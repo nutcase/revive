@@ -188,11 +188,21 @@ impl Emulator {
         self.bus.set_video_output_enabled(enabled);
     }
 
+    // The original bincode layout skips BRAM and the horizontal crop.
+    // Keep that layout readable, and include both in new snapshots.
+    pub fn save_state_bytes(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut bytes = b"PCES0002".to_vec();
+        bytes.extend_from_slice(&(self.bus.snapshot_offset() as u32).to_le_bytes());
+        bytes.extend_from_slice(self.bram());
+        bincode::encode_into_std_write(self, &mut bytes, bincode::config::standard())?;
+        Ok(bytes)
+    }
+
     pub fn save_state_to_file<P: AsRef<std::path::Path>>(
         &self,
         path: P,
     ) -> Result<(), Box<dyn Error>> {
-        let bytes = bincode::encode_to_vec(self, bincode::config::standard())?;
+        let bytes = self.save_state_bytes()?;
         std::fs::write(path, bytes)?;
         Ok(())
     }
@@ -201,38 +211,70 @@ impl Emulator {
         &mut self,
         path: P,
     ) -> Result<(), Box<dyn Error>> {
-        let bytes = std::fs::read(path)?;
+        self.load_state_bytes(&std::fs::read(path)?)
+    }
+
+    pub fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+        let (mut state, x, bram) = if let Some(data) = bytes.strip_prefix(b"PCES0002") {
+            let header = 4 + self.bram().len();
+            if data.len() <= header {
+                return Err("Truncated PC Engine state".into());
+            }
+            let x = u32::from_le_bytes(data[..4].try_into()?) as usize;
+            let (state, used) = bincode::decode_from_slice::<Emulator, _>(
+                &data[header..],
+                bincode::config::standard(),
+            )?;
+            if used != data.len() - header {
+                return Err("Invalid PC Engine state length".into());
+            }
+            (state, x, &data[4..header])
+        } else {
+            (Self::decode_legacy(bytes)?, 0, self.bram())
+        };
+        if !self.bus.matches_rom(&state.bus) {
+            return Err("State belongs to another HuCard".into());
+        }
+        state.bram_mut().copy_from_slice(bram);
+        state.bus.rebuild_mpr_mappings();
+        state.bus.post_load_fixup();
+        state.bus.restore_offset(x)?;
+        state.audio_batch_size = self.audio_batch_size;
+        state.audio_buffer.clear();
+        let _ = state.bus.take_audio_samples();
+        *self = state;
+        Ok(())
+    }
+
+    fn decode_legacy(bytes: &[u8]) -> Result<Self, Box<dyn Error>> {
         let config = bincode::config::standard();
-        if let Ok((state, used)) = bincode::decode_from_slice::<Emulator, _>(&bytes, config) {
+        if let Ok((state, used)) = bincode::decode_from_slice::<Emulator, _>(bytes, config) {
             if used == bytes.len() {
-                self.adopt_loaded_state(state);
-                return Ok(());
+                return Ok(state);
             }
         }
 
         if let Ok((state, used)) =
-            bincode::decode_from_slice::<CompatEmulatorStateV1, _>(&bytes, config)
+            bincode::decode_from_slice::<CompatEmulatorStateV1, _>(bytes, config)
         {
             if used == bytes.len() {
-                self.adopt_loaded_state(state.into());
-                return Ok(());
+                return Ok(state.into());
             }
         }
 
-        let (state, _): (Emulator, usize) = match bincode::decode_from_slice(&bytes, config) {
+        let (state, _): (Emulator, usize) = match bincode::decode_from_slice(bytes, config) {
             Ok(decoded) => decoded,
             Err(bincode::error::DecodeError::UnexpectedEnd { additional }) => {
                 // Backward-compatibility path for older state files that are
                 // short by a few bytes after struct layout changes.
-                let mut padded = bytes.clone();
+                let mut padded = bytes.to_vec();
                 let extra = additional.saturating_add(64);
                 padded.resize(padded.len().saturating_add(extra), 0);
                 bincode::decode_from_slice(&padded, config)?
             }
             Err(err) => return Err(Box::new(err)),
         };
-        self.adopt_loaded_state(state);
-        Ok(())
+        Ok(state)
     }
 
     pub fn take_audio_samples(&mut self) -> Option<Vec<i16>> {
@@ -327,15 +369,6 @@ impl Emulator {
 
     pub fn work_ram_mut(&mut self) -> &mut [u8] {
         self.bus.work_ram_mut()
-    }
-
-    fn adopt_loaded_state(&mut self, mut state: Emulator) {
-        state.bus.rebuild_mpr_mappings();
-        state.bus.post_load_fixup();
-        state.audio_batch_size = self.audio_batch_size;
-        state.audio_buffer.clear();
-        let _ = state.bus.take_audio_samples();
-        *self = state;
     }
 }
 

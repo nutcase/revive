@@ -8,16 +8,15 @@ use header::CartridgeHeader;
 use instances::MapperInstances;
 use memory::{allocate_chr_ram, allocate_prg_ram, load_chr_rom, load_prg_rom};
 use spec::{MapperMemorySpec, MapperSpec};
-use std::fs::File;
-use std::io::{Read, Result};
+use std::io::Result;
 
 impl Cartridge {
     pub fn load(path: &str) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
+        Self::from_bytes(&std::fs::read(path)?)
+    }
 
-        let header = CartridgeHeader::parse(&data)?;
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let header = CartridgeHeader::parse(data)?;
         let mapper = header.mapper;
         let chr_rom_size = header.chr_rom_size;
         let has_battery = header.has_battery;
@@ -40,9 +39,9 @@ impl Cartridge {
         );
 
         let prg_rom_start = 16 + header.trainer_size;
-        let prg_rom = load_prg_rom(&data, header.prg_rom_size, prg_rom_start)?;
+        let prg_rom = load_prg_rom(data, header.prg_rom_size, prg_rom_start)?;
         let chr_rom_start = prg_rom_start + header.prg_rom_size;
-        let chr_rom = load_chr_rom(&data, spec, chr_rom_start)?;
+        let chr_rom = load_chr_rom(data, spec, chr_rom_start)?;
 
         let instances = MapperInstances::new(spec);
 
@@ -53,6 +52,7 @@ impl Cartridge {
         let mut cart = Cartridge {
             prg_rom,
             chr_rom,
+            chr_rom_is_ram: chr_rom_size == 0,
             chr_ram,
             prg_ram,
             has_valid_save_data: false,
@@ -110,6 +110,20 @@ impl Cartridge {
 #[cfg(test)]
 mod tests {
     use super::Cartridge;
+
+    #[test]
+    fn chrless_cartridges_restore_pattern_memory_after_reopening() {
+        for mapper in [0, 2, 7] {
+            let mut rom = vec![0; 16 + 0x8000];
+            rom[..6].copy_from_slice(b"NES\x1a\x02\x00");
+            rom[6] = mapper << 4;
+            let mut cart = Cartridge::from_bytes(&rom).unwrap();
+            cart.write_chr(0x1234, 0x42);
+            let mut reopened = Cartridge::from_bytes(&rom).unwrap();
+            reopened.restore_state(&cart.snapshot_state());
+            assert_eq!(reopened.read_chr(0x1234), 0x42, "mapper {mapper}");
+        }
+    }
 
     #[test]
     fn load_skips_ines_trainer_before_prg_rom() {

@@ -713,6 +713,7 @@ struct origin_info {
 };
 
 #define MISC_MAGIC 0x4353494d
+#define REVIVE_INTERP_MAGIC 0x52564931
 struct misc_save_data {
 	u32 magic;
 	u32 gteBusyCycle;
@@ -724,7 +725,8 @@ struct misc_save_data {
 	u32 frame_counter;
 	int CdromFrontendId;
 	u32 save_counter;
-	u32 reserved[32];
+	u32 interp_magic, sub_cycle, load_sel, load_reg[2], load_val[2];
+	u32 reserved[25];
 };
 
 #define EX_SCREENPIC_SIZE (128 * 96 * 3)
@@ -764,7 +766,18 @@ int SaveState(const char *file) {
 	misc->save_counter = ++save_counter;
 	memset(misc->reserved, 0, sizeof(misc->reserved));
 
-	psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, NULL);
+	// Revive always uses the interpreter. Flushing pending loads can execute
+	// an instruction while saving. Keep the pipeline in reserved state space.
+	misc->interp_magic = 0;
+	if (psxCpu == &psxInt) {
+		misc->interp_magic = REVIVE_INTERP_MAGIC;
+		misc->sub_cycle = psxRegs.subCycle;
+		misc->load_sel = psxRegs.dloadSel;
+		misc->load_reg[0] = psxRegs.dloadReg[0];
+		misc->load_reg[1] = psxRegs.dloadReg[1];
+		memcpy(misc->load_val, psxRegs.dloadVal, sizeof(misc->load_val));
+	} else
+		psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, NULL);
 
 	SaveFuncs.write(f, (void *)PcsxHeader, 32);
 	SaveFuncs.write(f, (void *)&SaveVersion, sizeof(u32));
@@ -958,6 +971,17 @@ int LoadState(const char *file) {
 		psxMemOnIsolate((psxRegs.CP0.n.SR >> 16) & 1);
 
 	psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD_STATE, NULL);
+	if (psxCpu == &psxInt && misc->magic == MISC_MAGIC &&
+	    misc->interp_magic == REVIVE_INTERP_MAGIC) {
+		if (misc->load_sel > 1 || misc->load_reg[0] >= 32 ||
+		    misc->load_reg[1] >= 32 || misc->sub_cycle > 0xffff)
+			goto cleanup;
+		psxRegs.subCycle = misc->sub_cycle;
+		psxRegs.dloadSel = misc->load_sel;
+		psxRegs.dloadReg[0] = misc->load_reg[0];
+		psxRegs.dloadReg[1] = misc->load_reg[1];
+		memcpy(psxRegs.dloadVal, misc->load_val, sizeof(misc->load_val));
+	}
 
 	result = 0;
 cleanup:

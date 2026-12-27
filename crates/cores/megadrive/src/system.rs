@@ -156,6 +156,9 @@ impl Emulator {
         let state = rx
             .recv()
             .map_err(|e| format!("state decode channel receive failed: {e}"))??;
+        if !self.memory.cartridge().same_rom(state.memory.cartridge()) {
+            return Err("State belongs to another cartridge".into());
+        }
         *self = *state;
         self.memory.refresh_runtime_after_state_load();
         Ok(())

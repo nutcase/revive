@@ -63,9 +63,13 @@ impl Apu {
             return false;
         }
 
-        self.flush_pending_port_writes();
-
         let p = (port & 0x03) as usize;
+        // A read loop may be waiting for a status byte, not an echo. Once
+        // this transfer has had its catch-up window, use normal CPU timing.
+        if !std::mem::take(&mut self.echo_wait_pending[p]) {
+            return false;
+        }
+        self.flush_pending_port_writes();
         let target = self.port_latch[p];
         if self.cpu_visible_port_value(port) == target {
             return false;
@@ -381,6 +385,7 @@ impl Apu {
     }
 
     fn queue_cpu_port_write(&mut self, p: usize, value: u8) {
+        self.echo_wait_pending[p] = true;
         self.port_latch[p] = value;
         // CPU->APU ポート書き込みは常に遅延キュー経由で反映する。
         // step() 内で SMP 実行後に flush されるため、SPC は「1ステップ前」の
@@ -748,5 +753,30 @@ impl Apu {
         for (p, value) in self.pending_port_writes.drain(..) {
             self.inner.cpu_write_port(p, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Apu;
+
+    #[test]
+    fn repeated_status_reads_cannot_run_the_apu_ahead() {
+        let mut apu = Apu::new();
+        apu.write_port(0, 0x37);
+        let pending = apu.to_save_state();
+        apu.run_until_cpu_port_matches_latch(0, 64);
+        let after = apu.total_smp_cycles;
+        assert!(after > pending.cycle_counter);
+        for _ in 0..32 {
+            assert!(!apu.run_until_cpu_port_matches_latch(0, 64));
+        }
+        assert_eq!(apu.total_smp_cycles, after);
+        apu.load_from_save_state(&pending);
+        apu.run_until_cpu_port_matches_latch(0, 64);
+        assert_eq!(apu.total_smp_cycles, after);
+        apu.write_port(0, 0x38);
+        apu.run_until_cpu_port_matches_latch(0, 64);
+        assert!(apu.total_smp_cycles > after);
     }
 }

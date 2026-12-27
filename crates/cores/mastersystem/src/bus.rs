@@ -9,7 +9,7 @@ const ROM_BANK_SIZE: usize = 0x4000;
 
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
 pub struct Bus {
-    rom: Vec<u8>,
+    pub(super) rom: Vec<u8>,
     work_ram: [u8; WORK_RAM_SIZE],
     cart_ram: [u8; CART_RAM_SIZE],
     mapper_control: u8,

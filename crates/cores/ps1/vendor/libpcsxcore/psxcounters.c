@@ -602,9 +602,13 @@ s32 psxRcntFreeze( void *f, s32 Mode )
         rcnts[3].rate = 1;
         for( i = 0; i < CounterQuantity - 1; ++i )
         {
+            u32 saved_rate = rcnts[i].rate;
             _psxRcntWmode( i, rcnts[i].mode );
             count = (psxRegs.cycle - rcnts[i].cycleStart) / rcnts[i].rate;
-            if (count > 0x1000)
+            // Rewriting an in-range counter from whole ticks discards its
+            // phase, up to one scanline for the HSync clock. Only repair
+            // legacy values when the rate changed or the count overflowed.
+            if (count >= 0x10000 || (saved_rate != rcnts[i].rate && count > 0x1000))
                 _psxRcntWcount( i, count & 0xffff );
         }
         scheduleRcntBase();

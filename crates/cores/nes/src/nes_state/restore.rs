@@ -7,6 +7,19 @@ impl Nes {
         &mut self,
         save_state: &SaveState,
     ) -> crate::Result<()> {
+        if let Some(cart) = &save_state.cartridge_state {
+            if self
+                .bus
+                .get_cartridge_state()
+                .is_some_and(|loaded| loaded.mapper != cart.mapper)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "NES state mapper does not match loaded cartridge",
+                )
+                .into());
+            }
+        }
         self.restore_cpu_save_state(save_state);
         self.restore_bus_save_state(save_state)?;
         self.restore_cartridge_and_apu_save_state(save_state);

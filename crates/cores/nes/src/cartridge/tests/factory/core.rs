@@ -36,6 +36,7 @@ pub(in crate::cartridge::tests) fn base_cartridge(
     Cartridge {
         prg_rom,
         chr_rom,
+        chr_rom_is_ram: false,
         chr_ram,
         prg_ram,
         has_valid_save_data: false,

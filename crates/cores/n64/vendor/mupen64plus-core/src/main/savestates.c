@@ -81,6 +81,16 @@ static SDL_mutex *savestates_lock;
 static pthread_mutex_t savestates_lock;
 #endif
 
+#ifdef HAVE_THR_AL
+// Use only the reserved end of the 4 KiB native extension block. A tag
+// distinguishes older states, whose padding is zero.
+#define REVIVE_SEED_WORDS 128
+#define REVIVE_SEED_BYTES (4 + sizeof(uint32_t) * REVIVE_SEED_WORDS)
+#define REVIVE_AI_BYTES (4 + sizeof(uint32_t) * 2)
+extern void revive_reset_audio(const struct ai_controller *ai);
+extern void revive_video_seeds(uint32_t *values, int restore);
+#endif
+
 struct savestate_work {
     char *filepath;
     char *data;
@@ -971,6 +981,29 @@ int savestates_load_m64p(struct device* dev, const void *data)
             /* extra cp0 and cp2 state */
             *r4300_cp0_latch(&dev->r4300.cp0) = GETDATA(curr, uint64_t);
             *r4300_cp2_latch(&dev->r4300.cp2) = GETDATA(curr, uint64_t);
+#ifdef HAVE_THR_AL
+            unsigned char *seed_data = data_0001_0200 + sizeof(data_0001_0200) - REVIVE_SEED_BYTES;
+            const unsigned char *ai_data = seed_data - REVIVE_AI_BYTES;
+            if (curr <= ai_data && !memcmp(ai_data, "RVA1", 4)) {
+                uint32_t addresses[2];
+                memcpy(addresses, ai_data + 4, sizeof(addresses));
+                for (unsigned j = 0; j < 2; j++) {
+                    uint32_t carry = j && dev->ai.delayed_carry ? 0x2000 : 0;
+                    if (addresses[j] > RDRAM_MAX_SIZE - carry ||
+                        dev->ai.fifo[j].length > RDRAM_MAX_SIZE - carry - addresses[j] ||
+                        dev->ai.last_read > dev->ai.fifo[0].length) {
+                        free(savestateData);
+                        return 0;
+                    }
+                    dev->ai.fifo[j].address = addresses[j];
+                }
+            }
+            if (curr <= seed_data && !memcmp(seed_data, "RVS1", 4)) {
+                uint32_t seeds[REVIVE_SEED_WORDS];
+                memcpy(seeds, seed_data + 4, sizeof(seeds));
+                revive_video_seeds(seeds, 1);
+            }
+#endif
         }
     }
     else
@@ -1040,6 +1073,9 @@ int savestates_load_m64p(struct device* dev, const void *data)
         input.controllerCommand(-1, NULL);
     }
 
+#ifdef HAVE_THR_AL
+    revive_reset_audio(&dev->ai);
+#endif
     /* reset fb state */
     poweron_fb(&dev->dp.fb);
 
@@ -2044,6 +2080,22 @@ int savestates_save_m64p(const struct device* dev, void *data)
     PUTDATA(curr, uint64_t, *r4300_cp0_latch((struct cp0*)&dev->r4300.cp0));
     PUTDATA(curr, uint64_t, *r4300_cp2_latch((struct cp2*)&dev->r4300.cp2));
 
+#ifdef HAVE_THR_AL
+    char *seed_data = save->data + save->size - REVIVE_SEED_BYTES;
+    char *ai_data = seed_data - REVIVE_AI_BYTES;
+    if (curr <= ai_data) {
+        // The latest AI register alone cannot identify both pending transfers.
+        uint32_t addresses[2] = {dev->ai.fifo[0].address, dev->ai.fifo[1].address};
+        memcpy(ai_data, "RVA1", 4);
+        memcpy(ai_data + 4, addresses, sizeof(addresses));
+    }
+    if (curr <= seed_data) {
+        uint32_t seeds[REVIVE_SEED_WORDS];
+        revive_video_seeds(seeds, 0);
+        memcpy(seed_data, "RVS1", 4);
+        memcpy(seed_data + 4, seeds, sizeof(seeds));
+    }
+#endif
     init_work(&save->work, savestates_save_m64p_work);
     queue_work(&save->work);
 

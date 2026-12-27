@@ -264,25 +264,34 @@ void set_audio_format_via_libretro(void* user_data,
    ai->regs[AI_DACRATE_REG] = saved_ai_dacrate;
 }
 
-static void aiLenChanged(void* user_data, const void* buffer, size_t size)
+/* A restored DMA may resume before the next DAC rate notification. */
+void revive_reset_audio(const struct ai_controller *ai)
 {
-   uint32_t i;
-   int16_t *out      = NULL;
-   int16_t *raw_data = (int16_t*)buffer;
-   size_t frames     = size / 4;
-   uint8_t *p        = (uint8_t*)buffer;
+   unsigned rate = ai->regs[AI_DACRATE_REG] & 0x3fff;
+   GameFreq = rate ? ai->vi->clock / (1 + rate) : 44100;
+#ifdef __APPLE__
+   input_buf_frames = 0;
+   if (audio_converter)
+      AudioConverterReset(audio_converter);
+#else
+   retro_resampler_realloc(&resampler_audio_data, &resampler, "sinc", RESAMPLER_QUALITY_DONTCARE, 1.0);
+#endif
+}
 
-   /* Byte swap - handles endianness and channel order from N64 format */
-   for (i = 0; i < size; i += 4)
+/* DMA data belongs to the guest. Swap the two 16-bit channels only in
+ * private storage; the same RDRAM bytes may be played more than once. */
+static void revive_copy_stereo(int16_t *dst, const uint8_t *src, size_t frames)
+{
+   for (size_t i = 0; i < frames; ++i, src += 4, dst += 2)
    {
-      p[i ] ^= p[i + 2];
-      p[i + 2] ^= p[i ];
-      p[i ] ^= p[i + 2];
-      p[i + 1] ^= p[i + 3];
-      p[i + 3] ^= p[i + 1];
-      p[i + 1] ^= p[i + 3];
+      memcpy(dst, src + 2, 2);
+      memcpy(dst + 1, src, 2);
    }
+}
 
+static void convert_audio_block(const uint8_t *raw_data, size_t frames)
+{
+   int16_t *out = NULL;
 #ifdef __APPLE__
    /* Create or recreate converter if sample rate changed */
    if (!audio_converter || converter_input_rate != (unsigned)GameFreq)
@@ -304,7 +313,7 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
               (input_buf_frames - to_drop) * 4);
       input_buf_frames -= to_drop;
    }
-   memcpy(converter_input_buf + input_buf_frames * 2, raw_data, frames * 4);
+   revive_copy_stereo(converter_input_buf + input_buf_frames * 2, raw_data, frames);
    input_buf_frames += frames;
 
    /* Wait until we have enough data for the resampling filter margin */
@@ -364,10 +373,16 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
    double ratio;
    struct resampler_data data = {0};
 
+   if (!resampler || !resampler_audio_data)
+      return;
 audio_batch:
    out               = NULL;
    ratio             = 44100.0 / GameFreq;
-   max_frames        = (GameFreq > 44100) ? MAX_AUDIO_FRAMES : (size_t)(MAX_AUDIO_FRAMES / ratio - 1);
+   if (ratio >= MAX_AUDIO_FRAMES)
+      return;
+   max_frames = (ratio <= 1.0) ? MAX_AUDIO_FRAMES : (size_t)((MAX_AUDIO_FRAMES - 1) / ratio);
+   if (!max_frames)
+      return;
    remain_frames     = 0;
 
    if (frames > max_frames)
@@ -381,7 +396,9 @@ audio_batch:
    data.input_frames = frames;
    data.ratio        = ratio;
 
-   convert_s16_to_float(audio_in_buffer_float, raw_data, frames * 2, 1.0f);
+   /* The output scratch buffer is idle until after resampling. */
+   revive_copy_stereo(audio_out_buffer_s16, raw_data, frames);
+   convert_s16_to_float(audio_in_buffer_float, audio_out_buffer_s16, frames * 2, 1.0f);
    resampler->process(resampler_audio_data, &data);
    convert_float_to_s16(audio_out_buffer_s16, audio_out_buffer_float, data.output_frames * 2);
 
@@ -395,28 +412,24 @@ audio_batch:
    }
    if (remain_frames)
    {
-      raw_data = raw_data + frames * 2;
+      raw_data += frames * 4;
       frames   = remain_frames;
       goto audio_batch;
    }
 #endif
 }
 
-/* Abuse core & audio plugin implementation details to obtain the desired effect. */
 void push_audio_samples_via_libretro(void* user_data, const void* buffer, size_t size)
 {
-   struct ai_controller* ai = (struct ai_controller*)user_data;
-   uint32_t saved_ai_length = ai->regs[AI_LEN_REG];
-   uint32_t saved_ai_dram = ai->regs[AI_DRAM_ADDR_REG];
-
-   /* notify plugin of new samples to play.
-    * Exploit the fact that buffer points in ai->ri->rdram.dram to retrieve dram_addr_reg value */
-   ai->regs[AI_DRAM_ADDR_REG] = (uint8_t*)buffer - (uint8_t*)g_dev.ri.rdram->dram;
-   ai->regs[AI_LEN_REG] = size;
-
-   aiLenChanged(user_data, buffer, size);
-
-   /* restore original registers vlaues */
-   ai->regs[AI_LEN_REG]       = saved_ai_length;
-   ai->regs[AI_DRAM_ADDR_REG] = saved_ai_dram;
+   const uint8_t *src = buffer;
+   size_t frames = size / 4;
+   (void)user_data;
+   /* A DMA need not fit in the converter's input buffer. */
+   while (frames && MAX_AUDIO_FRAMES)
+   {
+      size_t block = frames > MAX_AUDIO_FRAMES ? MAX_AUDIO_FRAMES : frames;
+      convert_audio_block(src, block);
+      src += block * 4;
+      frames -= block;
+   }
 }

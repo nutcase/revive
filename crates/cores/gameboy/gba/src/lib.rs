@@ -247,6 +247,10 @@ impl GbaEmulator {
         self.bus.set_keyinput_pressed_mask(pressed_mask);
     }
 
+    pub fn backup_sizes(&self) -> &'static [usize] {
+        self.bus.backup_sizes()
+    }
+
     pub fn has_backup(&self) -> bool {
         self.bus.has_backup()
     }
