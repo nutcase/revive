@@ -9,6 +9,7 @@ const UART_LIMIT: usize = 64 * 1024;
 #[derive(Default)]
 pub(super) struct Io {
     vif: [[u32; 2]; 2],
+    pub links: [crate::sif::Link; 2],
     pub sif: [u32; 4],
     timers: [Timer; 4],
     status: u32,
@@ -33,10 +34,37 @@ impl Io {
         }
     }
 
+    pub fn tick_sif(
+        &mut self,
+        mem: &mut crate::memory::Memory,
+        enabled: u32,
+    ) -> Result<u32, String> {
+        let mut done = 0;
+        if self.dma_ctrl & 1 != 0 && self.dma_enable & 0x10000 == 0 {
+            for (i, link) in self.links.iter_mut().enumerate() {
+                if enabled & (0x800 << (i * 4)) == 0 {
+                    continue;
+                }
+                let (ee, iop) = if i == 0 {
+                    link.send_to_ee(mem)?
+                } else {
+                    link.send_to_iop(mem)?
+                };
+                if ee {
+                    self.dma_stat |= 1 << (5 + i);
+                }
+                if iop {
+                    done |= 1 << (2 + i);
+                }
+            }
+        }
+        Ok(done)
+    }
+
     pub fn pending(&self) -> (bool, bool) {
         (
             self.status & self.mask != 0,
-            self.dma_stat & (self.dma_stat >> 16) & D2_DONE != 0,
+            self.dma_stat & (self.dma_stat >> 16) & (D2_DONE | 0x60) != 0,
         )
     }
 
@@ -83,6 +111,9 @@ impl Io {
             0x1000_a000 => self.gif_ctrl,
             0x1000_a010 => self.gif_addr,
             0x1000_a020 => self.gif_count,
+            0x1000c000..=0x1000c030 | 0x1000c400..=0x1000c430 if p & 15 == 0 => {
+                self.links[(p >> 10 & 1) as usize].ee[(p >> 4 & 3) as usize]
+            }
             0x1000_e000 => self.dma_ctrl,
             0x1000_e010 => self.dma_stat,
             0x1000_f000 => self.status,
@@ -111,6 +142,14 @@ impl Io {
             }
             0x1000_a010 => self.gif_addr = value & !15,
             0x1000_a020 => self.gif_count = value & 0xffff,
+            0x1000c000..=0x1000c030 | 0x1000c400..=0x1000c430 if p & 15 == 0 => {
+                let index = (p >> 4 & 3) as usize;
+                self.links[(p >> 10 & 1) as usize].ee[index] = match index {
+                    0 => value,
+                    2 => value & 65535,
+                    _ => value & !15,
+                };
+            }
             0x1000_e000 => self.dma_ctrl = value,
             0x1000_e010 => {
                 self.dma_stat &= !(value & 0xffff);

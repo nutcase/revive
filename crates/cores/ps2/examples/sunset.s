@@ -13,8 +13,14 @@ base:
 .long end-base,end-base,5,0x1000
 
 .org 0x100
+# Configure DISPLAY1 explicitly when inheriting a BIOS display mode.
+lui   $12,0x1200
+lui   $13,0x000e
+ori   $13,$13,0xf13f               # DH=239, DW=319
+dsll32 $13,$13,0
+sd    $13,0x80($12)
 lui   $8,0x10
-ori   $8,$8,0x140
+ori   $8,$8,0x150
 lui   $9,0x1000
 ori   $9,$9,0x6000
 lui   $10,0x10
@@ -27,5 +33,5 @@ bne   $8,$10,send
 nop
 break 0
 
-.org 0x140
+.org 0x150
 .include "sunset-packet.inc"

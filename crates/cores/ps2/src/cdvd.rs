@@ -1,0 +1,390 @@
+//! CDVD N commands and IOP DMA channel 3. Transfers advance at most one
+//! sector per IOP step and can span multiple separately armed DMA buffers.
+use crate::{
+    disc::{Disc, Media, SECTOR},
+    memory::Memory,
+};
+
+const START: u32 = 1 << 24;
+const PAUSED: u8 = 0x0a;
+const BAD_ARGUMENT: u8 = 0x22;
+const NO_DISC: u8 = 0x12;
+const OUT_OF_RANGE: u8 = 0x30;
+
+#[derive(Default)]
+pub(super) struct Drive {
+    disc: Option<Disc>,
+    pub sectors_read: u64,
+    command: u8,
+    params: [u8; 16],
+    param_count: usize,
+    error: u8,
+    status: u8,
+    sticky: u8,
+    irq: u8,
+    lba: u32,
+    remaining: u32,
+    data: Vec<u8>,
+    offset: usize,
+    madr: u32,
+    bcr: u32,
+    chcr: u32,
+    dma_left: u64,
+}
+impl Drive {
+    pub fn insert(&mut self, disc: Disc) {
+        self.disc = Some(disc);
+        self.set_status(PAUSED);
+    }
+    fn set_status(&mut self, s: u8) {
+        self.status = s;
+        self.sticky |= s;
+    }
+    fn finish(&mut self, error: u8) {
+        self.error = error;
+        self.remaining = 0;
+        self.offset = 0;
+        self.irq |= 2;
+        if error != 0 {
+            self.set_status(0x20);
+            self.chcr &= !START;
+        }
+    }
+
+    pub fn read(&self, p: u32) -> Result<u32, String> {
+        Ok(match p {
+            0x1f402004 => self.command.into(),
+            0x1f402005 => {
+                if self.remaining != 0 {
+                    0x80
+                } else {
+                    0x40 | u32::from(self.error != 0)
+                }
+            }
+            0x1f402006 => self.error.into(),
+            0x1f402008 => self.irq.into(),
+            0x1f40200a => self.status.into(),
+            0x1f40200b => self.sticky.into(),
+            0x1f40200f => match self.disc.as_ref().map(|d| d.media) {
+                None => 0,
+                Some(Media::Cd) => 0x12,
+                Some(Media::Dvd) => 0x14,
+            },
+            0x1f8010b0 => self.madr,
+            0x1f8010b4 => self.bcr,
+            0x1f8010b8 => self.chcr,
+            _ => return Err(format!("unsupported CDVD read {p:#010x}")),
+        })
+    }
+
+    pub fn write(&mut self, p: u32, v: u32) -> Result<(), String> {
+        match p {
+            0x1f402004 => self.start(v as u8),
+            0x1f402005 => {
+                if self.param_count < self.params.len() {
+                    self.params[self.param_count] = v as u8;
+                }
+                self.param_count = self.param_count.saturating_add(1);
+            }
+            0x1f402006 if matches!(v, 0x80 | 0x84) => (), // transfer mode selected by TOC media
+            0x1f402007 => {
+                self.param_count = 0;
+                self.chcr &= !START;
+                self.set_status(if self.disc.is_some() { PAUSED } else { 0 });
+                self.finish(0);
+            }
+            0x1f402008 => self.irq &= !(v as u8),
+            0x1f40203a if v == 0 => (), // plain data only
+            0x1f8010b0 => self.madr = v & 0x00ff_fffc,
+            0x1f8010b4 => self.bcr = v,
+            0x1f8010b8 => {
+                self.chcr = v;
+                if v & START != 0 {
+                    if v & 0x703 != 0x200 || self.bcr >> 16 == 0 {
+                        return Err(format!("unsupported DMA3 CHCR={v:#x} BCR={:#x}", self.bcr));
+                    }
+                    self.dma_left = self.block_bytes() * u64::from(self.bcr >> 16);
+                }
+            }
+            _ => return Err(format!("unsupported CDVD write {p:#010x}={v:#x}")),
+        }
+        Ok(())
+    }
+
+    fn block_bytes(&self) -> u64 {
+        match self.bcr & 0xffff {
+            0 => 65536 * 4,
+            n => u64::from(n) * 4,
+        }
+    }
+
+    fn start(&mut self, cmd: u8) {
+        let count = std::mem::take(&mut self.param_count);
+        let Some(params) = self.params.get(..count) else {
+            return self.finish(BAD_ARGUMENT);
+        };
+        self.command = cmd;
+        self.error = 0;
+        self.offset = 0;
+        if self.remaining != 0 {
+            return self.finish(BAD_ARGUMENT);
+        }
+        if cmd <= 1 && params.is_empty() {
+            return self.finish(0);
+        }
+        let Some(disc) = &self.disc else {
+            return self.finish(NO_DISC);
+        };
+        match cmd {
+            2..=4 if params.is_empty() => {
+                if cmd != 4 {
+                    self.lba = 0;
+                }
+                self.set_status(if cmd == 3 { 0 } else { PAUSED });
+            }
+            5 if params.len() == 4 => {
+                let lba = u32::from_le_bytes(params[..4].try_into().unwrap());
+                if lba >= disc.sectors {
+                    return self.finish(OUT_OF_RANGE);
+                }
+                self.lba = lba;
+                self.set_status(PAUSED);
+            }
+            6 | 8 if (8..=11).contains(&params.len()) => {
+                let lba = u32::from_le_bytes(params[..4].try_into().unwrap());
+                let count = u32::from_le_bytes(params[4..8].try_into().unwrap());
+                if count == 0
+                    || (cmd == 8 && disc.media != Media::Dvd)
+                    || (cmd == 6 && matches!(params.get(10), Some(1 | 2)))
+                {
+                    return self.finish(BAD_ARGUMENT);
+                }
+                if lba >= disc.sectors || count > disc.sectors - lba {
+                    return self.finish(OUT_OF_RANGE);
+                }
+                self.lba = lba;
+                self.remaining = count;
+                self.set_status(6);
+                return;
+            }
+            9 if params.len() <= 1 => {
+                let mut toc = [0; 2064];
+                let len = disc.toc(&mut toc);
+                self.data.clear();
+                self.data.extend_from_slice(&toc[..len]);
+                self.remaining = 1;
+                return;
+            }
+            _ => return self.finish(BAD_ARGUMENT),
+        }
+        self.finish(0)
+    }
+
+    pub fn interrupt(&self) -> bool {
+        self.irq != 0
+    }
+
+    // True on DMA completion. Disc completion is separate from DMA completion.
+    pub fn tick(&mut self, mem: &mut Memory) -> Result<bool, String> {
+        if self.remaining == 0 || self.chcr & START == 0 {
+            return Ok(false);
+        }
+        if self.offset == 0 && self.command != 9 {
+            let header = if self.command == 8 { 12 } else { 0 };
+            self.data.resize(if header == 0 { SECTOR } else { 2064 }, 0);
+            if header != 0 {
+                self.data.fill(0);
+                self.data[..4].copy_from_slice(&(0x20030000 + self.lba).to_be_bytes());
+            }
+            self.disc
+                .as_mut()
+                .ok_or("read without disc")?
+                .read(self.lba, &mut self.data[header..header + SECTOR])?;
+            self.sectors_read += 1;
+        }
+        let n = self.dma_left.min((self.data.len() - self.offset) as u64) as usize;
+        if self.madr + n as u32 > 0x200000 {
+            return Err(format!("DMA3 outside IOP RAM at {:#010x}", self.madr));
+        }
+        mem.write(
+            0x1c000000 + self.madr,
+            &self.data[self.offset..self.offset + n],
+        )?;
+        self.madr += n as u32;
+        self.offset += n;
+        self.dma_left -= n as u64;
+        self.bcr = (self.bcr & 65535) | ((self.dma_left.div_ceil(self.block_bytes()) as u32) << 16);
+        if self.offset == self.data.len() {
+            self.offset = 0;
+            self.remaining -= 1;
+            if self.command != 9 {
+                self.lba += 1;
+            }
+            if self.remaining == 0 {
+                if self.dma_left != 0 {
+                    return Err(format!(
+                        "DMA3 requests {} bytes beyond CDVD payload",
+                        self.dma_left
+                    ));
+                }
+                self.set_status(PAUSED);
+                self.finish(0);
+            }
+        }
+        if self.dma_left == 0 {
+            self.chcr &= !START;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::File,
+        io::Write,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Image(PathBuf);
+    impl Drop for Image {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    impl Image {
+        fn new() -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "revive-{}-{}.iso",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut file = File::create_new(&path).unwrap();
+            for lba in 0..32u8 {
+                let mut sector = [lba; SECTOR];
+                if lba == 16 {
+                    sector[..7].copy_from_slice(b"\x01CD001\x01");
+                    sector[80..88].copy_from_slice(&[32, 0, 0, 0, 0, 0, 0, 32]);
+                    sector[128..132].copy_from_slice(&[0, 8, 8, 0]);
+                }
+                file.write_all(&sector).unwrap();
+            }
+            Self(path)
+        }
+        fn drive(&self, media: Media) -> Drive {
+            let mut drive = Drive::default();
+            drive.insert(Disc::open(&self.0, Some(media)).unwrap());
+            drive
+        }
+    }
+    fn dma(d: &mut Drive, dst: u32, words: u32, blocks: u32) {
+        d.write(0x1f8010b0, dst).unwrap();
+        d.write(0x1f8010b4, (blocks << 16) | words).unwrap();
+        d.write(0x1f8010b8, 0x41000200).unwrap();
+    }
+    fn read(d: &mut Drive, cmd: u32, lba: u32, count: u32) {
+        for byte in lba
+            .to_le_bytes()
+            .into_iter()
+            .chain(count.to_le_bytes())
+            .chain([16, 0x85, 0])
+        {
+            d.write(0x1f402005, byte.into()).unwrap();
+        }
+        d.write(0x1f402004, cmd).unwrap();
+    }
+    #[test]
+    fn descriptor_and_track_bounds() {
+        let img = Image::new();
+        let mut disc = Disc::open(&img.0, None).unwrap();
+        assert_eq!(disc.media, Media::Cd);
+        assert!(disc.read(32, &mut [0; SECTOR]).is_err());
+        let f = File::options().write(true).open(&img.0).unwrap();
+        f.set_len(31 * 2048).unwrap();
+        assert!(Disc::open(&img.0, None).is_err());
+        assert!(disc.read(31, &mut [0; SECTOR]).is_err());
+        f.set_len(32 * 2048 - 1).unwrap();
+        assert!(Disc::open(&img.0, None).is_err());
+        f.set_len(0).unwrap();
+        f.set_len(32 * 2048).unwrap();
+        assert!(Disc::open(&img.0, None).is_err());
+    }
+    #[test]
+    fn split_dma_and_command_completion_are_independent() {
+        let img = Image::new();
+        let mut d = img.drive(Media::Cd);
+        let mut mem = Memory::new(vec![], vec![]);
+        assert_eq!(d.read(0x1f40200f).unwrap(), 0x12);
+        read(&mut d, 6, 29, 3);
+        assert!(!d.tick(&mut mem).unwrap());
+        dma(&mut d, 0, 512, 2);
+        assert!(!d.tick(&mut mem).unwrap());
+        assert_eq!(d.read(0x1f8010b4).unwrap(), 0x10200);
+        assert!(d.tick(&mut mem).unwrap());
+        assert_eq!(d.read(0x1f402005).unwrap(), 0x80);
+        assert!(!d.interrupt());
+        assert_eq!(mem.read::<4>(0x1c0007fe).unwrap(), [29, 29, 30, 30]);
+        dma(&mut d, 0x1000, 256, 1);
+        assert!(d.tick(&mut mem).unwrap());
+        assert!(!d.interrupt());
+        dma(&mut d, 0x1800, 256, 1);
+        assert!(d.tick(&mut mem).unwrap());
+        assert_eq!(mem.read::<4>(0x1c001bfc).unwrap(), [31; 4]);
+        assert_eq!(d.sectors_read, 3);
+        assert_eq!(d.read(0x1f402005).unwrap(), 0x40);
+        assert_eq!(d.read(0x1f402008).unwrap(), 2);
+        d.write(0x1f402008, 2).unwrap();
+        assert!(!d.interrupt());
+    }
+    #[test]
+    fn dvd_toc_and_framed_sector() {
+        let img = Image::new();
+        let mut d = img.drive(Media::Dvd);
+        let mut mem = Memory::new(vec![], vec![]);
+        assert_eq!(d.read(0x1f40200f).unwrap(), 0x14);
+        dma(&mut d, 0, 4, 129);
+        d.write(0x1f402004, 9).unwrap();
+        assert!(d.tick(&mut mem).unwrap());
+        assert_eq!(mem.read::<4>(0x1c000014).unwrap(), [0, 3, 0, 31]);
+        dma(&mut d, 0, 516, 1);
+        read(&mut d, 8, 21, 1);
+        assert!(d.tick(&mut mem).unwrap());
+        assert_eq!(mem.read::<4>(0x1c000000).unwrap(), [0x20, 3, 0, 21]);
+        assert_eq!(mem.read::<SECTOR>(0x1c00000c).unwrap(), [21; SECTOR]);
+        assert_eq!(mem.read::<4>(0x1c00080c).unwrap(), [0; 4]);
+    }
+    #[test]
+    fn invalid_read_recovery_break_and_dma_bounds() {
+        let img = Image::new();
+        let mut d = Drive::default();
+        let mut mem = Memory::new(vec![], vec![]);
+        read(&mut d, 6, 0, 1);
+        assert_eq!(d.error, NO_DISC);
+        d = img.drive(Media::Cd);
+        for (lba, n) in [(u32::MAX, 1), (31, 2), (1, u32::MAX)] {
+            dma(&mut d, 0, 512, 1);
+            read(&mut d, 6, lba, n);
+            assert_eq!(d.error, OUT_OF_RANGE);
+            assert_eq!(d.chcr & START, 0);
+            assert_eq!(d.sectors_read, 0);
+        }
+        read(&mut d, 6, 0, 0);
+        assert_eq!(d.error, BAD_ARGUMENT);
+        dma(&mut d, 0, 512, 2);
+        read(&mut d, 6, 30, 2);
+        assert!(!d.tick(&mut mem).unwrap());
+        d.write(0x1f402007, 1).unwrap();
+        assert!(!d.tick(&mut mem).unwrap());
+        assert_eq!(d.error, 0);
+        assert_eq!(d.chcr & START, 0);
+        assert_eq!(mem.read::<4>(0x1c000800).unwrap(), [0; 4]);
+        dma(&mut d, 0x1ffffc, 512, 1);
+        read(&mut d, 6, 25, 1);
+        assert!(d.tick(&mut mem).is_err());
+        assert_eq!(mem.read::<4>(0x1c1ffffc).unwrap(), [0; 4]);
+    }
+}

@@ -271,3 +271,71 @@ fn vif_fifos_have_independent_state_and_reset() {
     assert_eq!(io.read(0x10003840).unwrap(), 0);
     assert!(io.vif_fifo(0x10005000, 0xff000000).is_err());
 }
+
+#[test]
+fn unaligned_doubleword_pairs_cover_all_offsets() {
+    let source: [u8; 16] = std::array::from_fn(|i| i as u8 + 0x80);
+    for i in 0..8 {
+        let mut m = rom(&[
+            0x24080000 | i,
+            0x69090007,
+            0x6d090000, // LDL/LDR
+            0xb1090017,
+            0xb5090010,
+            13, // SDL/SDR
+        ]);
+        m.mem.write(0, &source).unwrap();
+        m.run_until_break(6).unwrap();
+        let mut expected = [0; 16];
+        let offset = i as usize;
+        expected[offset..offset + 8].copy_from_slice(&source[offset..offset + 8]);
+        assert_eq!(m.mem.read::<16>(16).unwrap(), expected);
+    }
+}
+
+#[test]
+fn multiply_add_and_pack_both_accumulators() {
+    let mut m = rom(&[
+        0x2408ffff, 0x24090003, 0x71095000, 0x71095821, 0x70006030, 13,
+    ]);
+    m.lo = 1;
+    m.run_until_break(6).unwrap();
+    assert_eq!(m.regs[10] as u64, (-2i64) as u64);
+    assert_eq!(m.regs[12], 0x00000002_fffffffd_ffffffff_fffffffe);
+}
+
+#[test]
+fn sif_chain_waits_for_receiver_and_delivers_reply() {
+    let mut m = rom(&[]);
+    let io = &mut m.io;
+    io.write(0x1000e000, 1).unwrap();
+    io.write(0x1000e010, 0x60 << 16).unwrap();
+    let data = [0x67; 16];
+    // Two EE REF tags point at an IOP destination tag and its payload.
+    for (p, tag) in [
+        (0, 0x00000020_30000001u64),
+        (16, 0x00000030_00000001),
+        (32, 0x00000004_80000040),
+    ] {
+        m.mem.write(p, &tag.to_le_bytes()).unwrap();
+    }
+    m.mem.write(48, &data).unwrap();
+    io.write(0x1000c400, 0x105).unwrap();
+    assert_eq!(io.tick_sif(&mut m.mem, 0x8000).unwrap(), 0);
+    assert_eq!(io.read(0x1000c430).unwrap(), 0);
+    io.links[1].iop[2] = 0x01000700;
+    assert_eq!(io.tick_sif(&mut m.mem, 0x8000).unwrap(), 0);
+    assert_eq!(io.tick_sif(&mut m.mem, 0x8000).unwrap(), 8);
+    assert_eq!(m.mem.read::<16>(0x1c000040).unwrap(), data);
+    assert!(io.pending().1);
+    io.write(0x1000e010, 64).unwrap();
+    assert!(!io.pending().1);
+    let tag = 0x00000080_90000001_00000004_80000040u128;
+    m.mem.write(0x1c000000, &tag.to_le_bytes()).unwrap();
+    io.links[0].iop[2] = 0x01000701;
+    io.write(0x1000c000, 0x184).unwrap();
+    assert_eq!(io.tick_sif(&mut m.mem, 0x800).unwrap(), 4);
+    assert_eq!(m.mem.read::<16>(128).unwrap(), data);
+    assert_eq!(io.read(0x1000c000).unwrap() & 0x100, 0);
+    assert_eq!(io.read(0x1000e010).unwrap() & 0xffff, 32);
+}

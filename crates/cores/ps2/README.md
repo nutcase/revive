@@ -3,7 +3,7 @@
 This is a standalone Rust workspace member with no dependencies. Revive's SDL
 launcher does not yet offer PS2. The Rust tests and the two synthetic demos
 run offline without firmware.
-The optional boot regression uses a local copy of OpenPS2BIOS.
+The optional BIOS and ISO regressions use a local copy of OpenPS2BIOS.
 
 ## Boot OpenPS2BIOS
 
@@ -33,8 +33,46 @@ cargo run --release --locked -p ps2-core --example boot -- roms/ps2/rom0.bin 250
 
 The step limit and output path are optional. The probe stops on a drawn
 field or EE BREAK. Errors report recent EE addresses and captured consoles.
-Retail BIOS boot is unverified. The drive only reports an empty tray.
-There is no disc loading or game playback yet.
+Retail BIOS boot and commercial game compatibility are unverified.
+
+## Boot a local ISO through the CD/DVD drive
+
+The standalone probe accepts a read-only ISO9660 image with 2,048-byte
+sectors. It checks the primary volume descriptor and reads sectors on demand.
+The guest BIOS locates `SYSTEM.CNF`, resolves `BOOT2` and loads the executable.
+
+```sh
+cargo run --release --locked -p ps2-core --example boot -- \
+  --iso roms/ps2/demo.iso roms/ps2/OpenPS2BIOS-0.8.bin
+```
+
+ISO mode continues past the BIOS screens to EE BREAK, an unsupported
+operation or the step limit (default 400 million). To capture the second
+drawn field, use a fresh output path and an explicit step limit.
+
+```sh
+cargo run --release --locked -p ps2-core --example boot -- \
+  --iso roms/ps2/demo.iso --dvd --field 2 \
+  roms/ps2/OpenPS2BIOS-0.8.bin 40000000 starting.ppm
+```
+
+ISO files lack a reliable physical media type. The default is CD up to
+360,000 sectors and DVD for larger images. Use `--cd` or `--dvd` after the ISO
+path to override this heuristic. The current limit is 2,298,496 sectors for
+single-layer DVD. Raw tracks, audio tracks, dual-layer DVDs, disc swapping
+and compressed images are unsupported.
+
+On macOS the following regression builds a temporary homebrew ISO with
+`hdiutil`, boots it as both media types, and compares each complete PPM
+byte for byte with direct ELF execution.
+
+```sh
+PATH="$(brew --prefix llvm)/bin:$PATH" crates/cores/ps2/examples/iso.sh
+```
+
+The generated demo ISO, logs and images stay under `target/ps2-iso.*/`.
+The script requires the v0.8 ROM described above. The normal Rust test
+suite has no firmware or external image dependency.
 
 ## Synthetic probes on macOS
 
@@ -56,7 +94,7 @@ hash as the direct ELF demo.
 The sunset script assembles an original MIPS program with a single ELF load segment,
 executes it on the Rust interpreter and checks the PPM file with shasum.
 Outputs live in a fresh `target/ps2-sunset.*` directory. On Apple M2 the
-arm64 release executable reached BREAK after 1,642 guest instructions.
+arm64 release executable reached BREAK after 1,647 guest instructions.
 The program sends one GIF tag and 326 payload quadwords, including 152 flat
 sprites. Its 320 × 240 RGB output matched the source rectangles at all
 76,800 pixels. This checks the implemented path only. It does not measure
@@ -80,8 +118,13 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   privilege enforcement or cache model. CACHE and PREF have no effect.
 - The IOP implements a MIPS I subset with branch and load delays, system
   calls, interrupt dispatch, timer 5 target interrupts and 2 MiB shared RAM.
-  SIF flags and some DMA setup registers are latched. SIF DMA is incomplete.
+  SIF0 and SIF1 implement a subset of bidirectional chain transfers and
+  completion interrupts. Both ends must be armed. FIFO timing is omitted.
   Timing approximates one IOP step for every eight EE steps.
+- The CD/DVD drive supports status, standby, stop, pause, seek, user data
+  reads, framed DVD reads, a synthesized single-track TOC and cancellation.
+  IOP DMA3 moves at most one sector per IOP step and accepts split transfers.
+  Seek latency, spindle speed, retry timing and S commands are unmodeled.
 - VIF reset, STCYCL and STMOD are available. The GIF FIFO accepts direct
   SQ and normal channel 2 DMA. Only PACKED packets with a single A+D
   descriptor are supported. Untextured sprites, context 1 offsets and
@@ -93,6 +136,9 @@ Hardware references used for this experiment include
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
 [boot sequence](https://israpps.github.io/ps2tek/PS2/BIOS/BootProcess.html),
 [RDRAM initialization](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html),
+[CDVD commands](https://israpps.github.io/ps2tek/#cdvdncommands),
+[IOP DMA](https://israpps.github.io/ps2tek/#iopdma),
+[SIF DMA](https://israpps.github.io/ps2tek/#sifdma),
 [IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),
 [GIF tags](https://israpps.github.io/ps2tek/PS2/GIF/GIFtags.html),

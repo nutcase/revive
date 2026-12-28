@@ -9,6 +9,7 @@ use crate::{
 const RAM: u32 = 0x1c00_0000;
 #[derive(Default)]
 pub(super) struct Iop {
+    pub drive: crate::cdvd::Drive,
     pub pc: u32,
     next: u32,
     delay: bool,
@@ -21,7 +22,6 @@ pub(super) struct Iop {
     // Register latches for I_STAT/MASK/CTRL, DMAC and timer setup.
     control: [u32; 3],
     dma: [u32; 8],
-    sif1: [u32; 4],
     timer: [u32; 3],
 }
 impl Iop {
@@ -31,6 +31,7 @@ impl Iop {
             next: RESET_VECTOR + 4,
             ..Self::default()
         };
+        cpu.dma[7] = 1; // DMA interrupt enable
         cpu.cop[15] = 0x1f;
         cpu.cop[12] = 1 << 22;
         cpu
@@ -50,13 +51,15 @@ impl Iop {
                 });
             }
             0x1d000000 | 0x1d000010 | 0x1d000020 | 0x1d000030 => io.sif[((p >> 4) & 3) as usize],
-            0x1f402005 => 0x40,           // drive ready
-            0x1f40200a | 0x1f40200f => 0, // closed tray, no disc
+            0x1f402000..=0x1f40203f if n == 1 => self.drive.read(p)?,
+            0x1f8010b0..=0x1f8010b8 if n == 4 => self.drive.read(p)?,
             0x1f801070 | 0x1f801074 => self.control[((p >> 2) & 3) as usize],
             0x1f801078 => std::mem::take(&mut self.control[2]),
             0x1f8010f0 | 0x1f8010f4 => self.dma[((p >> 2) & 3) as usize],
             0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize],
-            0x1f801530..=0x1f80153c => self.sif1[((p >> 2) & 3) as usize],
+            0x1f801520..=0x1f80153c if n == 4 => {
+                io.links[(p >> 4 & 1) as usize].iop[((p >> 2) & 3) as usize]
+            }
             0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize],
             _ => return Err(format!("unmapped {n}-byte read {p:#010x}")),
         };
@@ -80,6 +83,8 @@ impl Iop {
             0x1d000010 => io.sif[1] = value,
             0x1d000020 => io.sif[2] &= !value,
             0x1d000030 => io.sif[3] |= value,
+            0x1f402000..=0x1f40203f if n == 1 => self.drive.write(p, value)?,
+            0x1f8010b0..=0x1f8010b8 if n == 4 => self.drive.write(p, value)?,
             0x1f802080 => {
                 if self.output.len() >= 65536 {
                     return Err("console capture limit reached".into());
@@ -88,9 +93,13 @@ impl Iop {
             }
             0x1f801070 => self.control[0] &= value,
             0x1f801074 | 0x1f801078 => self.control[((p >> 2) & 3) as usize] = value,
-            0x1f8010f0 | 0x1f8010f4 => self.dma[((p >> 2) & 3) as usize] = value,
+            0x1f8010f0 => self.dma[0] = value,
+            0x1f8010f4 => self.dma[1] = (self.dma[1] & !value & 0x7f000000) | (value & 0x00ffffff),
+            0x1f801574 => self.dma[5] = (self.dma[5] & !value & 0x3f000000) | (value & 0x003fffff),
             0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize] = value,
-            0x1f801530..=0x1f80153c => self.sif1[((p >> 2) & 3) as usize] = value,
+            0x1f801520..=0x1f80153c if n == 4 => {
+                io.links[(p >> 4 & 1) as usize].iop[((p >> 2) & 3) as usize] = value
+            }
             0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize] = value,
             _ => return Err(format!("unmapped {n}-byte write {p:#010x}={value:#010x}")),
         }
@@ -111,9 +120,40 @@ impl Iop {
         self.delay = false;
     }
 
+    fn tick_dma(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
+        // DPCR2 channels 9/10 bridge IOP and EE. DPCR channel 3 reads CDVD.
+
+        if self.dma[6] & 1 != 0 {
+            let done = io.tick_sif(mem, self.dma[4])?;
+            self.dma[5] |= (done & (self.dma[5] >> 16)) << 24;
+        }
+        if self.dma[0] & 0x8000 != 0
+            && self.dma[6] & 1 != 0
+            && self.drive.tick(mem)?
+            && self.dma[1] & (1 << 19) != 0
+        {
+            self.dma[1] |= 1 << 27;
+        }
+        if self.drive.interrupt() {
+            self.control[0] |= 1 << 2
+        }
+        let pending = (self.dma[1] | self.dma[5]) & 0x7f000000 != 0;
+        self.dma[1] &= 0x7fffffff;
+        if self.dma[1] & 0x8000 != 0
+            || (pending && self.dma[1] & 0x800000 != 0 && self.dma[7] & 1 != 0)
+        {
+            self.dma[1] |= 1 << 31;
+            if self.dma[7] & 2 == 0 {
+                self.control[0] |= 1 << 3;
+            }
+        }
+        Ok(())
+    }
+
     pub fn step(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
+        self.tick_dma(mem, io)?;
         // IOP timer 5, unscaled system clock and target IRQ.
         self.timer[0] = self.timer[0].wrapping_add(1);
         if self.timer[0] == self.timer[2] && self.timer[1] & 0x10 != 0 {
@@ -228,6 +268,13 @@ impl Iop {
                     39 => !(a | b),
                     42 => ((a as i32) < (b as i32)) as u32,
                     43 => (a < b) as u32,
+                    // Integer divide guards emitted by MIPS toolchains (TEQ).
+                    0x34 => {
+                        if a == b {
+                            self.exception(pc, delay, 13);
+                        }
+                        return Ok(());
+                    }
                     _ => return Err(bad()),
                 }
             }

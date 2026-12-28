@@ -1,14 +1,18 @@
 //! Experimental PS2 EE and IOP interpreters for standalone ELF and ROM0 boot probes.
+mod cdvd;
 mod cop0;
 mod cpu;
+mod disc;
 mod elf;
 mod gs;
 mod io;
 mod iop;
 mod memory;
+mod sif;
 mod timer;
 mod tlb;
 
+pub use disc::Media;
 pub use gs::{HEIGHT, WIDTH};
 const RAM_BYTES: usize = 32 * 1024 * 1024;
 pub const ROM_BYTES: usize = 4 * 1024 * 1024;
@@ -45,6 +49,25 @@ impl Machine {
         let mut machine = Self::from_ee_rom(bytes)?;
         machine.iop = Some(iop::Iop::reset());
         Ok(machine)
+    }
+    /// Boot a read-only ISO9660 data track through the BIOS and the IOP.
+    /// Small images default to CD. Specify media to override the size heuristic.
+    pub fn from_iso(
+        bytes: &[u8],
+        path: impl AsRef<std::path::Path>,
+        media: Option<Media>,
+    ) -> Result<Self, String> {
+        let mut machine = Self::from_bios(bytes)?;
+        machine
+            .iop
+            .as_mut()
+            .unwrap()
+            .drive
+            .insert(disc::Disc::open(path.as_ref(), media)?);
+        Ok(machine)
+    }
+    pub fn sectors_read(&self) -> u64 {
+        self.iop.as_ref().map_or(0, |i| i.drive.sectors_read)
     }
     pub fn iop_console(&self) -> &[u8] {
         self.iop.as_ref().map_or(&[], |i| i.output.as_slice())

@@ -272,8 +272,45 @@ impl Machine {
                 self.store(addr, self.fpu[rt] as u64, 4)?;
                 return Ok(false);
             }
+            0x1a | 0x1b => {
+                let word = self.load::<8>(addr & !7)?;
+                let shift = (addr & 7) * 8;
+                if kind == 0x1a {
+                    (word << (56 - shift)) | (b & !(u64::MAX << (56 - shift)))
+                } else {
+                    (word >> shift) | (b & !(u64::MAX >> shift))
+                }
+            }
             0x1c => {
                 match op & 63 {
+                    0 | 1 | 0x20 | 0x21 => {
+                        // MADD / MADDU use the low words of HI and LO as a 64-bit accumulator.
+                        let (hi, lo) = if op & 0x20 == 0 {
+                            (&mut self.hi, &mut self.lo)
+                        } else {
+                            (&mut self.hi1, &mut self.lo1)
+                        };
+                        let product = if op & 1 == 0 {
+                            (a as i32 as i64 * b as i32 as i64) as u64
+                        } else {
+                            a as u32 as u64 * b as u32 as u64
+                        };
+                        let acc = (*hi << 32) | (*lo as u32 as u64);
+                        let sum = acc.wrapping_add(product);
+                        *hi = sx((sum >> 32) as u32);
+                        *lo = sx(sum as u32);
+                        self.write64(rd, sx(sum as u32));
+                    }
+                    0x30 if (op >> 6) & 31 == 0 => {
+                        // PMFHL.LW
+                        if rd != 0 {
+                            let words = [self.lo, self.hi, self.lo1, self.hi1];
+                            self.regs[rd] = words
+                                .iter()
+                                .rev()
+                                .fold(0, |v, &w| (v << 32) | w as u32 as u128);
+                        }
+                    }
                     0x10 => self.write64(rd, self.hi1),
                     0x11 => self.hi1 = a,
                     0x12 => self.write64(rd, self.lo1),
@@ -309,6 +346,12 @@ impl Machine {
                 addr,
                 kind == 0x22,
             )),
+            0x2c | 0x2d => {
+                let buf = b.to_le_bytes();
+                let (start, bytes) = partial_store(&buf, addr, kind == 0x2c);
+                self.mem.write(self.cop0.translate(start, true)?, bytes)?;
+                return Ok(false);
+            }
             0x2a | 0x2e => {
                 let buf = (b as u32).to_le_bytes();
                 let (start, bytes) = partial_store(&buf, addr, kind == 0x2a);
@@ -348,11 +391,16 @@ pub(super) fn merge_load(word: u32, old: u32, addr: u32, left: bool) -> u32 {
         (word >> shift) | (old & !(u32::MAX >> shift))
     }
 }
-pub(super) fn partial_store(bytes: &[u8; 4], addr: u32, left: bool) -> (u32, &[u8]) {
-    let offset = (addr & 3) as usize;
+pub(super) fn partial_store<const N: usize>(
+    bytes: &[u8; N],
+    addr: u32,
+    left: bool,
+) -> (u32, &[u8]) {
+    let mask = (N - 1) as u32;
+    let offset = (addr & mask) as usize;
     if left {
-        (addr & !3, &bytes[3 - offset..])
+        (addr & !mask, &bytes[N - 1 - offset..])
     } else {
-        (addr, &bytes[..4 - offset])
+        (addr, &bytes[..N - offset])
     }
 }
