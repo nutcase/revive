@@ -62,8 +62,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     let cheats = cheat_paths.load(options.cheat_path.is_some())?;
 
     print_session_banner(&core, &rom_path, cheat_paths.active());
-    run_sdl_loop(core, cheats, cheat_paths.active(), &options)?;
-    Ok(())
+    run_session(core, |core| {
+        run_sdl_loop(core, cheats, cheat_paths.active(), &options)
+    })
+}
+
+fn run_session(
+    mut core: CoreInstance,
+    run_loop: impl FnOnce(&mut CoreInstance) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let result = run_loop(&mut core);
+    if let Err(err) = core.flush_persistent_save() {
+        eprintln!("warning: failed to flush persistent save: {err}");
+    }
+    result
 }
 
 fn parse_args<I>(args: I) -> Result<Options, Box<dyn Error>>
@@ -183,7 +195,7 @@ fn select_rom_path() -> Option<PathBuf> {
 }
 
 fn run_sdl_loop(
-    mut core: CoreInstance,
+    core: &mut CoreInstance,
     mut cheats: CheatManager,
     cheat_path: &Path,
     options: &Options,
@@ -239,7 +251,7 @@ fn run_sdl_loop(
     let audio_output = if options.no_audio {
         None
     } else {
-        Some(open_audio_output(&sdl, &mut core)?)
+        Some(open_audio_output(&sdl, core)?)
     };
     let mut audio_output = audio_output;
     let mut audio_scratch = Vec::new();
@@ -278,7 +290,7 @@ fn run_sdl_loop(
                 &video,
                 &mut egui_input,
                 &egui_ctx,
-                &mut core,
+                core,
                 &mut cheat_panel,
                 &mut input_state,
                 &mut hud_toast,
@@ -303,29 +315,24 @@ fn run_sdl_loop(
             || (cheat_panel.is_visible() && egui_ctx.egui_wants_keyboard_input())
         {
             input_state.clear();
-            input::release_input(&mut core);
+            input::release_input(core);
         } else {
-            game_input.sync(
-                &mut core,
-                &event_pump,
-                &mut input_state,
-                &cheat_panel.controls,
-            );
+            game_input.sync(core, &event_pump, &mut input_state, &cheat_panel.controls);
         }
         let core_started = profiler.start();
-        core_changed |= apply_cheats(&mut core, &cheats);
+        core_changed |= apply_cheats(core, &cheats);
         let paused = cheat_panel.is_paused();
         if !paused {
             core.step_frame()?;
             core_changed = true;
         }
-        core_changed |= apply_cheats(&mut core, &cheats);
+        core_changed |= apply_cheats(core, &cheats);
 
         profiler.end(Stage::Core, core_started);
         let audio_started = profiler.start();
         if !paused {
             if let Some(output) = audio_output.as_mut() {
-                feed_audio(output, &mut core, &mut audio_scratch);
+                feed_audio(output, core, &mut audio_scratch);
             } else {
                 core.drain_audio_i16(&mut audio_scratch);
             }
@@ -341,7 +348,7 @@ fn run_sdl_loop(
         let minimized = window.is_minimized();
         redraw_requested |= core_changed;
         if core_changed && !minimized {
-            render_state.upload_core_frame(&mut core, &mut window, cheat_panel.is_visible());
+            render_state.upload_core_frame(core, &mut window, cheat_panel.is_visible());
             cheat_panel.invalidate_memory();
             core_changed = false;
         }
@@ -370,7 +377,7 @@ fn run_sdl_loop(
                                 .show(ui, |ui| {
                                     pending_writes = cheat_panel.show_panel(
                                         ui,
-                                        &core,
+                                        core,
                                         &mut cheats,
                                         Some(cheat_path),
                                     );
@@ -444,10 +451,6 @@ fn run_sdl_loop(
         profiler.finish_frame();
     }
 
-    if let Err(err) = core.flush_persistent_save() {
-        eprintln!("warning: failed to flush persistent save: {err}");
-    }
-
     Ok(())
 }
 
@@ -488,6 +491,35 @@ fn test_core() -> CoreInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_flushes_battery_on_success_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.nes");
+        // iNES mapper 1 with battery-backed PRG RAM.
+        let mut rom = vec![0; 16 + 0x8000];
+        rom[..7].copy_from_slice(b"NES\x1a\x02\x00\x12");
+        std::fs::write(&path, rom).unwrap();
+        let save = path.with_extension("sav");
+        std::fs::write(&save, [0; 8192]).unwrap();
+
+        for (fail, value) in [(false, 42), (true, 73)] {
+            let core = CoreInstance::load_rom(&path, None).unwrap();
+            let result = run_session(core, |core| {
+                assert!(core.write_memory_byte("prg_ram", 0, value));
+                if fail {
+                    return Err("frame failed".into());
+                }
+                Ok(())
+            });
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "frame failed");
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(std::fs::read(&save).unwrap()[0], value);
+        }
+    }
 
     #[test]
     fn cheats_only_invalidate_when_memory_changes() {
