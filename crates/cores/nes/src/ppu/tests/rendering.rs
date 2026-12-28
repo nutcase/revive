@@ -59,6 +59,23 @@ fn test_frame_buffer_output() {
 }
 
 #[test]
+fn default_palette_renders_smooth_v2_colors() {
+    let mut ppu = Ppu::new();
+    ppu.scanline = 0;
+    ppu.cycle = 1;
+    for (index, rgb) in [
+        (0x00, [106, 106, 106]),
+        (0x11, [15, 75, 212]),
+        (0x22, [140, 156, 255]),
+        (0x36, [253, 219, 207]),
+    ] {
+        ppu.palette[0] = index;
+        ppu.render_pixel(None);
+        assert_eq!(&ppu.buffer[..3], &rgb, "palette index {index:#04x}");
+    }
+}
+
+#[test]
 fn color_emphasis_tints_rendered_pixels() {
     let mut ppu = Ppu::new();
     ppu.scanline = 0;
@@ -68,7 +85,7 @@ fn color_emphasis_tints_rendered_pixels() {
 
     ppu.render_pixel(None);
 
-    assert_eq!(&ppu.buffer[..3], &[76, 115, 177]);
+    assert_eq!(&ppu.buffer[..3], &[104, 124, 191]);
 }
 
 #[test]
@@ -82,7 +99,7 @@ fn grayscale_and_color_emphasis_are_combined() {
 
     ppu.render_pixel(None);
 
-    assert_eq!(&ppu.buffer[..3], &[177, 178, 236]);
+    assert_eq!(&ppu.buffer[..3], &[191, 191, 255]);
 }
 
 #[test]
