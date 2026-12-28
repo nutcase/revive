@@ -1,0 +1,358 @@
+use crate::{Machine, io::GIF_FIFO};
+
+fn sx(value: u32) -> u64 {
+    value as i32 as u64
+}
+
+impl Machine {
+    // Scalar instructions update only the low 64 bits of a 128-bit GPR.
+    fn write64(&mut self, reg: usize, value: u64) {
+        if reg != 0 {
+            self.regs[reg] = (self.regs[reg] & (!0u128 << 64)) | value as u128;
+        }
+    }
+
+    fn redirect(&mut self, pc: u32) {
+        self.pc = pc;
+        self.next_pc = pc.wrapping_add(4);
+        self.delay = false;
+    }
+
+    fn branch(&mut self, condition: bool, likely: bool, target: u32) {
+        if !condition && likely {
+            self.redirect(self.next_pc);
+        } else {
+            self.delay = true;
+            if condition {
+                self.next_pc = target;
+            }
+        }
+    }
+
+    fn load<const N: usize>(&mut self, addr: u32) -> Result<u64, String> {
+        if !(addr as usize).is_multiple_of(N) {
+            return Err(format!("unaligned {N}-byte load at {addr:#010x}"));
+        }
+        let p = self.cop0.translate(addr, false)?;
+        if N == 4 && p >> 16 == 0x1000 {
+            return self.io.read(p).map(u64::from);
+        }
+        if matches!(N, 4 | 8) && p >> 16 == 0x1200 {
+            return self.gs.read(p, N);
+        }
+        let mut bytes = [0; 8];
+        bytes[..N].copy_from_slice(&self.mem.read::<N>(p)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn store(&mut self, addr: u32, value: u64, size: usize) -> Result<(), String> {
+        if !(addr as usize).is_multiple_of(size) {
+            return Err(format!("unaligned {size}-byte store at {addr:#010x}"));
+        }
+        let p = self.cop0.translate(addr, true)?;
+        if matches!(size, 4 | 8) && p >> 16 == 0x1200 {
+            return self.gs.write(p, value, size);
+        }
+        if p == 0x10003000 && size == 4 && value == 1 {
+            self.gs.reset_fifo();
+            return Ok(());
+        }
+        if (size == 4 && p >> 16 == 0x1000) || (size == 1 && p == 0x1000_f180) {
+            return self.io.write(p, value as u32);
+        }
+        self.mem.write(p, &value.to_le_bytes()[..size])
+    }
+
+    fn special(
+        &mut self,
+        op: u32,
+        a: u64,
+        b: u64,
+        rd: usize,
+        pc: u32,
+        delay: bool,
+    ) -> Result<(), String> {
+        let sh = (op >> 6) & 31;
+        let x = a as u32;
+        let y = b as u32;
+        let result = match op & 63 {
+            0x00 => sx(y << sh),
+            0x02 => sx(y >> sh),
+            0x03 => ((y as i32) >> sh) as u64,
+            0x04 => sx(y << (x & 31)),
+            0x06 => sx(y >> (x & 31)),
+            0x07 => ((y as i32) >> (x & 31)) as u64,
+            0x08 | 0x09 => {
+                self.branch(true, false, a as u32);
+                if op & 1 != 0 {
+                    self.write64(rd, sx(pc.wrapping_add(8)));
+                }
+                return Ok(());
+            }
+            0x0a | 0x0b => {
+                if (b == 0) == (op & 1 == 0) {
+                    self.write64(rd, a);
+                }
+                return Ok(());
+            }
+            0x0c => {
+                let vector = self.cop0.exception(pc, delay, 8);
+                self.redirect(vector);
+                return Ok(());
+            }
+            0x0f => return Ok(()), // SYNC: single coherent memory view
+            0x10 => self.hi,
+            0x11 => {
+                self.hi = a;
+                return Ok(());
+            }
+            0x12 => self.lo,
+            0x13 => {
+                self.lo = a;
+                return Ok(());
+            }
+            0x14 => b << (a & 63),
+            0x16 => b >> (a & 63),
+            0x17 => ((b as i64) >> (a & 63)) as u64,
+            0x18 | 0x19 => {
+                let p = if op & 1 == 0 {
+                    ((x as i32 as i64) * (y as i32 as i64)) as u64
+                } else {
+                    x as u64 * y as u64
+                };
+                self.hi = sx((p >> 32) as u32);
+                self.lo = sx(p as u32);
+                self.lo
+            }
+            0x1a | 0x1b => {
+                let (q, r) = if op & 1 == 0 {
+                    let (x, y) = (x as i32, y as i32);
+                    if y == 0 {
+                        (if x < 0 { 1 } else { u32::MAX }, x as u32)
+                    } else {
+                        (x.wrapping_div(y) as u32, x.wrapping_rem(y) as u32)
+                    }
+                } else if let Some(q) = x.checked_div(y) {
+                    (q, x % y)
+                } else {
+                    (u32::MAX, x)
+                };
+                self.lo = sx(q);
+                self.hi = sx(r);
+                return Ok(());
+            }
+            0x20 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
+            0x21 => sx(x.wrapping_add(y)),
+            0x22 => sx((x as i32).checked_sub(y as i32).ok_or("SUB overflow")? as u32),
+            0x23 => sx(x.wrapping_sub(y)),
+            0x24 => a & b,
+            0x25 => a | b,
+            0x26 => a ^ b,
+            0x27 => !(a | b),
+            0x2a => ((a as i64) < (b as i64)) as u64,
+            0x2b => (a < b) as u64,
+            0x2c => (a as i64).checked_add(b as i64).ok_or("DADD overflow")? as u64,
+            0x28 => self.sa as u64,
+            0x29 => {
+                self.sa = x;
+                return Ok(());
+            }
+            0x2d => a.wrapping_add(b),
+            0x2e => (a as i64).checked_sub(b as i64).ok_or("DSUB overflow")? as u64,
+            0x2f => a.wrapping_sub(b),
+            0x38 => b << sh,
+            0x3a => b >> sh,
+            0x3b => ((b as i64) >> sh) as u64,
+            0x3c => b << (sh + 32),
+            0x3e => b >> (sh + 32),
+            0x3f => ((b as i64) >> (sh + 32)) as u64,
+            _ => return Err(format!("unsupported SPECIAL instruction {op:#010x}")),
+        };
+        self.write64(rd, result);
+        Ok(())
+    }
+
+    pub(super) fn execute(&mut self) -> Result<bool, String> {
+        self.tick_devices()?;
+        let (intc, dma) = self.io.pending();
+        let pc = self.pc;
+        let delay = self.delay;
+        if self.cop0.interrupts(intc, dma) {
+            let handler = self.cop0.exception(pc, delay, 0);
+            self.redirect(handler);
+            return Ok(false);
+        }
+        if pc & 3 != 0 {
+            return Err("unaligned instruction fetch".into());
+        }
+        let op = u32::from_le_bytes(self.mem.read(self.cop0.translate(pc, false)?)?);
+        let kind = op >> 26;
+        let rs = ((op >> 21) & 31) as usize;
+        let rt = ((op >> 16) & 31) as usize;
+        let rd = ((op >> 11) & 31) as usize;
+        let a = self.regs[rs] as u64;
+        let b = self.regs[rt] as u64;
+        let imm = op as i16 as i32;
+        let bits = (op & 0xffff) as u64;
+        let addr = (a as u32).wrapping_add_signed(imm);
+        let pc4 = pc.wrapping_add(4);
+        let target = pc4.wrapping_add_signed(imm * 4);
+        self.redirect(self.next_pc);
+        let value = match kind {
+            0 if op & 63 == 13 => return Ok(true),
+            0 => {
+                self.special(op, a, b, rd, pc, delay)?;
+                return Ok(false);
+            }
+            1 if rt & !0x13 == 0 => {
+                if rt & 16 != 0 {
+                    self.write64(31, sx(pc4.wrapping_add(4)));
+                }
+                self.branch(((a as i64) < 0) == (rt & 1 == 0), rt & 2 != 0, target);
+                return Ok(false);
+            }
+            2 | 3 => {
+                if kind == 3 {
+                    self.write64(31, sx(pc4.wrapping_add(4)));
+                }
+                self.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
+                return Ok(false);
+            }
+            4..=7 | 20..=23 => {
+                let take = match kind & 3 {
+                    0 => a == b,
+                    1 => a != b,
+                    2 => (a as i64) <= 0,
+                    _ => (a as i64) > 0,
+                };
+                self.branch(take, kind >= 20, target);
+                return Ok(false);
+            }
+            8 => sx((a as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
+            9 => sx(addr),
+            10 => ((a as i64) < imm as i64) as u64,
+            11 => (a < imm as u64) as u64,
+            12 => a & bits,
+            13 => a | bits,
+            14 => a ^ bits,
+            15 if rs == 0 => sx(op << 16),
+            16 => {
+                match op {
+                    0x42000001 | 0x42000002 | 0x42000006 | 0x42000008 => {
+                        self.cop0.tlb_op(op & 63)?
+                    }
+                    0x42000018 => {
+                        let pc = self.cop0.eret();
+                        self.redirect(pc);
+                    }
+                    0x42000038 | 0x42000039 => self.cop0.set_eie(op & 1 == 0),
+                    _ if rs == 0 && op & 0x7ff == 0 => self.write64(rt, sx(self.cop0.read(rd))),
+                    _ if rs == 4 && op & 0x7ff == 0 => self.cop0.write(rd, b as u32),
+                    _ => return Err(format!("unsupported COP0 instruction {op:#010x}")),
+                }
+                return Ok(false);
+            }
+            24 => (a as i64).checked_add(imm as i64).ok_or("DADDI overflow")? as u64,
+            25 => a.wrapping_add_signed(imm as i64),
+            17 if op & 0x7ff == 0 => {
+                match rs {
+                    0 => self.write64(rt, sx(self.fpu[rd])),
+                    2 if rd == 31 => self.write64(rt, sx(self.fcr31)),
+                    4 => self.fpu[rd] = b as u32,
+                    6 if rd == 31 => self.fcr31 = b as u32,
+                    _ => return Err(format!("unsupported COP1 transfer {op:#010x}")),
+                }
+                return Ok(false);
+            }
+            0x31 => {
+                self.fpu[rt] = self.load::<4>(addr)? as u32;
+                return Ok(false);
+            }
+            0x39 => {
+                self.store(addr, self.fpu[rt] as u64, 4)?;
+                return Ok(false);
+            }
+            0x1c => {
+                match op & 63 {
+                    0x10 => self.write64(rd, self.hi1),
+                    0x11 => self.hi1 = a,
+                    0x12 => self.write64(rd, self.lo1),
+                    0x13 => self.lo1 = a,
+                    _ => return Err(format!("unsupported MMI {op:#010x}")),
+                }
+                return Ok(false);
+            }
+            0x1e => {
+                let data =
+                    u128::from_le_bytes(self.mem.read(self.cop0.translate(addr & !15, false)?)?);
+                if rt != 0 {
+                    self.regs[rt] = data;
+                }
+                return Ok(false);
+            }
+            0x1f => {
+                let base = self.cop0.translate(addr & !15, true)?;
+                if matches!(base, 0x10004000 | 0x10005000) {
+                    self.io.vif_fifo(base, self.regs[rt])?;
+                } else if base == GIF_FIFO {
+                    self.gs.push(self.regs[rt])?;
+                } else {
+                    self.mem.write(base, &self.regs[rt].to_le_bytes())?;
+                }
+                return Ok(false);
+            }
+            0x20 => self.load::<1>(addr)? as i8 as u64,
+            0x21 => self.load::<2>(addr)? as i16 as u64,
+            0x22 | 0x26 => sx(merge_load(
+                self.load::<4>(addr & !3)? as u32,
+                b as u32,
+                addr,
+                kind == 0x22,
+            )),
+            0x2a | 0x2e => {
+                let buf = (b as u32).to_le_bytes();
+                let (start, bytes) = partial_store(&buf, addr, kind == 0x2a);
+                self.mem.write(self.cop0.translate(start, true)?, bytes)?;
+                return Ok(false);
+            }
+            0x23 => sx(self.load::<4>(addr)? as u32),
+            0x24 => self.load::<1>(addr)?,
+            0x25 => self.load::<2>(addr)?,
+            0x27 => self.load::<4>(addr)?,
+            0x37 => self.load::<8>(addr)?,
+            0x28 | 0x29 | 0x2b | 0x3f => {
+                let size = match kind {
+                    0x28 => 1,
+                    0x29 => 2,
+                    0x2b => 4,
+                    _ => 8,
+                };
+                self.store(addr, b, size)?;
+                return Ok(false);
+            }
+            0x2f | 0x33 => return Ok(false), // CACHE/PREF: no separate caches
+            _ => return Err(format!("unsupported instruction {op:#010x}")),
+        };
+        self.write64(rt, value);
+        Ok(false)
+    }
+}
+
+// Little-endian LWL/LWR and SWL/SWR are shared by the EE and the IOP.
+pub(super) fn merge_load(word: u32, old: u32, addr: u32, left: bool) -> u32 {
+    if left {
+        let shift = (3 - (addr & 3)) * 8;
+        (word << shift) | (old & !(u32::MAX << shift))
+    } else {
+        let shift = (addr & 3) * 8;
+        (word >> shift) | (old & !(u32::MAX >> shift))
+    }
+}
+pub(super) fn partial_store(bytes: &[u8; 4], addr: u32, left: bool) -> (u32, &[u8]) {
+    let offset = (addr & 3) as usize;
+    if left {
+        (addr & !3, &bytes[3 - offset..])
+    } else {
+        (addr, &bytes[..4 - offset])
+    }
+}

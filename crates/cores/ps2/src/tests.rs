@@ -1,0 +1,273 @@
+use super::*;
+
+fn rom(ops: &[u32]) -> Machine {
+    let mut image = vec![0; ROM_BYTES];
+    for (word, op) in image.as_chunks_mut::<4>().0.iter_mut().zip(ops) {
+        *word = op.to_le_bytes();
+    }
+    Machine::from_ee_rom(&image).unwrap()
+}
+
+#[test]
+fn reset_reads_prid_and_runs_code_copied_from_rom() {
+    assert!(Machine::from_bios(&[0; 32]).is_err());
+    assert!(Machine::from_bios(&vec![0; ROM_BYTES + 1]).is_err());
+    let mut m = rom(&[
+        0x40087800, // mfc0 t0,PRid
+        0x3c099fc0, // t1=cached ROM base
+        0x3c0aa000, // t2=uncached RAM base
+        0x792b0030, // lq t3,48(t1)
+        0x7d4b1000, // sq t3,4096(t2)
+        0x3c0c8000, 0x358c1000, 0x01800008, // jr t4
+        0x240d002a, // delay slot
+        0, 0, 0, 0x3c0eb000, 0x35cef180, 0xa1cd0000, 13,
+    ]);
+    assert_eq!(m.pc(), RESET_VECTOR);
+    for _ in 0..9 {
+        assert!(!m.step().unwrap());
+    }
+    assert_eq!(m.regs[8] >> 8, 0x2e);
+    assert_eq!(m.pc(), 0x8000_1000);
+    assert_eq!(m.run_until_break(4).unwrap(), 4);
+    assert_eq!(m.console(), b"*");
+}
+
+#[test]
+fn memory_aliases_scratchpad_and_rom_protection() {
+    let mut m = rom(&[13]);
+    for p in [RESET_VECTOR, 0x9fc0_0000, 0x1fc0_0000] {
+        let p = m.cop0.translate(p, false).unwrap();
+        assert!(m.mem.write(p, &[255]).is_err());
+        assert_eq!(m.mem.read::<4>(p).unwrap(), 13u32.to_le_bytes());
+    }
+    m.mem
+        .write(m.cop0.translate(0xa010_0000, true).unwrap(), &[0x56, 0x34])
+        .unwrap();
+    m.mem.write(0x7000_0000, &[10]).unwrap();
+    for addr in [0x0010_0000, 0x2010_0000, 0x3010_0000, 0x8010_0000] {
+        assert_eq!(
+            m.mem
+                .read::<2>(m.cop0.translate(addr, false).unwrap())
+                .unwrap(),
+            [0x56, 0x34]
+        );
+    }
+    assert_eq!(m.mem.read::<1>(0x7000_0000).unwrap(), [10]);
+    assert!(m.mem.read::<4>(0x7000_3fff).is_err());
+    assert!(m.mem.read::<4>(0xffff_ffff).is_err());
+}
+
+#[test]
+fn scalar_loads_extend_and_store_little_endian() {
+    let mut m = rom(&[
+        0x2408ffff, // -1
+        0xfc080000, // sd
+        0x80090000, 0x900a0001, // lb, lbu
+        0x840b0002, 0x940c0004, // lh, lhu
+        0x8c0d0000, 0x9c0e0004, // lw, lwu
+        0xdc0f0000, 13,
+    ]);
+    m.run_until_break(10).unwrap();
+    for r in [8, 9, 11, 13, 15] {
+        assert_eq!(m.regs[r], u64::MAX as u128);
+    }
+    assert_eq!(
+        &[m.regs[10], m.regs[12], m.regs[14]],
+        &[255, 65535, 0xffff_ffff]
+    );
+}
+
+#[test]
+fn likely_annuls_delay_slot_and_jalr_returns() {
+    let mut m = rom(&[
+        0x54000001,
+        0x4c00_0000, // bnel zero,zero annuls unsupported delay slot
+        0x3c08bfc0,
+        0x3508001c,
+        0x0100f809,
+        0x24090007,
+        13,
+        0x03e00008,
+        0x25290001,
+    ]);
+    m.run_until_break(9).unwrap();
+    assert_eq!(m.regs[9], 8);
+    assert_eq!(m.regs[31] as u32, RESET_VECTOR + 24);
+}
+
+#[test]
+fn cop0_timer_interrupt_on_delay_slot_and_eret_replays_branch() {
+    let mut m = rom(&[0x10000002, 0x240b002a, 0x4c00_0000, 13]);
+    m.cop0.write(12, 0x1041_8001);
+    m.cop0.write(11, 2);
+    m.step().unwrap();
+    m.step().unwrap();
+    assert_eq!(m.pc(), 0xbfc0_0400);
+    assert_eq!(m.cop0.read(14), RESET_VECTOR);
+    assert_eq!(m.cop0.read(13), 0x8000_8000);
+    m.cop0.write(11, 0);
+    m.mem.rom[0x400..0x404].copy_from_slice(&0x42000018u32.to_le_bytes());
+    m.step().unwrap();
+    assert_eq!(m.pc(), RESET_VECTOR);
+    m.run_until_break(3).unwrap();
+    assert_eq!(m.regs[11], 42);
+    assert_eq!(m.cop0.read(12) & 2, 0);
+}
+
+#[test]
+fn rdram_sequence_can_be_restarted() {
+    let mut io = io::Io::new();
+    for _ in 0..2 {
+        io.write(0x1000f430, 0x80210040).unwrap();
+        io.write(0x1000f430, 0x80210000).unwrap();
+        for id in [31, 31, 0] {
+            assert_eq!(io.read(0x1000f440).unwrap(), id);
+        }
+    }
+}
+
+#[test]
+fn intc_timer_requires_a_new_flag_edge_and_mask_toggles() {
+    let mut m = rom(&[]);
+    m.io.write(0x1000f010, 1 << 9).unwrap();
+    m.io.write(0x10000020, 1).unwrap();
+    m.io.write(0x10000010, 0x1c0).unwrap();
+    for expected in [true, false, true] {
+        m.tick_devices().unwrap();
+        m.tick_devices().unwrap();
+        assert_eq!(m.io.pending().0, expected);
+        m.io.write(0x1000f000, 1 << 9).unwrap();
+        if !expected {
+            m.io.write(0x10000010, 0x5c0).unwrap();
+        }
+    }
+    m.io.write(0x1000f010, 1 << 9).unwrap();
+    assert_eq!(m.io.read(0x1000f010).unwrap(), 0);
+}
+
+#[test]
+fn gif_dma_can_pause_and_signals_completion_once() {
+    let mut m = rom(&[]);
+    let packet = [
+        0x0000_0000_0000_000e_1000_0000_0000_8004u128,
+        6,
+        1 << 64 | 0x332211,
+        5 << 64,
+        5 << 64 | 0x00100010,
+    ];
+    for (i, q) in packet.iter().enumerate() {
+        m.mem.write(i as u32 * 16, &q.to_le_bytes()).unwrap();
+    }
+    for (reg, value) in [
+        (0xe000, 1),
+        (0xe010, 4 << 16),
+        (0xa010, 0),
+        (0xa020, 5),
+        (0xf590, 1 << 16),
+        (0xa000, 0x101),
+    ] {
+        m.io.write(0x10000000 + reg, value).unwrap();
+    }
+    m.tick_devices().unwrap();
+    assert_eq!(m.io.read(0x1000a020).unwrap(), 5);
+    m.io.write(0x1000f590, 0).unwrap();
+    for _ in 0..5 {
+        assert!(!m.io.pending().1);
+        m.tick_devices().unwrap();
+    }
+    assert_eq!(&m.rgb()[..3], &[17, 34, 51]);
+    assert_eq!(m.io.read(0x1000a010).unwrap(), 80);
+    assert_eq!(m.io.read(0x1000a000).unwrap() & 256, 0);
+    assert!(m.io.pending().1);
+    m.io.write(0x1000e010, 4).unwrap();
+    m.tick_devices().unwrap();
+    assert!(!m.io.pending().1);
+}
+
+#[test]
+fn tlb_indexed_write_probe_read_and_mapped_fetch() {
+    let mut m = rom(&[
+        0x42000002, 0x42000008, 0x42000001, // tlbwi, tlbp, tlbr
+        0x3c084000, 0x2409002a, 0xad091000, 0x8d0a1000, 0x01000008, 0,
+    ]);
+    m.cop0.write(0, 3);
+    m.cop0.write(10, 0x40000007);
+    m.cop0.write(2, 0x86);
+    m.cop0.write(3, 0xc6);
+    m.mem.write(0x2000, &13u32.to_le_bytes()).unwrap();
+    m.step().unwrap();
+    m.cop0.write(0, 0);
+    m.step().unwrap();
+    assert_eq!(m.cop0.read(0), 3);
+    m.cop0.write(2, 0);
+    m.step().unwrap();
+    assert_eq!(m.cop0.read(2), 0x86);
+    m.run_until_break(7).unwrap();
+    assert_eq!(m.regs[10], 42);
+    assert_eq!(m.mem.read::<4>(0x3000).unwrap(), 42u32.to_le_bytes());
+}
+
+#[test]
+fn tlb_asid_global_permissions_and_large_pages() {
+    let mut tlb = tlb::Tlb::default();
+    tlb.write(1, 0x6000, 0x40000007, [0x102, 0x200]).unwrap();
+    assert_eq!(tlb.probe(0x40004007), 1);
+    assert_eq!(tlb.probe(0x40004008), 0x80000000);
+    assert_eq!(tlb.translate(0x40003123, 7, false).unwrap(), 0x7123);
+    assert!(tlb.translate(0x40000000, 7, true).is_err());
+    assert!(tlb.translate(0x40004000, 7, false).is_err());
+    tlb.write(1, 0x6000, 0x40000007, [0x107, 0x207]).unwrap();
+    assert_eq!(tlb.translate(0x40004123, 8, true).unwrap(), 0x8123);
+    assert!(tlb.write(48, 0, 0, [0; 2]).is_err());
+    assert!(tlb.write(0, 0x2000, 0, [0; 2]).is_err());
+}
+
+#[test]
+fn unaligned_word_pairs_preserve_neighboring_bytes() {
+    for offset in 0..4 {
+        let mut m = rom(&[
+            0x24080000 | offset,
+            0x89090003,
+            0x99090000, // lwl, lwr
+            0xa909000b,
+            0xb9090008, // swl, swr
+            13,
+        ]);
+        let source = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];
+        m.mem.write(0, &source).unwrap();
+        m.mem.write(8, &[255; 8]).unwrap();
+        m.run_until_break(6).unwrap();
+        let mut expected = [255; 8];
+        let i = offset as usize;
+        expected[i..i + 4].copy_from_slice(&source[i..i + 4]);
+        assert_eq!(m.mem.read::<8>(8).unwrap(), expected);
+    }
+}
+
+#[test]
+fn both_cpus_run_rom_and_exchange_data_through_iop_ram() {
+    let m = rom(&[
+        0x40087800, 0, // mfc0 t0,PRid and load delay
+        0x3108ff00, 0x11000007, 0, // IOP branches to word 11
+        0x3c09bc00, 0x8d2a0010, 0x1140fffe, 0, // EE polls IOP RAM
+        0x8d2b0014, 13, 0x2408002a, 0xac080010, 0x1000ffff, 0,
+    ]);
+    let mut dual = Machine::from_bios(&m.mem.rom).unwrap();
+    dual.mem.write(0x14, &[1]).unwrap();
+    dual.run_until_break(100).unwrap();
+    assert_eq!(dual.regs[10], 42);
+    assert_eq!(dual.regs[11], 0);
+    assert_eq!(dual.mem.read::<1>(0x10).unwrap(), [0]);
+}
+
+#[test]
+fn vif_fifos_have_independent_state_and_reset() {
+    let mut io = io::Io::new();
+    io.vif_fifo(0x10004000, 0x05000002_01000404).unwrap();
+    assert_eq!(io.read(0x10003840).unwrap(), 0x404);
+    assert_eq!(io.read(0x10003850).unwrap(), 2);
+    assert_eq!(io.read(0x10003c40).unwrap(), 0);
+    io.write(0x10003810, 1).unwrap();
+    assert_eq!(io.read(0x10003840).unwrap(), 0);
+    assert!(io.vif_fifo(0x10005000, 0xff000000).is_err());
+}

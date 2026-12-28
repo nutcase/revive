@@ -1,0 +1,371 @@
+//! IOP boot subset. MIPS I has both branch and load delay slots.
+use crate::{
+    RESET_VECTOR,
+    cpu::{merge_load, partial_store},
+    io::Io,
+    memory::{Memory, kernel_alias},
+};
+
+const RAM: u32 = 0x1c00_0000;
+#[derive(Default)]
+pub(super) struct Iop {
+    pub pc: u32,
+    next: u32,
+    delay: bool,
+    regs: [u32; 32],
+    cop: [u32; 32],
+    hi: u32,
+    lo: u32,
+    pending: (usize, u32),
+    pub output: Vec<u8>,
+    // Register latches for I_STAT/MASK/CTRL, DMAC and timer setup.
+    control: [u32; 3],
+    dma: [u32; 8],
+    sif1: [u32; 4],
+    timer: [u32; 3],
+}
+impl Iop {
+    pub fn reset() -> Self {
+        let mut cpu = Self {
+            pc: RESET_VECTOR,
+            next: RESET_VECTOR + 4,
+            ..Self::default()
+        };
+        cpu.cop[15] = 0x1f;
+        cpu.cop[12] = 1 << 22;
+        cpu
+    }
+
+    fn read(&mut self, mem: &Memory, io: &Io, p: u32, n: usize) -> Result<u32, String> {
+        if !(p as usize).is_multiple_of(n) {
+            return Err(format!("unaligned read {p:#010x}"));
+        }
+        let value = match p {
+            0..=0x1fffff | 0x1fc00000..=0x1fffffff => {
+                let base = if p < 0x200000 { RAM + p } else { p };
+                return Ok(match n {
+                    1 => mem.read::<1>(base)?[0] as u32,
+                    2 => u16::from_le_bytes(mem.read(base)?) as u32,
+                    _ => u32::from_le_bytes(mem.read(base)?),
+                });
+            }
+            0x1d000000 | 0x1d000010 | 0x1d000020 | 0x1d000030 => io.sif[((p >> 4) & 3) as usize],
+            0x1f402005 => 0x40,           // drive ready
+            0x1f40200a | 0x1f40200f => 0, // closed tray, no disc
+            0x1f801070 | 0x1f801074 => self.control[((p >> 2) & 3) as usize],
+            0x1f801078 => std::mem::take(&mut self.control[2]),
+            0x1f8010f0 | 0x1f8010f4 => self.dma[((p >> 2) & 3) as usize],
+            0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize],
+            0x1f801530..=0x1f80153c => self.sif1[((p >> 2) & 3) as usize],
+            0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize],
+            _ => return Err(format!("unmapped {n}-byte read {p:#010x}")),
+        };
+        Ok(value & (u32::MAX >> (32 - n * 8)))
+    }
+
+    fn write(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut Io,
+        p: u32,
+        value: u32,
+        n: usize,
+    ) -> Result<(), String> {
+        if !(p as usize).is_multiple_of(n) {
+            return Err(format!("unaligned write {p:#010x}"));
+        }
+        let value = value & (u32::MAX >> (32 - n * 8));
+        match p {
+            0..=0x1fffff => mem.write(RAM + p, &value.to_le_bytes()[..n])?,
+            0x1d000010 => io.sif[1] = value,
+            0x1d000020 => io.sif[2] &= !value,
+            0x1d000030 => io.sif[3] |= value,
+            0x1f802080 => {
+                if self.output.len() >= 65536 {
+                    return Err("console capture limit reached".into());
+                }
+                self.output.push(value as u8);
+            }
+            0x1f801070 => self.control[0] &= value,
+            0x1f801074 | 0x1f801078 => self.control[((p >> 2) & 3) as usize] = value,
+            0x1f8010f0 | 0x1f8010f4 => self.dma[((p >> 2) & 3) as usize] = value,
+            0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize] = value,
+            0x1f801530..=0x1f80153c => self.sif1[((p >> 2) & 3) as usize] = value,
+            0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize] = value,
+            _ => return Err(format!("unmapped {n}-byte write {p:#010x}={value:#010x}")),
+        }
+        Ok(())
+    }
+
+    fn exception(&mut self, pc: u32, delay: bool, code: u32) {
+        let s = self.cop[12];
+        self.cop[12] = (s & !63) | ((s << 2) & 63);
+        self.cop[13] = (self.cop[13] & 0xff00) | (code << 2) | ((delay as u32) << 31);
+        self.cop[14] = if delay { pc.wrapping_sub(4) } else { pc };
+        self.pc = if s & 0x400000 != 0 {
+            0xbfc00180
+        } else {
+            0x80000080
+        };
+        self.next = self.pc + 4;
+        self.delay = false;
+    }
+
+    pub fn step(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
+        let pc = self.pc;
+        let delay = std::mem::take(&mut self.delay);
+        // IOP timer 5, unscaled system clock and target IRQ.
+        self.timer[0] = self.timer[0].wrapping_add(1);
+        if self.timer[0] == self.timer[2] && self.timer[1] & 0x10 != 0 {
+            self.control[0] |= 1 << 16;
+            if self.timer[1] & 8 != 0 {
+                self.timer[0] = 0;
+            }
+            if self.timer[1] & 64 == 0 {
+                self.timer[1] &= !16;
+            }
+        }
+        self.cop[13] &= !0x400;
+        if self.control[0] & self.control[1] != 0 && self.control[2] & 1 != 0 {
+            self.cop[13] |= 0x400;
+            if self.cop[12] & 0x401 == 0x401 {
+                let (r, v) = std::mem::take(&mut self.pending);
+                if r != 0 {
+                    self.regs[r] = v
+                }
+                self.exception(pc, delay, 0);
+                return Ok(());
+            }
+        }
+        let op = self.read(mem, io, kernel_alias(pc), 4)?;
+        let k = op >> 26;
+        let rs = ((op >> 21) & 31) as usize;
+        let rt = ((op >> 16) & 31) as usize;
+        let rd = ((op >> 11) & 31) as usize;
+        let sh = (op >> 6) & 31;
+        let (a, b) = (self.regs[rs], self.regs[rt]);
+        let imm = op as i16 as u32;
+        let addr = kernel_alias(a.wrapping_add(imm));
+        self.pc = self.next;
+        self.next = self.next.wrapping_add(4);
+        let link = pc.wrapping_add(8);
+        // Loads retire after the next instruction reads its operands.
+        let (reg, val) = std::mem::take(&mut self.pending);
+        if reg != 0 {
+            self.regs[reg] = val
+        }
+        let bad = || format!("unsupported instruction {op:#010x}");
+        let mut dest = rt;
+        let value = match k {
+            0 => {
+                dest = rd;
+                match op & 63 {
+                    0 => b << sh,
+                    2 => b >> sh,
+                    3 => ((b as i32) >> sh) as u32,
+                    4 => b << (a & 31),
+                    6 => b >> (a & 31),
+                    7 => ((b as i32) >> (a & 31)) as u32,
+                    8 | 9 => {
+                        self.delay = true;
+                        self.next = a;
+                        if op & 1 == 0 {
+                            return Ok(());
+                        }
+                        link
+                    }
+                    12 => {
+                        self.exception(pc, delay, 8);
+                        return Ok(());
+                    }
+                    16 => self.hi,
+                    17 => {
+                        self.hi = a;
+                        return Ok(());
+                    }
+                    18 => self.lo,
+                    19 => {
+                        self.lo = a;
+                        return Ok(());
+                    }
+                    24 | 25 => {
+                        let product = if op & 1 == 0 {
+                            (a as i32 as i64 * b as i32 as i64) as u64
+                        } else {
+                            a as u64 * b as u64
+                        };
+                        self.lo = product as u32;
+                        self.hi = (product >> 32) as u32;
+                        return Ok(());
+                    }
+                    26 | 27 => {
+                        (self.lo, self.hi) = if b == 0 {
+                            (
+                                if op & 1 == 0 && (a as i32) < 0 {
+                                    1
+                                } else {
+                                    u32::MAX
+                                },
+                                a,
+                            )
+                        } else if op & 1 == 0 {
+                            (
+                                (a as i32).wrapping_div(b as i32) as u32,
+                                (a as i32).wrapping_rem(b as i32) as u32,
+                            )
+                        } else {
+                            (a / b, a % b)
+                        };
+                        return Ok(());
+                    }
+                    32 => (a as i32).checked_add(b as i32).ok_or("ADD overflow")? as u32,
+                    33 => a.wrapping_add(b),
+                    34 => (a as i32).checked_sub(b as i32).ok_or("SUB overflow")? as u32,
+                    35 => a.wrapping_sub(b),
+                    36 => a & b,
+                    37 => a | b,
+                    38 => a ^ b,
+                    39 => !(a | b),
+                    42 => ((a as i32) < (b as i32)) as u32,
+                    43 => (a < b) as u32,
+                    _ => return Err(bad()),
+                }
+            }
+            2 | 3 => {
+                self.delay = true;
+                self.next = (pc.wrapping_add(4) & 0xf0000000) | ((op & 0x03ffffff) << 2);
+                dest = if k == 3 { 31 } else { 0 };
+                link
+            }
+            1 | 4..=7 => {
+                self.delay = true;
+                let take = match k {
+                    1 if matches!(rt, 0 | 1 | 16 | 17) => {
+                        if rt & 16 != 0 {
+                            self.regs[31] = link
+                        }
+                        ((a as i32) < 0) == (rt & 1 == 0)
+                    }
+                    4 => a == b,
+                    5 => a != b,
+                    6 => (a as i32) <= 0,
+                    7 => (a as i32) > 0,
+                    _ => return Err(bad()),
+                };
+                if take {
+                    self.next = pc.wrapping_add(4).wrapping_add(imm << 2)
+                }
+                return Ok(());
+            }
+            8 => (a as i32).checked_add(imm as i32).ok_or("ADDI overflow")? as u32,
+            9 => a.wrapping_add(imm),
+            10 => ((a as i32) < (imm as i32)) as u32,
+            11 => (a < imm) as u32,
+            12 => a & op & 65535,
+            13 => a | (op & 65535),
+            14 => a ^ (op & 65535),
+            15 => op << 16,
+            16 => {
+                match rs {
+                    0 => self.pending = (rt, self.cop[rd]),
+                    4 => {
+                        if rd != 15 {
+                            self.cop[rd] = b
+                        }
+                    }
+                    16 if op == 0x42000010 => {
+                        let s = self.cop[12];
+                        self.cop[12] = (s & !15) | ((s >> 2) & 15);
+                    }
+                    _ => return Err(bad()),
+                }
+                return Ok(());
+            }
+            0x20..=0x26 => {
+                let v = match k {
+                    0x20 => self.read(mem, io, addr, 1)? as i8 as u32,
+                    0x21 => self.read(mem, io, addr, 2)? as i16 as u32,
+                    0x22 | 0x26 => merge_load(
+                        self.read(mem, io, addr & !3, 4)?,
+                        self.regs[rt],
+                        addr,
+                        k == 0x22,
+                    ),
+                    0x23 => self.read(mem, io, addr, 4)?,
+                    0x24 => self.read(mem, io, addr, 1)?,
+                    _ => self.read(mem, io, addr, 2)?,
+                };
+                self.pending = (rt, v);
+                return Ok(());
+            }
+            0x28 | 0x29 | 0x2b => {
+                self.write(
+                    mem,
+                    io,
+                    addr,
+                    b,
+                    match k {
+                        0x28 => 1,
+                        0x29 => 2,
+                        _ => 4,
+                    },
+                )?;
+                return Ok(());
+            }
+            0x2a | 0x2e if addr < 0x200000 => {
+                let bytes = b.to_le_bytes();
+                let (start, slice) = partial_store(&bytes, addr, k == 0x2a);
+                mem.write(RAM + start, slice)?;
+                return Ok(());
+            }
+            _ => return Err(bad()),
+        };
+        if dest != 0 {
+            self.regs[dest] = value
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn load_delay_and_syscall_in_branch_delay_slot() {
+        let words = [
+            0x24080007u32,
+            0x8c080000,
+            0x01004821,
+            0x01005021,
+            0x10000001,
+            12,
+        ];
+        let mut mem = Memory::new(vec![], words.iter().flat_map(|v| v.to_le_bytes()).collect());
+        mem.write(RAM, &[42]).unwrap();
+        let mut iop = Iop::reset();
+        let mut io = Io::new();
+        for _ in words {
+            iop.step(&mut mem, &mut io).unwrap();
+        }
+        assert_eq!(iop.regs[9], 7);
+        assert_eq!(iop.regs[10], 42);
+        assert_eq!(iop.pc, 0xbfc00180);
+        assert_eq!(iop.cop[13], 0x80000020);
+        assert_eq!(iop.cop[14], RESET_VECTOR + 16);
+    }
+    #[test]
+    fn timer_target_interrupt_saves_interrupted_pc() {
+        let mut mem = Memory::new(vec![], vec![0; 8]);
+        let mut iop = Iop::reset();
+        let mut io = Io::new();
+        iop.cop[12] = 0x401;
+        iop.timer = [0, 0x58, 2];
+        iop.control = [0, 1 << 16, 1];
+        iop.step(&mut mem, &mut io).unwrap();
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_eq!(iop.pc, 0x80000080);
+        assert_eq!(iop.cop[14], RESET_VECTOR + 4);
+        assert_eq!(iop.timer[0], 0);
+        assert_eq!(iop.cop[12] & 1, 0);
+    }
+}

@@ -131,7 +131,8 @@ fn incomplete_or_unsupported_packets_are_errors() {
 fn budget_and_faults_stop_guest_execution() {
     for (code, reason) in [
         (&[0x1000ffff, 0][..], "budget"), // BEQ $0,$0,-1
-        (&[0xffff_ffff], "unsupported instruction"),
+        (&[0x4c00_0000], "unsupported instruction"),
+        (&[0xffff_ffff], "unaligned 8-byte store"),
         (&[0x3c08ffff, 0x790b0000], "outside RAM"),
     ] {
         let mut m = Machine::from_elf(&elf(code, &[])).unwrap();

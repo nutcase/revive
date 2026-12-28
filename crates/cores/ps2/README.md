@@ -1,20 +1,59 @@
 # PS2 CPU and graphics experiment
 
 This is a standalone Rust workspace member with no dependencies. Revive's SDL
-launcher does not yet offer PS2. No other emulator, firmware, or game data
-is needed to run these tests.
+launcher does not yet offer PS2. The Rust tests and the two synthetic demos
+run offline without firmware.
+The optional boot regression uses a local copy of OpenPS2BIOS.
 
-## Reproduce on macOS
+## Boot OpenPS2BIOS
+
+Download the 4 MiB `OpenPS2BIOS-0.8.bin` from
+[OpenPS2BIOS v0.8](https://github.com/TamaribaEmu/OpenPS2BIOS/releases/tag/v0.8)
+by Tamariba Devs ([MIT license](https://github.com/TamaribaEmu/OpenPS2BIOS/blob/v0.8/LICENSE)).
+Place it in the ignored `roms/ps2/` folder. Use it only with emulators.
+The repository contains no BIOS image. From the workspace root run
+
+```sh
+crates/cores/ps2/examples/openbios.sh
+```
+
+This checks the release SHA-256, starts the EE and IOP from the same ROM0
+at `0xbfc00000`, checks the IOP and EE logs and compares the rendered PPM
+against the expected image hash. The script prints the output path under
+`target/ps2-openbios.*/`. On Apple M2 the ROM ran its own EELOAD, launched
+`rom0:OSDSYS`, queried the empty drive through IOP RAM and drew a 640 × 448
+disc prompt via GIF DMA. The runner stopped on the first drawn field
+after 15,451,358 EE steps. The core contains no firmware-specific dispatch.
+
+To probe another local raw 4 MiB ROM0, use an unused output path.
+
+```sh
+cargo run --release --locked -p ps2-core --example boot -- roms/ps2/rom0.bin 25000000 frame.ppm
+```
+
+The step limit and output path are optional. The probe stops on a drawn
+field or EE BREAK. Errors report recent EE addresses and captured consoles.
+Retail BIOS boot is unverified. The drive only reports an empty tray.
+There is no disc loading or game playback yet.
+
+## Synthetic probes on macOS
 
 Run these commands from the workspace root. The Rust tests use synthetic
-programs. Only the sunset demo needs LLVM with the MIPS backend.
+programs. The assembly demos need LLVM with the MIPS backend.
 
 ```sh
 cargo test --release --locked -p ps2-core
+PATH="$(brew --prefix llvm)/bin:$PATH" crates/cores/ps2/examples/reset.sh
 PATH="$(brew --prefix llvm)/bin:$PATH" crates/cores/ps2/examples/sunset.sh
 ```
 
-The script assembles an original MIPS program with a single ELF load segment,
+The reset script builds an original ROM0 and uses `boot --ee-only` to
+keep the IOP in reset. It exercises RDRAM initialization, copying code into
+RAM, a jump to `0x80001000`, a timer interrupt, ERET and a normal channel 2
+DMA transfer. It checks the console sequence `EEIKD` and the same image
+hash as the direct ELF demo.
+
+The sunset script assembles an original MIPS program with a single ELF load segment,
 executes it on the Rust interpreter and checks the PPM file with shasum.
 Outputs live in a fresh `target/ps2-sunset.*` directory. On Apple M2 the
 arm64 release executable reached BREAK after 1,642 guest instructions.
@@ -34,19 +73,27 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - Direct boot of little-endian ELF32 MIPS executables in 32 MiB of low RAM.
   The program starts with zeroed registers. BREAK stops the probe, and the
   example runner limits execution to one million instructions.
-- EE subset with 128-bit registers, scalar SLL, ADDU, ADDIU, ORI and LUI,
-  J/JAL and BEQ/BNE with delay slots, and LQ/SQ quadword transfers.
-- Direct SQ writes to the GIF FIFO at `0x10006000`. Only PACKED packets
-  with one A+D descriptor are supported. The GS debug surface handles
-  untextured sprites, RGB, context 1 offsets and inclusive scissoring.
-- Unsupported instructions, unsupported packets and out-of-range accesses
-  return errors. There is no kernel, BIOS boot, disc I/O, IOP, DMA, VU,
-  interrupt scheduling, VRAM scanout, audio or controller support yet.
-  The debug surface is a simplified drawing target. Real hardware would
-  also need display setup.
+- The EE implements scalar integer and branch operations, 128-bit register
+  transfers, COP0 exceptions and paired TLB entries, FPU register transfers,
+  four ungated timers, INTC and early RAM controller queries. Missing TLB
+  entries fall back to direct windows. There is no refill handler emulation,
+  privilege enforcement or cache model. CACHE and PREF have no effect.
+- The IOP implements a MIPS I subset with branch and load delays, system
+  calls, interrupt dispatch, timer 5 target interrupts and 2 MiB shared RAM.
+  SIF flags and some DMA setup registers are latched. SIF DMA is incomplete.
+  Timing approximates one IOP step for every eight EE steps.
+- VIF reset, STCYCL and STMOD are available. The GIF FIFO accepts direct
+  SQ and normal channel 2 DMA. Only PACKED packets with a single A+D
+  descriptor are supported. Untextured sprites, context 1 offsets and
+  scissoring draw to one RGB surface. DISPLAY1 controls its size.
+  VSync is approximate. VRAM scanout, VU execution, audio and controllers
+  are still missing.
 
 Hardware references used for this experiment include
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
+[boot sequence](https://israpps.github.io/ps2tek/PS2/BIOS/BootProcess.html),
+[RDRAM initialization](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html),
+[IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),
 [GIF tags](https://israpps.github.io/ps2tek/PS2/GIF/GIFtags.html),
 [GS primitives](https://israpps.github.io/ps2tek/PS2/GS/Primitives.html)

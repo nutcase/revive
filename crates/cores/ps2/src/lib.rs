@@ -1,117 +1,137 @@
-//! Experimental PS2 EE interpreter for small, self-contained graphics probes.
+//! Experimental PS2 EE and IOP interpreters for standalone ELF and ROM0 boot probes.
+mod cop0;
+mod cpu;
 mod elf;
 mod gs;
+mod io;
+mod iop;
+mod memory;
+mod timer;
+mod tlb;
 
 pub use gs::{HEIGHT, WIDTH};
 const RAM_BYTES: usize = 32 * 1024 * 1024;
-const GIF_FIFO: u32 = 0x1000_6000;
+pub const ROM_BYTES: usize = 4 * 1024 * 1024;
+pub const RESET_VECTOR: u32 = 0xbfc0_0000;
 
 pub struct Machine {
-    ram: Vec<u8>,
+    mem: memory::Memory,
     regs: [u128; 32],
+    hi1: u64,
+    lo1: u64,
+    sa: u32,
+    fpu: [u32; 32],
+    fcr31: u32,
+    hi: u64,
+    lo: u64,
     pc: u32,
     next_pc: u32,
+    delay: bool,
+    cop0: cop0::Cop0,
+    iop: Option<iop::Iop>,
+    phase: u8,
+    io: io::Io,
     gs: gs::Graphics,
 }
 
 impl Machine {
     pub fn from_elf(bytes: &[u8]) -> Result<Self, String> {
         let (pc, ram) = elf::load(bytes)?;
-        Ok(Self {
-            ram,
-            regs: [0; 32],
-            pc,
-            next_pc: pc + 4,
-            gs: gs::Graphics::new(),
-        })
+        Ok(Self::new(pc, ram, Vec::new()))
     }
 
+    /// Reset both CPUs against a shared read-only 4 MiB ROM0.
+    pub fn from_bios(bytes: &[u8]) -> Result<Self, String> {
+        let mut machine = Self::from_ee_rom(bytes)?;
+        machine.iop = Some(iop::Iop::reset());
+        Ok(machine)
+    }
+    pub fn iop_console(&self) -> &[u8] {
+        self.iop.as_ref().map_or(&[], |i| i.output.as_slice())
+    }
+    pub fn iop_pc(&self) -> Option<u32> {
+        self.iop.as_ref().map(|i| i.pc)
+    }
+    /// Run a single-CPU diagnostic image with the IOP held in reset.
+    pub fn from_ee_rom(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != ROM_BYTES {
+            return Err(format!(
+                "expected a raw {ROM_BYTES}-byte PS2 ROM0, got {} bytes",
+                bytes.len()
+            ));
+        }
+        Ok(Self::new(RESET_VECTOR, vec![0; RAM_BYTES], bytes.to_vec()))
+    }
+
+    fn new(pc: u32, ram: Vec<u8>, rom: Vec<u8>) -> Self {
+        Self {
+            mem: memory::Memory::new(ram, rom),
+            regs: [0; 32],
+            hi1: 0,
+            lo1: 0,
+            sa: 0,
+            fpu: [0; 32],
+            fcr31: 0,
+            hi: 0,
+            lo: 0,
+            pc,
+            next_pc: pc + 4,
+            delay: false,
+            cop0: cop0::Cop0::reset(),
+            iop: None,
+            phase: 0,
+            io: io::Io::new(),
+            gs: gs::Graphics::new(),
+        }
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.gs.width, self.gs.pixels.len() / 3 / self.gs.width)
+    }
+    /// Count fields with fresh drawing on enabled display circuit 1.
+    pub fn drawn_fields(&self) -> u64 {
+        self.gs.frames
+    }
     pub fn rgb(&self) -> &[u8] {
         &self.gs.pixels
     }
+    pub fn pc(&self) -> u32 {
+        self.pc
+    }
+    pub fn console(&self) -> &[u8] {
+        &self.io.console
+    }
 
-    /// BREAK is a debugger stop in this probe. No BIOS exception handlers run.
+    /// One instruction or interrupt dispatch. BREAK stops this debugger.
+    /// Discard the machine after an error, which may occur mid-instruction.
+    pub fn step(&mut self) -> Result<bool, String> {
+        if let Some(iop) = &mut self.iop {
+            self.phase = (self.phase + 1) % 8;
+            if self.phase == 0 {
+                let pc = iop.pc;
+                iop.step(&mut self.mem, &mut self.io)
+                    .map_err(|e| format!("IOP at {pc:#010x}: {e}"))?;
+            }
+        }
+        let pc = self.pc;
+        let stopped = self
+            .execute()
+            .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+        if stopped {
+            self.gs.finish()?;
+        }
+        Ok(stopped)
+    }
+
     pub fn run_until_break(&mut self, budget: usize) -> Result<usize, String> {
         for count in 1..=budget {
-            let pc = self.pc;
-            if self.step().map_err(|e| format!("EE at {pc:#010x}: {e}"))? {
-                self.gs.finish()?;
+            if self.step()? {
                 return Ok(count);
             }
         }
         Err(format!("instruction budget exhausted at {:#010x}", self.pc))
     }
-
-    // Scalar instructions update only the low 64 bits of an EE register.
-    fn write64(&mut self, reg: usize, value: u64) {
-        if reg != 0 {
-            self.regs[reg] = (self.regs[reg] & (!0u128 << 64)) | value as u128;
-        }
-    }
-
-    fn step(&mut self) -> Result<bool, String> {
-        let ip = self.pc as usize;
-        let op = u32::from_le_bytes(
-            self.ram
-                .get(ip..)
-                .and_then(|tail| tail.get(..4))
-                .ok_or("fetch outside RAM")?
-                .try_into()
-                .unwrap(),
-        );
-        let rs = ((op >> 21) & 31) as usize;
-        let rt = ((op >> 16) & 31) as usize;
-        let rd = ((op >> 11) & 31) as usize;
-        let a = self.regs[rs] as u64;
-        let b = self.regs[rt] as u64;
-        let imm = op as i16 as i32;
-        let addr = (a as u32).wrapping_add_signed(imm);
-        let pc4 = self.pc.wrapping_add(4);
-        self.pc = self.next_pc;
-        self.next_pc = self.pc.wrapping_add(4);
-        match op >> 26 {
-            0 if op & 63 == 13 => return Ok(true),
-            0 if op & 63 == 0 && rs == 0 => {
-                self.write64(rd, ((b as u32) << ((op >> 6) & 31)) as i32 as u64)
-            }
-            0 if op & 63 == 0x21 => {
-                self.write64(rd, (a as u32).wrapping_add(b as u32) as i32 as u64)
-            }
-            2 | 3 => {
-                if op >> 26 == 3 {
-                    self.write64(31, pc4.wrapping_add(4) as u64);
-                }
-                self.next_pc = (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2);
-            }
-            4 | 5 => {
-                if (a == b) == (op >> 26 == 4) {
-                    self.next_pc = pc4.wrapping_add_signed(imm * 4);
-                }
-            }
-            9 => self.write64(rt, addr as i32 as u64),
-            13 => self.write64(rt, a | (op & 0xffff) as u64),
-            15 if rs == 0 => self.write64(rt, (op << 16) as i32 as u64),
-            0x1e | 0x1f => {
-                // EE LQ and SQ transfer the entire containing aligned quadword.
-                let base = (addr & !15) as usize;
-                let store = op >> 26 == 0x1f;
-                if store && base == GIF_FIFO as usize {
-                    self.gs.push(self.regs[rt])?;
-                } else {
-                    let buf = self
-                        .ram
-                        .get_mut(base..)
-                        .and_then(|tail| tail.get_mut(..16))
-                        .ok_or("quadword outside RAM")?;
-                    if store {
-                        buf.copy_from_slice(&self.regs[rt].to_le_bytes());
-                    } else if rt != 0 {
-                        self.regs[rt] = u128::from_le_bytes(buf.try_into().unwrap());
-                    }
-                }
-            }
-            _ => return Err(format!("unsupported instruction {op:#010x}")),
-        }
-        Ok(false)
-    }
 }
+
+#[cfg(test)]
+mod tests;
