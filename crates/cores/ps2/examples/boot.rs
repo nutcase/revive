@@ -8,7 +8,7 @@ use std::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
-    let usage = "usage: boot [--ee-only | --iso image.iso [--cd|--dvd]] [--field N] ROM0.bin [positive step-limit [frame.ppm]]";
+    let usage = "usage: boot [--ee-only | --iso image.iso [--cd|--dvd]] [--pad STEP:HEX ...] [--field N] ROM0.bin [positive step-limit [frame.ppm]]";
     let ee_only = args.next_if(|a| a == "--ee-only").is_some();
     let iso = if !ee_only && args.next_if(|a| a == "--iso").is_some() {
         Some(args.next().ok_or(usage)?)
@@ -24,6 +24,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let mut inputs = Vec::new();
+    while args.next_if(|a| a == "--pad").is_some() {
+        let arg = args.next().ok_or(usage)?;
+        let (step, mask) = arg.to_str().ok_or(usage)?.split_once(':').ok_or(usage)?;
+        let step = step.parse::<usize>()?;
+        if ee_only || step == 0 || inputs.last().is_some_and(|&(previous, _)| previous >= step) {
+            return Err(usage.into());
+        }
+        inputs.push((step, u16::from_str_radix(mask, 16)?));
+    }
+    let mut inputs = inputs.into_iter().peekable();
     let field = if args.next_if(|a| a == "--field").is_some() {
         let n = args
             .next()
@@ -67,6 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut entered_kernel = false;
     let mut result = Err(format!("step limit {limit} exhausted"));
     for step in 1..=limit {
+        if let Some((_, mask)) = inputs.next_if(|&(at, _)| at == step) {
+            machine.set_pad_buttons(mask);
+            println!("step {step}: port 0 buttons {mask:#06x}");
+        }
         let pc = machine.pc();
         if history.len() == 16 {
             history.pop_front();

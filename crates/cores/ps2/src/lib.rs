@@ -9,8 +9,10 @@ mod io;
 mod iop;
 mod memory;
 mod sif;
+mod sio2;
 mod timer;
 mod tlb;
+mod usb;
 
 pub use disc::Media;
 pub use gs::{HEIGHT, WIDTH};
@@ -111,7 +113,13 @@ impl Machine {
     pub fn dimensions(&self) -> (usize, usize) {
         (self.gs.width, self.gs.pixels.len() / 3 / self.gs.width)
     }
-    /// Count fields with fresh drawing on enabled display circuit 1.
+    /// Digital port 0 buttons in PS2 wire order, active high (START is bit 3).
+    pub fn set_pad_buttons(&mut self, pressed: u16) {
+        if let Some(iop) = &mut self.iop {
+            iop.sio2.buttons = pressed;
+        }
+    }
+    /// Count fields with fresh drawing on an enabled display circuit.
     pub fn drawn_fields(&self) -> u64 {
         self.gs.frames
     }

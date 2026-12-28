@@ -24,6 +24,11 @@ pub(super) struct Io {
     gif_ctrl: u32,
     gif_addr: u32,
     gif_count: u32,
+    // D_PCR, D_SQWC, D_RBSR, D_RBOR. Only D_PCR condition bits are active.
+    dma_config: [u32; 4],
+    gif_tag: u32,
+    gif_stack: [u32; 2],
+    gif_end: bool,
 }
 
 impl Io {
@@ -61,6 +66,35 @@ impl Io {
         Ok(done)
     }
 
+    fn gif_word(mem: &crate::memory::Memory, address: u32) -> Result<u128, String> {
+        let addr = match address {
+            0..=0x01ff_ffff => address,
+            0x8000_0000..=0xffff_ffff => 0x7000_0000 | (address & 0x3fff),
+            _ => return Err(format!("GIF DMA outside RAM at {address:#010x}")),
+        };
+        Ok(u128::from_le_bytes(mem.read(addr)?))
+    }
+
+    fn gif_chain(&mut self, mem: &crate::memory::Memory) -> Result<(), String> {
+        let tag = Self::gif_word(mem, self.gif_tag)? as u64;
+        let id = (tag >> 28) & 7;
+        let addr = (tag >> 32) as u32 & !15;
+        let inline = self.gif_tag.wrapping_add(16);
+        self.gif_count = tag as u32 & 0xffff;
+        self.gif_ctrl = (self.gif_ctrl & 0xffff) | (tag as u32 & 0xffff0000);
+        self.gif_end = matches!(id, 0 | 7) || (tag & (1 << 31) != 0 && self.gif_ctrl & 0x80 != 0);
+        (self.gif_addr, self.gif_tag) = match id {
+            0 | 3 => (addr, inline),                                     // REFE, REF
+            1 | 7 => (inline, inline.wrapping_add(16 * self.gif_count)), // CNT, END
+            2 => (inline, addr),                                         // NEXT
+            _ => return Err(format!("unsupported GIF DMA tag {id}")),
+        };
+        Ok(())
+    }
+    pub fn dma_condition(&self) -> bool {
+        let selected = self.dma_config[0] & 0x3ff;
+        self.dma_stat & selected == selected
+    }
     pub fn pending(&self) -> (bool, bool) {
         (
             self.status & self.mask != 0,
@@ -114,6 +148,11 @@ impl Io {
             0x1000c000..=0x1000c030 | 0x1000c400..=0x1000c430 if p & 15 == 0 => {
                 self.links[(p >> 10 & 1) as usize].ee[(p >> 4 & 3) as usize]
             }
+            0x1000a030 => self.gif_tag,
+            0x1000a040 | 0x1000a050 => self.gif_stack[(p >> 4 & 1) as usize],
+            0x1000e020 | 0x1000e030 | 0x1000e040 | 0x1000e050 => {
+                self.dma_config[((p - 0x1000e020) >> 4) as usize]
+            }
             0x1000_e000 => self.dma_ctrl,
             0x1000_e010 => self.dma_stat,
             0x1000_f000 => self.status,
@@ -135,10 +174,11 @@ impl Io {
             0x1000f220 => self.sif[2] |= value,
             0x1000f230 => self.sif[3] &= !value,
             0x1000_a000 => {
-                if value & D2_START != 0 && value & 0xc != 0 {
-                    return Err("GIF DMA requires normal mode".into());
+                if value & D2_START != 0 && value & 0x48 != 0 {
+                    return Err("unsupported GIF DMA mode".into());
                 }
                 self.gif_ctrl = value;
+                self.gif_end = value & 4 == 0;
             }
             0x1000_a010 => self.gif_addr = value & !15,
             0x1000_a020 => self.gif_count = value & 0xffff,
@@ -149,6 +189,12 @@ impl Io {
                     2 => value & 65535,
                     _ => value & !15,
                 };
+            }
+            0x1000a080 if value == 0 => (),
+            0x1000a030 => self.gif_tag = value & !15,
+            0x1000a040 | 0x1000a050 => self.gif_stack[(p >> 4 & 1) as usize] = value & !15,
+            0x1000e020 | 0x1000e030 | 0x1000e040 | 0x1000e050 => {
+                self.dma_config[((p - 0x1000e020) >> 4) as usize] = value
             }
             0x1000_e000 => self.dma_ctrl = value,
             0x1000_e010 => {
@@ -190,6 +236,14 @@ impl Machine {
         let io = &mut self.io;
         if self.gs.tick() {
             io.status |= 1 << 2;
+            if let Some(iop) = &mut self.iop {
+                iop.vblank(true);
+            }
+        } else if self.gs.blank_ended() {
+            io.status |= 1 << 3;
+            if let Some(iop) = &mut self.iop {
+                iop.vblank(false);
+            }
         }
         for (i, t) in io.timers.iter_mut().enumerate() {
             if t.tick() {
@@ -201,16 +255,13 @@ impl Machine {
         }
         // Transfer at most one quadword per tick so a guest cannot bypass the budget.
         if io.gif_count > 0 {
-            let addr = match io.gif_addr {
-                0..=0x01ff_ffff => io.gif_addr,
-                0x8000_0000..=0xffff_ffff => 0x7000_0000 | (io.gif_addr & 0x3fff),
-                _ => return Err(format!("GIF DMA outside RAM at {:#010x}", io.gif_addr)),
-            };
-            self.gs.push(u128::from_le_bytes(self.mem.read(addr)?))?;
+            self.gs.push(Io::gif_word(&self.mem, io.gif_addr)?)?;
             io.gif_addr = io.gif_addr.wrapping_add(16);
             io.gif_count -= 1;
+        } else if !io.gif_end {
+            io.gif_chain(&self.mem)?;
         }
-        if io.gif_count == 0 {
+        if io.gif_count == 0 && io.gif_end {
             io.gif_ctrl &= !D2_START;
             io.dma_stat |= D2_DONE;
         }

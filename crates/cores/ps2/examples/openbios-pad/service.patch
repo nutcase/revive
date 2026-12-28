@@ -1,0 +1,61 @@
+--- a/src/iop/loadcore.c
++++ b/src/iop/loadcore.c
+@@ -35,4 +35,5 @@
+     {"cdvd_driver", 0x0226}, {"cdvd_ee_driver", 0x0226}, {"LoadModuleByEE", 0x0202},
+     {"FILEIO_service", 0x0101}, {"Timer_Manager", 0x0202}, {"dmacman", 0x0101},
++    {"SIO2MAN", 0x0100}, {"PADMAN", 0x0100},
+ };
+ void ob_loadcore_init(void) {
+--- a/src/iop/rpc.c
++++ b/src/iop/rpc.c
+@@ -201,5 +201,7 @@
+ #endif
+         if (path[0] == 'r' && path[1] == 'o' && path[2] == 'm' && path[3] == '0' && path[4] == ':') {
+-            id = ob_rom_name_from_path(path, &rom) ? KE_NOFILE :
++            if (ob_equal(path, "rom0:SIO2MAN", 13) || ob_equal(path, "rom0:PADMAN", 12))
++                id = ob_iop_module_ids(path + 5, &id, 1, 0) ? id : KE_NOFILE;
++            else id = ob_rom_name_from_path(path, &rom) ? KE_NOFILE :
+                 ob_iop_load_module(rom.data, rom.size, path, (const char *)in + 8 + 252,
+                                    args_len, &modres);
+@@ -657,13 +659,20 @@
+ }
+
++#include "pad.c"
+ static const struct server servers[] = {
++    {0x8000010fu, pad_call},
++    {0x8000011fu, pad_call},
+     {0x80000003u, iop_heap},
+     {0x80000006u, load_file},
+ };
+ #define SERVER_COUNT (sizeof(servers) / sizeof(servers[0]))
+-_Static_assert((RPC_AREA_IOP & 0x1fffffu) + SERVER_COUNT * RPC_BUFFER_SIZE <= OB_SYSMEM_HOLE_END,
++_Static_assert((RPC_AREA_IOP & 0x1fffffu) + (SERVER_COUNT - 2) * RPC_BUFFER_SIZE <= OB_SYSMEM_HOLE_END,
+                "RPC buffers exceed the reserved IOP window");
+
+-static uint32_t descriptor(unsigned i) { return (RPC_AREA_IOP & 0x1fffffu) + i * RPC_BUFFER_SIZE; }
++static uint32_t descriptor(unsigned i) {
++    static uint8_t buffers[2][RPC_BUFFER_SIZE] __attribute__((aligned(16)));
++    if (i < 2) return (uint32_t)buffers[i];
++    return (RPC_AREA_IOP & 0x1fffffu) + (i - 2) * RPC_BUFFER_SIZE;
++}
+
+ /* Reply to BIND/CALL. BIND and CALL with rmode != 0 end with an RPC_END command
+--- a/src/iop/disc.c
++++ b/src/iop/disc.c
+@@ -100,5 +100,8 @@
+    their DMA before its buffers are reused, let the drive finish, and drop the
+    lock they held. */
++extern int pad_poll(void);
++extern void pad_reset(void);
+ void ob_iop_disc_reboot(void) {
++    pad_reset();
+     unsigned i;
+     REG32(DMA3 + 8) = 0;
+@@ -379,5 +382,6 @@
+                 continue;
+             }
+-            ob_kernel_sleep();
++            if (pad_poll()) ob_kernel_pause(8000);
++            else ob_kernel_sleep();
+         }
+     }

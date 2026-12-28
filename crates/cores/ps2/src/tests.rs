@@ -339,3 +339,57 @@ fn sif_chain_waits_for_receiver_and_delivers_reply() {
     assert_eq!(io.read(0x1000c000).unwrap() & 0x100, 0);
     assert_eq!(io.read(0x1000e010).unwrap() & 0xffff, 32);
 }
+
+#[test]
+fn gif_chain_ref_and_end_issue_finish_before_dma_completion() {
+    let mut m = rom(&[]);
+    // REF points at the packet header. END contains FINISH and NOP inline.
+    let chain = [
+        (0x80u128 << 32) | 0x30000001,
+        0x70000002,
+        0x61 << 64,
+        0x7f << 64,
+    ];
+    for (i, qword) in chain.iter().enumerate() {
+        m.mem.write(i as u32 * 16, &qword.to_le_bytes()).unwrap();
+    }
+    m.mem
+        .write(0x80, &0x000000000000000e1000000000008002u128.to_le_bytes())
+        .unwrap();
+    for (addr, value) in [(0xe000, 1), (0xe020, 4), (0xa030, 0), (0xa000, 0x105)] {
+        m.io.write(0x10000000 + addr, value).unwrap();
+    }
+    for _ in 0..4 {
+        m.tick_devices().unwrap();
+    }
+    assert_ne!(m.gs.read(0x12001000, 4).unwrap() & 2, 0);
+    assert!(!m.io.dma_condition());
+    m.tick_devices().unwrap();
+    assert!(m.io.dma_condition());
+    m.gs.write(0x12001000, 2, 4).unwrap();
+    assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 0);
+    m.io.write(0x1000a030, 0x2000000).unwrap();
+    m.io.write(0x1000a000, 0x105).unwrap();
+    assert!(m.tick_devices().is_err());
+}
+
+#[test]
+fn ee_scalar_float_conversion_sign_count_and_trap() {
+    let mut m = rom(&[
+        0x46800060, // cvt.s.w f1,f0
+        0x46010882, // mul.s f2,f1,f1
+        0x460010e4, // cvt.w.s f3,f2
+        0x71e01804, // plzcw v1,t7
+        0x00000036, // tne zero,zero
+        0x00000034, // teq zero,zero
+    ]);
+    m.regs[15] = 0xffff_ffff_0000_0200;
+    m.fpu[0] = (-3i32) as u32;
+    for _ in 0..6 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.fpu[3], 9);
+    assert_eq!(m.regs[3], (31 << 32) | 21);
+    assert_eq!(m.cop0.read(14), RESET_VECTOR + 20);
+    assert_eq!(m.cop0.read(13) & 0x7c, 13 << 2);
+}

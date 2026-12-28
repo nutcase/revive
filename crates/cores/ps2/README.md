@@ -74,6 +74,56 @@ The generated demo ISO, logs and images stay under `target/ps2-iso.*/`.
 The script requires the v0.8 ROM described above. The normal Rust test
 suite has no firmware or external image dependency.
 
+## Digital pad and diagnostic menu
+
+The stock v0.8 ROM lacks SIO2MAN and PADMAN. For an optional local
+experiment, build a separate emulator-only ROM from the
+[OpenPS2BIOS v0.8 source](https://github.com/TamaribaEmu/OpenPS2BIOS/tree/v0.8).
+The build script copies the source into a fresh directory under `target/`.
+It needs LLVM clang with MIPS support, llvm-objcopy, ld.lld, make, patch
+and Python 3. On macOS with Homebrew LLVM and LLD installed, run
+
+```sh
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+crates/cores/ps2/examples/openbios-pad/build.sh /path/to/OpenPS2BIOS-0.8
+```
+
+Copy the output named on the last line to
+`roms/ps2/OpenPS2BIOS-0.8-pad.bin`. Keep the stock ROM for the other
+regressions. The patch adds a resident digital pad service to the IOP,
+using the old PADMAN RPC IDs and a 64-byte double-buffered report.
+The guest polls SIO2 over programmed I/O and sends samples to the EE over
+SIF0. This implements a narrow RPC subset. It does not export full IRX
+libraries or support pressure buttons, sticks, rumble or multitaps.
+The patch context comes from Tamariba Devs' OpenPS2BIOS. Keep its
+[MIT notice](examples/openbios-pad/LICENSE.OpenPS2BIOS) with the build.
+
+The boot probe accepts repeated `--pad STEP:HEX` arguments in increasing
+step order before `--field`. Each sets the entire port 0 button mask until
+the next change. Use 8 for START, 40 for DOWN, 4000 for Cross, 0 to release.
+The step count begins at reset. The drawn field counter resets with the GS.
+For example, with a local RetroRegen 0.1.10 ISO, run
+
+```sh
+cargo run --release --locked -p ps2-core --example boot -- \
+  --iso roms/ps2/RetroRegen-0.1.10.iso \
+  --pad 1290000000:8 --pad 1310000000:0 --field 24 \
+  roms/ps2/OpenPS2BIOS-0.8-pad.bin 1500000000 menu.ppm
+```
+
+The optional regression runs three full boots in parallel, checks the
+USB and mass storage driver logs and compares PPM hashes for the splash,
+the menu with QUICK TEST selected, and the menu after DOWN selects
+SYSTEM INFO. The checks are specific to these local inputs and timing.
+
+```sh
+crates/cores/ps2/examples/openbios-pad/check.sh
+```
+
+Reaching the menu does not verify the diagnostic tests. The IOP log
+still reports missing MCMAN, MCSERV and LIBSD, an unsupported CDVD
+subcommand and a probe for the newer pad service ID before fallback.
+
 ## Synthetic probes on macOS
 
 Run these commands from the workspace root. The Rust tests use synthetic
@@ -112,10 +162,11 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   The program starts with zeroed registers. BREAK stops the probe, and the
   example runner limits execution to one million instructions.
 - The EE implements scalar integer and branch operations, 128-bit register
-  transfers, COP0 exceptions and paired TLB entries, FPU register transfers,
+  transfers, COP0 exceptions and paired TLB entries, scalar COP1 operations,
   four ungated timers, INTC and early RAM controller queries. Missing TLB
   entries fall back to direct windows. There is no refill handler emulation,
   privilege enforcement or cache model. CACHE and PREF have no effect.
+  COP1 uses host f32 arithmetic without PS2 rounding or exception flags.
 - The IOP implements a MIPS I subset with branch and load delays, system
   calls, interrupt dispatch, timer 5 target interrupts and 2 MiB shared RAM.
   SIF0 and SIF1 implement a subset of bidirectional chain transfers and
@@ -125,12 +176,18 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   reads, framed DVD reads, a synthesized single-track TOC and cancellation.
   IOP DMA3 moves at most one sector per IOP step and accepts split transfers.
   Seek latency, spindle speed, retry timing and S commands are unmodeled.
-- VIF reset, STCYCL and STMOD are available. The GIF FIFO accepts direct
-  SQ and normal channel 2 DMA. Only PACKED packets with a single A+D
-  descriptor are supported. Untextured sprites, context 1 offsets and
-  scissoring draw to one RGB surface. DISPLAY1 controls its size.
-  VSync is approximate. VRAM scanout, VU execution, audio and controllers
-  are still missing.
+- The OHCI subset has two empty root ports, reset, power, start-of-frame
+  interrupts, frame counter and HCCA frame writes. There is no endpoint
+  processing, USB device emulation or host USB access. SIO2 separately
+  accepts a single digital pad poll through its FIFO on port 0.
+- VIF reset, STCYCL and STMOD are available. GIF accepts direct SQ, normal
+  DMA and channel 2 source chains with REFE, CNT, NEXT, REF and END.
+  It handles PACKED A+D, REGLIST and IMAGE packets. The GS draws solid and
+  indexed textured sprites with nearest sampling and approximate alpha
+  blending to one RGB surface. Texture uploads use a linear representation
+  of PSMT8 and PSMCT32 with CSM1 palette lookup. Display timing, clipping
+  and FINISH are approximate. Full VRAM scanout, depth testing, context
+  switching, VU execution and audio are still missing.
 
 Hardware references used for this experiment include
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
@@ -139,6 +196,10 @@ Hardware references used for this experiment include
 [CDVD commands](https://israpps.github.io/ps2tek/#cdvdncommands),
 [IOP DMA](https://israpps.github.io/ps2tek/#iopdma),
 [SIF DMA](https://israpps.github.io/ps2tek/#sifdma),
+[OHCI 1.0a](https://www.cs.usfca.edu/~cruse/cs698f11/hcir1_0a.pdf),
+[PS2 USB](https://www.psdevwiki.com/ps2/index.php?section=1&title=USB),
+[SIO2 registers](https://israpps.github.io/ps2tek/#sio2registers),
+[PS2SDK pad RPC layout](https://github.com/ps2dev/ps2sdk/blob/master/ee/rpc/pad/src/libpad.c),
 [IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),
 [GIF tags](https://israpps.github.io/ps2tek/PS2/GIF/GIFtags.html),

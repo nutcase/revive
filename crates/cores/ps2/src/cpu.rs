@@ -160,6 +160,13 @@ impl Machine {
             0x2d => a.wrapping_add(b),
             0x2e => (a as i64).checked_sub(b as i64).ok_or("DSUB overflow")? as u64,
             0x2f => a.wrapping_sub(b),
+            0x34 | 0x36 => {
+                if (a == b) == (op & 2 == 0) {
+                    let vector = self.cop0.exception(pc, delay, 13);
+                    self.redirect(vector);
+                }
+                return Ok(());
+            }
             0x38 => b << sh,
             0x3a => b >> sh,
             0x3b => ((b as i64) >> sh) as u64,
@@ -245,6 +252,11 @@ impl Machine {
                         let pc = self.cop0.eret();
                         self.redirect(pc);
                     }
+                    _ if rs == 8 && rt < 4 => self.branch(
+                        self.io.dma_condition() == (rt & 1 != 0),
+                        rt & 2 != 0,
+                        target,
+                    ),
                     0x42000038 | 0x42000039 => self.cop0.set_eie(op & 1 == 0),
                     _ if rs == 0 && op & 0x7ff == 0 => self.write64(rt, sx(self.cop0.read(rd))),
                     _ if rs == 4 && op & 0x7ff == 0 => self.cop0.write(rd, b as u32),
@@ -254,6 +266,44 @@ impl Machine {
             }
             24 => (a as i64).checked_add(imm as i64).ok_or("DADDI overflow")? as u64,
             25 => a.wrapping_add_signed(imm as i64),
+            17 if rs == 8 && rt < 4 => {
+                self.branch(
+                    (self.fcr31 & (1 << 23) != 0) == (rt & 1 != 0),
+                    rt & 2 != 0,
+                    target,
+                );
+                return Ok(false);
+            }
+            17 if rs == 16 || rs == 20 => {
+                // Approximate scalar COP1 arithmetic with host single precision.
+                let fd = ((op >> 6) & 31) as usize;
+                let s = f32::from_bits(self.fpu[rd]);
+                let t = f32::from_bits(self.fpu[rt]);
+                self.fpu[fd] = match (rs, op & 63) {
+                    (20, 32) => (self.fpu[rd] as i32 as f32).to_bits(),
+                    (16, 0) => (s + t).to_bits(),
+                    (16, 1) => (s - t).to_bits(),
+                    (16, 2) => (s * t).to_bits(),
+                    (16, 3) => (s / t).to_bits(),
+                    (16, 4) => t.abs().sqrt().to_bits(),
+                    (16, 5) => s.abs().to_bits(),
+                    (16, 6) => s.to_bits(),
+                    (16, 7) => (-s).to_bits(),
+                    (16, 36) => s as i32 as u32,
+                    (16, f @ (48 | 50 | 52 | 54)) => {
+                        let cond = match f {
+                            50 => s == t,
+                            52 => s < t,
+                            54 => s <= t,
+                            _ => false,
+                        };
+                        self.fcr31 = (self.fcr31 & !(1 << 23)) | ((cond as u32) << 23);
+                        return Ok(false);
+                    }
+                    _ => return Err(format!("unsupported COP1 operation {op:#010x}")),
+                };
+                return Ok(false);
+            }
             17 if op & 0x7ff == 0 => {
                 match rs {
                     0 => self.write64(rt, sx(self.fpu[rd])),
@@ -310,6 +360,12 @@ impl Machine {
                                 .rev()
                                 .fold(0, |v, &w| (v << 32) | w as u32 as u128);
                         }
+                    }
+                    4 => {
+                        // PLZCW counts redundant sign bits independently per word.
+                        let count =
+                            |x: u32| u64::from((x ^ ((x as i32 >> 31) as u32)).leading_zeros() - 1);
+                        self.write64(rd, count(a as u32) | (count((a >> 32) as u32) << 32));
                     }
                     0x10 => self.write64(rd, self.hi1),
                     0x11 => self.hi1 = a,

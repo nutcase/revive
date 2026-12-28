@@ -9,6 +9,10 @@ use crate::{
 const RAM: u32 = 0x1c00_0000;
 #[derive(Default)]
 pub(super) struct Iop {
+    pub sio2: crate::sio2::Sio2,
+    // IOP USB extension at +0x80. Only register storage is modeled.
+    usb_extension: u32,
+    usb: crate::usb::Ohci,
     pub drive: crate::cdvd::Drive,
     pub pc: u32,
     next: u32,
@@ -51,6 +55,9 @@ impl Iop {
                 });
             }
             0x1d000000 | 0x1d000010 | 0x1d000020 | 0x1d000030 => io.sif[((p >> 4) & 3) as usize],
+            0x1f808200..=0x1f808280 => self.sio2.read(p - 0x1f808200, n)?,
+            0x1f801680 if n == 4 => self.usb_extension,
+            0x1f801600..=0x1f80165c if n == 4 => self.usb.read(p - 0x1f801600)?,
             0x1f402000..=0x1f40203f if n == 1 => self.drive.read(p)?,
             0x1f8010b0..=0x1f8010b8 if n == 4 => self.drive.read(p)?,
             0x1f801070 | 0x1f801074 => self.control[((p >> 2) & 3) as usize],
@@ -85,6 +92,13 @@ impl Iop {
             0x1d000030 => io.sif[3] |= value,
             0x1f402000..=0x1f40203f if n == 1 => self.drive.write(p, value)?,
             0x1f8010b0..=0x1f8010b8 if n == 4 => self.drive.write(p, value)?,
+            0x1f801600..=0x1f80165c if n == 4 => self.usb.write(p - 0x1f801600, value)?,
+            0x1f808200..=0x1f808280 => {
+                if self.sio2.write(p - 0x1f808200, value, n)? {
+                    self.control[0] |= 1 << 17;
+                }
+            }
+            0x1f801680 if n == 4 => self.usb_extension = value,
             0x1f802080 => {
                 if self.output.len() >= 65536 {
                     return Err("console capture limit reached".into());
@@ -104,6 +118,10 @@ impl Iop {
             _ => return Err(format!("unmapped {n}-byte write {p:#010x}={value:#010x}")),
         }
         Ok(())
+    }
+
+    pub fn vblank(&mut self, start: bool) {
+        self.control[0] |= if start { 1 } else { 1 << 11 };
     }
 
     fn exception(&mut self, pc: u32, delay: bool, code: u32) {
@@ -154,6 +172,9 @@ impl Iop {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
         self.tick_dma(mem, io)?;
+        if self.usb.tick(mem)? {
+            self.control[0] |= 1 << 22;
+        }
         // IOP timer 5, unscaled system clock and target IRQ.
         self.timer[0] = self.timer[0].wrapping_add(1);
         if self.timer[0] == self.timer[2] && self.timer[1] & 0x10 != 0 {
@@ -400,6 +421,26 @@ mod tests {
         assert_eq!(iop.cop[13], 0x80000020);
         assert_eq!(iop.cop[14], RESET_VECTOR + 16);
     }
+    #[test]
+    fn usb_and_vblank_interrupts_reach_iop_status() {
+        let mut mem = Memory::new(vec![], vec![0; 16]);
+        let mut iop = Iop::reset();
+        let mut io = Io::new();
+        iop.vblank(true);
+        iop.vblank(false);
+        assert_eq!(iop.control[0], 1 | (1 << 11));
+        for (off, v) in [(0x10, 0x80000040), (0x54, 16)] {
+            iop.write(&mut mem, &mut io, 0x1f801600 + off, v, 4)
+                .unwrap();
+        }
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_ne!(iop.control[0] & (1 << 22), 0);
+        iop.write(&mut mem, &mut io, 0x1f80160c, 64, 4).unwrap();
+        iop.write(&mut mem, &mut io, 0x1f801070, 0, 4).unwrap();
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_eq!(iop.control[0], 0);
+    }
+
     #[test]
     fn timer_target_interrupt_saves_interrupted_pc() {
         let mut mem = Memory::new(vec![], vec![0; 8]);
