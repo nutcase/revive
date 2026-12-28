@@ -180,10 +180,12 @@ cheat panel captures only its active tab and swaps reusable current/previous
 buffers. Pausing skips core/audio work and unchanged frame uploads; state keys,
 memory edits and cheats invalidate the cached frame and memory view.
 
-Audio playback initially buffers 50 ms, increasing up to 100 ms if scheduling
+Revive feeds SDL the core's native PCM (32 kHz stereo on SNES). SDL converts
+it to the playback device's format. Queue limits use the input PCM rate.
+Playback initially buffers 50 ms, increasing up to 100 ms if scheduling
 stalls empty the queue. Pausing and recovery also refill before resuming.
 Brief frame overruns retain the original cadence so they do not accumulate into
-an audio deficit. Set `REVIVE_AUDIO_DEBUG=1` to log playback underruns. An opt-in
+an audio deficit. Set `REVIVE_AUDIO_DEBUG=1` to log underruns and buffer overflows. An opt-in
 real-device diagnostic uses a temporary save directory (run it on its own):
 
 ```sh
@@ -191,8 +193,9 @@ REVIVE_AUDIO_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
   cargo test --release -p revive-cli local_rom_audio_delivery -- --ignored --nocapture
 ```
 
-`REVIVE_AUDIO_TEST_FRAMES` overrides the default 900 frames. Avoid concurrent
-builds during this diagnostic; it plays sound through the default audio device.
+`REVIVE_AUDIO_TEST_FRAMES` overrides the default 900 frames. Set
+`REVIVE_AUDIO_TEST_MUTE=1` to run the diagnostic silently through the default
+audio device. Avoid concurrent builds during the measurement.
 
 ## ROM Detection
 
