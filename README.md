@@ -31,6 +31,9 @@ mappers, PPU/video timing, APU/audio timing, and cheat or RAM search tools.
 | Nintendo 64 | `n64`, `nintendo64`, `nintendo-64` | `.z64`, `.n64`, `.v64` |
 | PlayStation | `ps1`, `psx`, `playstation` | `.cue`, `.zip` containing one CUE and its tracks; raw `.bin` requires `--system ps1` |
 
+NES / Famicom games use FirebrandX's [Smooth V2 (FBX)](https://www.firebrandx.com/nespalettes.html)
+palette by default. The 64 colors are built into the NES core.
+
 ## Emulator Development
 
 Revive is intentionally organized so emulator development work can happen at
