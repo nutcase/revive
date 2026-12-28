@@ -118,6 +118,14 @@ fn handle_event(
             EventLoopAction::Continue
         }
         Event::KeyUp {
+            scancode: Some(code),
+            repeat: false,
+            ..
+        } if crate::input::polled_only(*code) => {
+            input_state.release_polled_key(*code);
+            EventLoopAction::Continue
+        }
+        Event::KeyUp {
             keycode: Some(key),
             repeat: false,
             ..
@@ -147,10 +155,16 @@ fn handle_key_down(
         return;
     }
     if handle_state_key(core, key, scancode, keymod, hud_toast) {
+        input_state.consume_shortcut(scancode);
         *core_changed = true;
         return;
     }
     if cheat_panel.is_visible() && egui_ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    // SDL can translate keypad keys to arrows or Return. These and Shift
+    // are polled by physical position so state shortcuts can consume them.
+    if scancode.is_some_and(crate::input::polled_only) {
         return;
     }
     if let Some(button) = keycode_button(core.system(), key) {

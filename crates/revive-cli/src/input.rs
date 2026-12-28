@@ -1,5 +1,11 @@
 use revive_core::{CoreInstance, SystemKind, VirtualButton};
-use sdl3::keyboard::{KeyboardState, Keycode, Scancode};
+use sdl3::keyboard::{Keycode, Scancode};
+
+mod gamepad;
+mod keypad;
+use gamepad::Gamepads;
+pub(crate) use keypad::polled_only;
+use keypad::Keypad;
 
 const INPUT_BUTTONS: [VirtualButton; 21] = [
     VirtualButton::Up,
@@ -28,6 +34,7 @@ const INPUT_BUTTONS: [VirtualButton; 21] = [
 #[derive(Debug, Default)]
 pub(crate) struct InputState {
     pressed: [bool; INPUT_BUTTONS.len()],
+    keypad: Keypad,
 }
 
 impl InputState {
@@ -43,27 +50,91 @@ impl InputState {
         self.pressed.fill(false);
     }
 }
-pub(crate) fn sync_keyboard_input(
-    core: &mut CoreInstance,
-    event_pump: &sdl3::EventPump,
-    event_input: &InputState,
-) {
-    let system = core.system();
-    let keyboard = event_pump.keyboard_state();
-    for button in INPUT_BUTTONS {
-        core.set_button(
-            1,
-            button,
-            event_input.is_pressed(button) || button_pressed(system, &keyboard, button),
-        );
+
+pub(crate) struct GameInput {
+    pads: Option<Gamepads>,
+}
+
+// A fresh frame prevents stale input when a device disconnects. Keyboard
+// events and physical key positions are combined before applying the pad.
+#[derive(Default)]
+struct FrameInput {
+    buttons: [bool; INPUT_BUTTONS.len()],
+    stick: (i16, i16),
+}
+
+impl FrameInput {
+    fn press(&mut self, button: VirtualButton) {
+        self.buttons[button_index(button)] = true;
+    }
+
+    fn apply(&self, core: &mut CoreInstance) {
+        core.set_stick(1, self.stick.0, self.stick.1);
+        for button in INPUT_BUTTONS {
+            core.set_button(1, button, self.buttons[button_index(button)]);
+        }
     }
 }
 
-pub(crate) fn release_keyboard_input(core: &mut CoreInstance) {
-    core.set_stick(1, 0, 0);
-    for button in INPUT_BUTTONS {
-        core.set_button(1, button, false);
+impl GameInput {
+    pub(crate) fn new(sdl: &sdl3::Sdl) -> Self {
+        let pads = Gamepads::new(sdl)
+            .map_err(|err| {
+                eprintln!("warning: gamepad unavailable ({err}), continuing with keyboard input");
+            })
+            .ok();
+        Self { pads }
     }
+
+    pub(crate) fn sync(
+        &mut self,
+        core: &mut CoreInstance,
+        pump: &sdl3::EventPump,
+        events: &mut InputState,
+    ) {
+        let system = core.system();
+        let keys = pump.keyboard_state();
+        let mut frame = events.keyboard_frame(system, |key| keys.is_scancode_pressed(key));
+        if let Some(pad) = self.pads.as_mut().and_then(Gamepads::connected) {
+            frame.add_gamepad(system, pad);
+        }
+        frame.apply(core);
+    }
+}
+
+impl InputState {
+    pub(crate) fn release_polled_key(&mut self, key: Scancode) {
+        self.keypad.release(key);
+    }
+
+    pub(crate) fn consume_shortcut(&mut self, scancode: Option<Scancode>) {
+        self.keypad.consume_shortcut(scancode);
+    }
+
+    fn keyboard_frame(
+        &mut self,
+        system: SystemKind,
+        down: impl Fn(Scancode) -> bool,
+    ) -> FrameInput {
+        let mut frame = FrameInput::default();
+        self.keypad.update(&down);
+        for binding in bindings_for_system(system) {
+            if self.is_pressed(binding.button)
+                || binding
+                    .scancodes
+                    .iter()
+                    .any(|&key| down(key) && !self.keypad.blocked(key))
+            {
+                frame.press(binding.button);
+            }
+        }
+        self.keypad.add_to(&mut frame, system, down);
+        frame
+    }
+}
+
+pub(crate) fn release_input(core: &mut CoreInstance) {
+    FrameInput::default().apply(core);
 }
 
 pub(crate) fn keycode_button(system: SystemKind, key: Keycode) -> Option<VirtualButton> {
@@ -71,18 +142,6 @@ pub(crate) fn keycode_button(system: SystemKind, key: Keycode) -> Option<Virtual
         .iter()
         .find(|binding| binding.keycodes.contains(&key))
         .map(|binding| binding.button)
-}
-
-fn button_pressed(system: SystemKind, keyboard: &KeyboardState<'_>, button: VirtualButton) -> bool {
-    bindings_for_system(system)
-        .iter()
-        .find(|binding| binding.button == button)
-        .is_some_and(|binding| {
-            binding
-                .scancodes
-                .iter()
-                .any(|scancode| keyboard.is_scancode_pressed(*scancode))
-        })
 }
 
 struct ButtonBinding {
@@ -407,18 +466,7 @@ mod tests {
 
     #[test]
     fn every_keycode_binding_has_scancode_coverage() {
-        for system in [
-            SystemKind::PlayStation,
-            SystemKind::Nes,
-            SystemKind::Snes,
-            SystemKind::Sg1000,
-            SystemKind::MasterSystem,
-            SystemKind::MegaDrive,
-            SystemKind::Pce,
-            SystemKind::GameBoy,
-            SystemKind::GameBoyColor,
-            SystemKind::GameBoyAdvance,
-        ] {
+        for system in revive_core::ALL_SYSTEMS {
             for binding in bindings_for_system(system) {
                 assert!(
                     !binding.keycodes.is_empty() && !binding.scancodes.is_empty(),
@@ -455,79 +503,6 @@ static N64_BINDINGS: [ButtonBinding; 14] = [
     binding(VirtualButton::CRight, &[Keycode::L], &[Scancode::L]),
 ];
 
-pub(crate) struct N64Input {
-    subsystem: sdl3::GamepadSubsystem,
-    pad: Option<sdl3::gamepad::Gamepad>,
-    next_scan: std::time::Instant,
-}
-impl N64Input {
-    pub(crate) fn new(sdl: &sdl3::Sdl) -> Result<Self, sdl3::Error> {
-        Ok(Self {
-            subsystem: sdl.gamepad()?,
-            pad: None,
-            next_scan: std::time::Instant::now(),
-        })
-    }
-    pub(crate) fn sync(
-        &mut self,
-        core: &mut CoreInstance,
-        pump: &sdl3::EventPump,
-        input: &InputState,
-    ) {
-        use sdl3::gamepad::{Axis, Button};
-        if self.pad.as_ref().is_some_and(|p| !p.connected()) {
-            self.pad = None;
-        }
-        if self.pad.is_none() && std::time::Instant::now() >= self.next_scan {
-            self.next_scan = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            if let Ok(ids) = self.subsystem.gamepads() {
-                self.pad = ids.into_iter().find_map(|id| self.subsystem.open(id).ok());
-            }
-        }
-        let keyboard = pump.keyboard_state();
-        let mut stick = keyboard_stick(
-            keyboard.is_scancode_pressed(Scancode::Left),
-            keyboard.is_scancode_pressed(Scancode::Right),
-            keyboard.is_scancode_pressed(Scancode::Up),
-            keyboard.is_scancode_pressed(Scancode::Down),
-        );
-        if let Some(pad) = &self.pad {
-            let x = pad.axis(Axis::LeftX);
-            let y = pad.axis(Axis::LeftY);
-            let analog = deadzone(x, y);
-            if analog != (0, 0) {
-                stick = analog;
-            }
-        }
-        core.set_stick(1, stick.0, stick.1);
-        for button in INPUT_BUTTONS {
-            let gamepad = self.pad.as_ref().is_some_and(|pad| match button {
-                VirtualButton::A => pad.button(Button::South),
-                VirtualButton::B => pad.button(Button::West),
-                VirtualButton::Start => pad.button(Button::Start),
-                VirtualButton::L => pad.button(Button::LeftShoulder),
-                VirtualButton::R => pad.button(Button::RightShoulder),
-                VirtualButton::Z => pad.axis(Axis::TriggerLeft) > 8192,
-                VirtualButton::Up => pad.button(Button::DPadUp),
-                VirtualButton::Down => pad.button(Button::DPadDown),
-                VirtualButton::Left => pad.button(Button::DPadLeft),
-                VirtualButton::Right => pad.button(Button::DPadRight),
-                VirtualButton::CUp => pad.axis(Axis::RightY) < -16384,
-                VirtualButton::CDown => pad.axis(Axis::RightY) > 16384,
-                VirtualButton::CLeft => pad.axis(Axis::RightX) < -16384,
-                VirtualButton::CRight => pad.axis(Axis::RightX) > 16384,
-                _ => false,
-            });
-            core.set_button(
-                1,
-                button,
-                gamepad
-                    || input.is_pressed(button)
-                    || button_pressed(SystemKind::Nintendo64, &keyboard, button),
-            );
-        }
-    }
-}
 fn keyboard_stick(left: bool, right: bool, up: bool, down: bool) -> (i16, i16) {
     let x = i16::from(right) - i16::from(left);
     let y = i16::from(down) - i16::from(up);
