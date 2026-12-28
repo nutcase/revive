@@ -217,11 +217,70 @@ If detection fails, pass `--system` explicitly.
 Common controls:
 
 - `Esc`: quit
-- `Tab`: show or hide the cheat panel
+- `Tab`: show or hide the side panel
+- `F2`: open or close Controls (on some Macs, use `Fn + F2`)
 - macOS: `Cmd + 1..9` loads state slots 1..9
 - macOS: `Cmd + Shift + 1..9` saves state slots 1..9
 - Windows/Linux: `Ctrl + 1..9` loads state slots 1..9
 - Windows/Linux: `Ctrl + Shift + 1..9` saves state slots 1..9
+
+### Gamepad and numeric keypad
+
+**Press `F2` or open `Tab` → `Controls`** to pause the game and edit the
+current system's player 1 controls. Choose **Numeric keypad** or **Gamepad**.
+Press a key or button to highlight its assignment. Use the dropdown beside
+an action to change it. Selecting an input already in use swaps the two
+assignments. Stick axes and the regular keyboard layout stay fixed.
+
+- **Save** applies both device layouts and writes `config/controls/<system>.json`
+  in the working directory. All games for that system share the file.
+- **Revert** cancels unsaved edits for both devices. Leaving Controls also
+  discards unsaved edits.
+- **Reset device** restores the displayed device's defaults. Press **Save**
+  to keep them.
+
+If a file cannot be read, Revive shows the error and uses the defaults.
+An unsuccessful save leaves the previous bindings active.
+
+#### Default assignments
+
+All 11 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
+input for player 1. The first available gamepad connects automatically. You
+can unplug it and reconnect during play. The keyboard works without a pad.
+Losing focus or typing in the cheat panel releases game input.
+
+Use the D-pad or left stick to move. On N64 the left stick controls analog
+movement and the D-pad stays independent. Face buttons below refer to their
+physical positions. Start and Back map to Start and Select where available.
+
+| System | Bottom | Right | Left | Top | Other gamepad controls |
+| --- | --- | --- | --- | --- | --- |
+| NES, GB, GBC | B | A | — | — | |
+| GBA | B | A | — | — | Shoulders for L/R |
+| SNES | B | A | Y | X | Shoulders for L/R |
+| SG-1000, Master System | 1 | 2 | — | — | |
+| Mega Drive | B | C | A | Y | Shoulders for X/Z, Back for Mode |
+| PC Engine | II | I | — | — | Start for Run |
+| PlayStation | Cross | Circle | Square | Triangle | Shoulders for L1/R1, triggers for L2/R2 |
+| N64 | A | — | B | — | Shoulders for L/R, left trigger for Z, right stick for C |
+
+On a **numeric keypad**, use `8` / `2` / `4` / `6` for up, down, left and right.
+Use `7` / `9` / `1` / `3` for diagonals. Keypad Enter starts the game or
+activates Run. The decimal key activates Select where available. Both the
+number row and keypad digits work with the save and load shortcuts above.
+
+| System | Keypad 5 | Keypad 0 | Other keypad controls |
+| --- | --- | --- | --- |
+| NES, GB, GBC | A | B | |
+| GBA | A | B | `/` and `*` for L/R |
+| SNES | A | B | `+` and `-` for X/Y, `/` and `*` for L/R |
+| SG-1000, Master System | 1 | 2 | |
+| Mega Drive | A | B | `+` for C, `/` `-` `*` for X/Y/Z, decimal for Mode |
+| PC Engine | I | II | |
+| PlayStation | Circle | Cross | `+` and `-` for Triangle/Square, `/` and `*` for L1/R1, hold Option (Alt) with those keys for L2/R2 |
+| N64 | A | B | Directions move the stick. Hold `+` for C buttons or `-` for D-pad directions. Decimal for Z, `/` and `*` for L/R |
+
+### Keyboard
 
 NES:
 
@@ -300,11 +359,12 @@ Nintendo 64:
 
 ## Cheat Panel
 
-Press `Tab` to open a right-side cheat panel similar to the SNES frontend. While
-the panel is open, game input is released and text/UI input takes priority.
+Press `Tab` to open a right-side cheat panel similar to the SNES frontend. When
+the panel captures keyboard input, game input is released and text/UI input takes priority.
 
-The panel has two tabs.
+The panel has three tabs.
 
+- `Controls` opens the [player 1 settings](#gamepad-and-numeric-keypad).
 - `Hex Viewer`: inspect memory, jump to addresses, and edit values directly
 - `Cheat Search`: take snapshots, filter candidate addresses, add cheats, and manage active cheats
 

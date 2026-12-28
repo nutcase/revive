@@ -115,3 +115,37 @@ pub(crate) fn state_key_help(system: SystemKind) -> &'static str {
         "not available for this system"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keypad_numbers_only_select_slots_with_command() {
+        #[cfg(target_os = "macos")]
+        let command = Mod::LGUIMOD;
+        #[cfg(not(target_os = "macos"))]
+        let command = Mod::LCTRLMOD;
+        for (i, code) in [
+            Scancode::Kp1,
+            Scancode::Kp2,
+            Scancode::Kp3,
+            Scancode::Kp4,
+            Scancode::Kp5,
+            Scancode::Kp6,
+            Scancode::Kp7,
+            Scancode::Kp8,
+            Scancode::Kp9,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = i as u8 + 1;
+            // A transformed SDL keycode must not override the physical key.
+            let binding = |mods| state_key_binding(Keycode::Down, Some(code), mods);
+            assert_eq!(binding(Mod::NOMOD), None);
+            assert_eq!(binding(command), Some((slot, false)));
+            assert_eq!(binding(command | Mod::RSHIFTMOD), Some((slot, true)));
+        }
+    }
+}

@@ -23,7 +23,7 @@ use egui_input::EguiInput;
 use events::{process_sdl_events, EventLoopAction};
 use frame_clock::FrameClock;
 use hud::HudToast;
-use input::{release_keyboard_input, sync_keyboard_input, InputState};
+use input::{GameInput, InputState};
 use perf::{FrameProfiler, Stage};
 use render::{RenderState, UiRenderData};
 use revive_cheat::CheatManager;
@@ -246,12 +246,8 @@ fn run_sdl_loop(
     let mut event_pump = sdl.event_pump().map_err(sdl_error)?;
     let mut frame_clock = FrameClock::with_rate(core.frame_rate_hz());
     let mut input_state = InputState::default();
-    let mut n64_input = if core.system() == SystemKind::Nintendo64 {
-        Some(input::N64Input::new(&sdl).map_err(sdl_error)?)
-    } else {
-        None
-    };
-    let mut cheat_panel = CheatPanel::new();
+    let mut game_input = GameInput::new(&sdl);
+    let mut cheat_panel = CheatPanel::new(core.system());
     let mut hud_toast = HudToast::default();
     let mut prev_panel_visible = cheat_panel.is_visible();
     let input_debug = std::env::var_os("REVIVE_INPUT_DEBUG").is_some();
@@ -299,15 +295,22 @@ fn run_sdl_loop(
             prev_panel_visible = cheat_panel.is_visible();
         }
 
+        if cheat_panel.controls_open() {
+            game_input.preview(&mut cheat_panel.controls, &event_pump);
+        }
         if !window.has_input_focus()
+            || cheat_panel.controls_open()
             || (cheat_panel.is_visible() && egui_ctx.egui_wants_keyboard_input())
         {
             input_state.clear();
-            release_keyboard_input(&mut core);
-        } else if let Some(input) = &mut n64_input {
-            input.sync(&mut core, &event_pump, &input_state);
+            input::release_input(&mut core);
         } else {
-            sync_keyboard_input(&mut core, &event_pump, &input_state);
+            game_input.sync(
+                &mut core,
+                &event_pump,
+                &mut input_state,
+                &cheat_panel.controls,
+            );
         }
         let core_started = profiler.start();
         core_changed |= apply_cheats(&mut core, &cheats);

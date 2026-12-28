@@ -89,11 +89,16 @@ fn handle_event(
             repeat: false,
             ..
         } if cheat_panel.is_visible() => {
-            cheat_panel.hide();
+            if cheat_panel.controls_open() && egui::Popup::is_any_open(egui_ctx) {
+                egui::Popup::close_all(egui_ctx);
+            } else {
+                cheat_panel.hide();
+            }
             EventLoopAction::Continue
         }
         Event::KeyDown {
             keycode: Some(Keycode::Escape),
+            repeat: false,
             ..
         } => EventLoopAction::Exit,
         Event::KeyDown {
@@ -115,6 +120,14 @@ fn handle_event(
                 input_debug,
                 core_changed,
             );
+            EventLoopAction::Continue
+        }
+        Event::KeyUp {
+            scancode: Some(code),
+            repeat: false,
+            ..
+        } if crate::input::polled_only(*code) => {
+            input_state.release_polled_key(*code);
             EventLoopAction::Continue
         }
         Event::KeyUp {
@@ -142,15 +155,30 @@ fn handle_key_down(
     input_debug: bool,
     core_changed: &mut bool,
 ) {
+    if key == Keycode::F2 {
+        egui::Popup::close_all(egui_ctx);
+        cheat_panel.toggle_controls();
+        return;
+    }
     if key == Keycode::Tab {
+        egui::Popup::close_all(egui_ctx);
         cheat_panel.toggle();
         return;
     }
+    if cheat_panel.controls_open() {
+        return;
+    }
     if handle_state_key(core, key, scancode, keymod, hud_toast) {
+        input_state.consume_shortcut(scancode);
         *core_changed = true;
         return;
     }
     if cheat_panel.is_visible() && egui_ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    // SDL can translate keypad keys to arrows or Return. These and Shift
+    // are polled by physical position so state shortcuts can consume them.
+    if scancode.is_some_and(crate::input::polled_only) {
         return;
     }
     if let Some(button) = keycode_button(core.system(), key) {

@@ -67,7 +67,15 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
         );
     }
     println!("State keys  : {}", state_key_help(core.system()));
-    println!("Controls    : arrows move, Enter start, Shift/Backspace select");
+    println!("Keypad      : default 8/2/4/6 move, 7/9/1/3 diagonals, 5/0 action buttons");
+    if core.system() != SystemKind::Nintendo64 {
+        println!("Gamepad     : player 1, D-pad or left stick by default");
+        if core.system() == SystemKind::MegaDrive {
+            println!("Controls    : arrows move, Enter start, Q mode");
+        } else if !matches!(core.system(), SystemKind::Sg1000 | SystemKind::MasterSystem) {
+            println!("Controls    : arrows move, Enter start, Shift/Backspace select");
+        }
+    }
     if core.system() == SystemKind::PlayStation {
         println!("PS1         : HLE BIOS, digital pad; Z=Cross X=Circle A=Square S=Triangle");
         println!("Shoulders   : Q=L1 W=R1 E=L2 R=R2");
@@ -76,9 +84,10 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
         println!(
             "N64         : arrows=stick WASD=D-pad Z=A X=B Shift=Z Q=L E=R IJKL=C Enter=Start"
         );
-        println!("Gamepad     : left stick, South=A West=B LT=Z shoulders=L/R right stick=C");
+        println!("N64 keypad  : default directions=stick, hold + for C or - for D-pad, decimal=Z");
+        println!("Gamepad     : default South=A West=B LT=Z shoulders=L/R right stick=C");
     }
-    println!("Cheat panel : Tab toggle");
+    println!("Settings    : F2 to view or change assignments, Tab for side panel");
 }
 
 fn default_cheat_path(system: SystemKind, rom_path: &Path) -> PathBuf {
