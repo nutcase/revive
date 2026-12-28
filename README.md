@@ -217,13 +217,32 @@ If detection fails, pass `--system` explicitly.
 Common controls:
 
 - `Esc`: quit
-- `Tab`: show or hide the cheat panel
+- `Tab`: show or hide the side panel
+- `F2`: open or close Controls (on some Macs, use `Fn + F2`)
 - macOS: `Cmd + 1..9` loads state slots 1..9
 - macOS: `Cmd + Shift + 1..9` saves state slots 1..9
 - Windows/Linux: `Ctrl + 1..9` loads state slots 1..9
 - Windows/Linux: `Ctrl + Shift + 1..9` saves state slots 1..9
 
 ### Gamepad and numeric keypad
+
+**Press `F2` or open `Tab` → `Controls`** to pause the game and edit the
+current system's player 1 controls. Choose **Numeric keypad** or **Gamepad**.
+Press a key or button to highlight its assignment. Use the dropdown beside
+an action to change it. Selecting an input already in use swaps the two
+assignments. Stick axes and the regular keyboard layout stay fixed.
+
+- **Save** applies both device layouts and writes `config/controls/<system>.json`
+  in the working directory. All games for that system share the file.
+- **Revert** cancels unsaved edits for both devices. Leaving Controls also
+  discards unsaved edits.
+- **Reset device** restores the displayed device's defaults. Press **Save**
+  to keep them.
+
+If a file cannot be read, Revive shows the error and uses the defaults.
+An unsuccessful save leaves the previous bindings active.
+
+#### Default assignments
 
 All 11 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
 input for player 1. The first available gamepad connects automatically. You
@@ -343,8 +362,9 @@ Nintendo 64:
 Press `Tab` to open a right-side cheat panel similar to the SNES frontend. When
 the panel captures keyboard input, game input is released and text/UI input takes priority.
 
-The panel has two tabs.
+The panel has three tabs.
 
+- `Controls` opens the [player 1 settings](#gamepad-and-numeric-keypad).
 - `Hex Viewer`: inspect memory, jump to addresses, and edit values directly
 - `Cheat Search`: take snapshots, filter candidate addresses, add cheats, and manage active cheats
 

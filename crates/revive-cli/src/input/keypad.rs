@@ -35,6 +35,7 @@ pub(crate) fn polled_only(key: K) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct Keypad {
     consumed: Vec<K>,
+    held_digits: [bool; 9],
 }
 
 impl Keypad {
@@ -48,6 +49,9 @@ impl Keypad {
 
     pub(super) fn release(&mut self, key: K) {
         self.consumed.retain(|&held| held != key);
+        if let Some(i) = DIGITS.iter().position(|&digit| digit == key) {
+            self.held_digits[i] = false;
+        }
     }
 
     pub(super) fn blocked(&self, key: K) -> bool {
@@ -60,11 +64,16 @@ impl Keypad {
         let command = down(K::LGui) || down(K::RGui);
         #[cfg(not(target_os = "macos"))]
         let command = down(K::LCtrl) || down(K::RCtrl);
-        if command {
-            for key in DIGITS.into_iter().chain([K::LShift, K::RShift]) {
-                if down(key) && !self.blocked(key) {
-                    self.consumed.push(key);
-                }
+        for (i, key) in DIGITS.into_iter().enumerate() {
+            let pressed = down(key);
+            if command && pressed && !self.held_digits[i] && !self.blocked(key) {
+                self.consumed.push(key);
+            }
+            self.held_digits[i] = pressed;
+        }
+        for shift in [K::LShift, K::RShift] {
+            if command && down(shift) && !self.blocked(shift) {
+                self.consumed.push(shift);
             }
         }
     }
@@ -74,8 +83,9 @@ impl Keypad {
         frame: &mut FrameInput,
         system: SystemKind,
         down: impl Fn(K) -> bool,
+        assignments: &super::Assignments,
     ) {
-        let held = |k| down(k) && !self.blocked(k);
+        let held = |k| assignments.key(k, &|key| down(key) && !self.blocked(key));
         let left = held(K::Kp4) || held(K::Kp7) || held(K::Kp1);
         let right = held(K::Kp6) || held(K::Kp9) || held(K::Kp3);
         let up = held(K::Kp8) || held(K::Kp7) || held(K::Kp9);
@@ -116,7 +126,7 @@ impl Keypad {
         if held(K::KpEnter) {
             frame.press(V::Start);
         }
-        if held(K::KpPeriod) || held(K::KpComma) || held(K::KpDecimal) {
+        if held(K::KpPeriod) {
             frame.press(match system {
                 SystemKind::MegaDrive => V::Mode,
                 SystemKind::Nintendo64 => V::Z,
@@ -211,6 +221,27 @@ mod tests {
             assert_eq!(frame.buttons.iter().filter(|&&v| v).count(), 1);
             assert!(frame.buttons[button_index(expected)]);
         }
+    }
+
+    #[test]
+    fn number_row_shortcut_keeps_existing_keypad_movement() {
+        #[cfg(target_os = "macos")]
+        let command = K::LGui;
+        #[cfg(not(target_os = "macos"))]
+        let command = K::LCtrl;
+        let mut state = InputState::default();
+        state.keyboard_frame(SystemKind::Nes, |k| k == K::Kp8);
+        state.consume_shortcut(Some(K::_1));
+        let frame = state.keyboard_frame(SystemKind::Nes, |k| {
+            [command, K::LShift, K::_1, K::Kp8].contains(&k)
+        });
+        assert!(frame.buttons[button_index(V::Up)]);
+        assert!(!frame.buttons[button_index(V::Select)]);
+        assert!(
+            state
+                .keyboard_frame(SystemKind::Nes, |k| k == K::Kp8)
+                .buttons[button_index(V::Up)]
+        );
     }
 
     #[test]

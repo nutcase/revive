@@ -1,6 +1,7 @@
+use crate::input::Controls;
 use egui::{self, RichText};
 use revive_cheat::CheatManager;
-use revive_core::CoreInstance;
+use revive_core::{CoreInstance, SystemKind};
 
 #[path = "cheat_panel/hex_viewer.rs"]
 mod hex_viewer;
@@ -16,6 +17,7 @@ use search::CheatSearchUi;
 
 pub struct CheatPanel {
     active_tab: ActiveTab,
+    pub(crate) controls: Controls,
     hex_viewer: HexViewerState,
     search_ui: CheatSearchUi,
     visible: bool,
@@ -29,9 +31,10 @@ pub struct CheatPanel {
 }
 
 impl CheatPanel {
-    pub fn new() -> Self {
+    pub fn new(system: SystemKind) -> Self {
         Self {
             active_tab: ActiveTab::HexViewer,
+            controls: Controls::new(system),
             hex_viewer: HexViewerState::new(),
             search_ui: CheatSearchUi::new(),
             visible: false,
@@ -50,12 +53,27 @@ impl CheatPanel {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.visible && self.paused
+        self.visible && (self.paused || self.controls_open())
+    }
+
+    pub fn controls_open(&self) -> bool {
+        self.visible && self.active_tab == ActiveTab::Controls
+    }
+
+    pub fn toggle_controls(&mut self) {
+        if self.controls_open() {
+            self.hide();
+        } else {
+            self.visible = true;
+            self.active_tab = ActiveTab::Controls;
+        }
     }
 
     pub fn toggle(&mut self) {
-        self.visible = !self.visible;
         if self.visible {
+            self.hide();
+        } else {
+            self.visible = true;
             self.refresh_requested = true;
             self.invalidate_memory();
         }
@@ -66,6 +84,10 @@ impl CheatPanel {
     }
 
     pub fn hide(&mut self) {
+        if self.controls_open() {
+            self.controls.revert();
+            self.active_tab = ActiveTab::HexViewer;
+        }
         self.visible = false;
     }
 
@@ -78,18 +100,26 @@ impl CheatPanel {
     ) -> Vec<MemoryWrite> {
         let mut writes = Vec::new();
         let previous_tab = self.active_tab;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.active_tab, ActiveTab::HexViewer, "Hex Viewer");
             ui.selectable_value(&mut self.active_tab, ActiveTab::CheatSearch, "Cheat Search");
-            ui.separator();
-            ui.checkbox(&mut self.paused, "Pause");
+            ui.selectable_value(&mut self.active_tab, ActiveTab::Controls, "Controls");
+            if self.active_tab != ActiveTab::Controls {
+                ui.separator();
+                ui.checkbox(&mut self.paused, "Pause");
+            }
         });
         if previous_tab != self.active_tab {
+            if previous_tab == ActiveTab::Controls {
+                self.controls.revert();
+            }
+            ui.ctx().request_repaint();
             self.memory_dirty = true;
         }
         ui.separator();
 
         match self.active_tab {
+            ActiveTab::Controls => self.controls.show(ui),
             ActiveTab::HexViewer => {
                 ui.horizontal(|ui| {
                     if ui.button("Refresh").clicked() {
@@ -137,6 +167,7 @@ impl CheatPanel {
 enum ActiveTab {
     HexViewer,
     CheatSearch,
+    Controls,
 }
 
 #[cfg(test)]
@@ -154,9 +185,28 @@ mod tests {
     }
 
     #[test]
+    fn controls_pause_without_changing_the_cheat_pause_setting() {
+        let core = crate::test_core();
+        let mut panel = CheatPanel::new(core.system());
+        panel.toggle_controls();
+        assert!(panel.controls_open() && panel.is_paused());
+        draw(&mut panel, &core);
+        assert!(panel.ram_snapshot.is_empty());
+        panel.toggle_controls();
+        assert!(!panel.is_visible() && !panel.is_paused());
+        panel.toggle();
+        assert!(!panel.is_paused());
+        panel.paused = true;
+        panel.toggle_controls();
+        panel.hide();
+        panel.toggle();
+        assert!(panel.is_paused() && !panel.controls_open());
+    }
+
+    #[test]
     fn snapshots_reuse_buffers_respect_manual_refresh_and_only_update_active_tab() {
         let mut core = crate::test_core();
-        let mut panel = CheatPanel::new();
+        let mut panel = CheatPanel::new(core.system());
         panel.toggle();
         core.write_memory_byte("wram", 0, 10);
         draw(&mut panel, &core);

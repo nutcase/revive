@@ -33,7 +33,7 @@ impl Gamepads {
 }
 
 // SDL names buttons by position, regardless of the printed labels.
-fn layout(system: SystemKind) -> &'static [(B, V)] {
+pub(super) fn layout(system: SystemKind) -> &'static [(B, V)] {
     use SystemKind::*;
     match system {
         Nes | Pce | GameBoy | GameBoyColor => &[
@@ -81,7 +81,7 @@ fn layout(system: SystemKind) -> &'static [(B, V)] {
     }
 }
 
-const DPAD: [(B, V); 4] = [
+pub(super) const DPAD: [(B, V); 4] = [
     (B::DPadUp, V::Up),
     (B::DPadDown, V::Down),
     (B::DPadLeft, V::Left),
@@ -89,9 +89,14 @@ const DPAD: [(B, V); 4] = [
 ];
 
 impl FrameInput {
-    pub(super) fn add_gamepad(&mut self, system: SystemKind, pad: &Gamepad) {
+    pub(super) fn add_gamepad(
+        &mut self,
+        system: SystemKind,
+        pad: &Gamepad,
+        assignments: &super::Assignments,
+    ) {
         for &(physical, button) in DPAD.iter().chain(layout(system)) {
-            if pad.button(physical) {
+            if assignments.button(physical, pad) {
                 self.press(button);
             }
         }
@@ -107,16 +112,16 @@ impl FrameInput {
                 pad.axis(Axis::RightY),
                 [V::CLeft, V::CRight, V::CUp, V::CDown],
             );
-            if pad.axis(Axis::TriggerLeft) > 8192 {
+            if assignments.trigger(Axis::TriggerLeft, pad) {
                 self.press(V::Z);
             }
         } else {
             self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             if system == SystemKind::PlayStation {
-                if pad.axis(Axis::TriggerLeft) > 8192 {
+                if assignments.trigger(Axis::TriggerLeft, pad) {
                     self.press(V::L2);
                 }
-                if pad.axis(Axis::TriggerRight) > 8192 {
+                if assignments.trigger(Axis::TriggerRight, pad) {
                     self.press(V::R2);
                 }
             }
@@ -190,7 +195,7 @@ mod tests {
         let sample = |system| {
             joysticks.update();
             let mut frame = FrameInput::default();
-            frame.add_gamepad(system, pad);
+            frame.add_gamepad(system, pad, &Default::default());
             frame
         };
         for system in revive_core::ALL_SYSTEMS {
@@ -263,9 +268,29 @@ mod tests {
             assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
             assert_eq!(frame.stick, (0, 0));
         }
+        // A remapped trigger must activate only its new action.
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("ps1.json");
+        std::fs::write(
+            &config,
+            r#"{"gamepad/Right":"gamepad/Left trigger","gamepad/Left trigger":"gamepad/Right"}"#,
+        )
+        .unwrap();
+        let controls = crate::input::Controls::open(SystemKind::PlayStation, config);
+        joystick
+            .set_virtual_axis(Axis::TriggerLeft as u32, i16::MAX)
+            .unwrap();
+        joysticks.update();
+        let mut frame = FrameInput::default();
+        frame.add_gamepad(SystemKind::PlayStation, pad, &controls.saved);
+        assert!(frame.buttons[button_index(V::A)]);
+        assert!(!frame.buttons[button_index(V::L2)]);
+        joystick
+            .set_virtual_axis(Axis::TriggerLeft as u32, i16::MIN)
+            .unwrap();
         // SG-1000 program loops over IN A,($DC) / LD ($C000),A / JP 0.
         // Inspect the actual port from the guest, including release on blur.
-        let path = std::env::temp_dir().join(format!("revive-input-{}.sg", std::process::id()));
+        let path = tmp.path().join("input.sg");
         std::fs::write(&path, [0xdb, 0xdc, 0x32, 0x00, 0xc0, 0xc3, 0, 0]).unwrap();
         let mut core =
             revive_core::CoreInstance::load_rom(&path, Some(SystemKind::Sg1000)).unwrap();
@@ -276,7 +301,7 @@ mod tests {
         events.set(V::B, true);
         let mut frame =
             events.keyboard_frame(core.system(), |key| key == sdl3::keyboard::Scancode::Kp7);
-        frame.add_gamepad(core.system(), pad);
+        frame.add_gamepad(core.system(), pad, &Default::default());
         frame.apply(&mut core);
         core.step_frame().unwrap();
         assert_eq!(core.read_memory("wram").unwrap()[0] & 0x3f, 0b001010);

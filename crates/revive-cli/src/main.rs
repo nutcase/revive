@@ -247,7 +247,7 @@ fn run_sdl_loop(
     let mut frame_clock = FrameClock::with_rate(core.frame_rate_hz());
     let mut input_state = InputState::default();
     let mut game_input = GameInput::new(&sdl);
-    let mut cheat_panel = CheatPanel::new();
+    let mut cheat_panel = CheatPanel::new(core.system());
     let mut hud_toast = HudToast::default();
     let mut prev_panel_visible = cheat_panel.is_visible();
     let input_debug = std::env::var_os("REVIVE_INPUT_DEBUG").is_some();
@@ -295,13 +295,22 @@ fn run_sdl_loop(
             prev_panel_visible = cheat_panel.is_visible();
         }
 
+        if cheat_panel.controls_open() {
+            game_input.preview(&mut cheat_panel.controls, &event_pump);
+        }
         if !window.has_input_focus()
+            || cheat_panel.controls_open()
             || (cheat_panel.is_visible() && egui_ctx.egui_wants_keyboard_input())
         {
             input_state.clear();
             input::release_input(&mut core);
         } else {
-            game_input.sync(&mut core, &event_pump, &mut input_state);
+            game_input.sync(
+                &mut core,
+                &event_pump,
+                &mut input_state,
+                &cheat_panel.controls,
+            );
         }
         let core_started = profiler.start();
         core_changed |= apply_cheats(&mut core, &cheats);

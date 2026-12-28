@@ -1,6 +1,9 @@
 use revive_core::{CoreInstance, SystemKind, VirtualButton};
 use sdl3::keyboard::{Keycode, Scancode};
 
+mod controls;
+use controls::Assignments;
+pub(crate) use controls::Controls;
 mod gamepad;
 mod keypad;
 use gamepad::Gamepads;
@@ -86,17 +89,23 @@ impl GameInput {
         Self { pads }
     }
 
+    pub(crate) fn preview(&mut self, controls: &mut Controls, pump: &sdl3::EventPump) {
+        controls.preview(pump, self.pads.as_mut().and_then(Gamepads::connected));
+    }
+
     pub(crate) fn sync(
         &mut self,
         core: &mut CoreInstance,
         pump: &sdl3::EventPump,
         events: &mut InputState,
+        controls: &Controls,
     ) {
         let system = core.system();
         let keys = pump.keyboard_state();
-        let mut frame = events.keyboard_frame(system, |key| keys.is_scancode_pressed(key));
+        let mut frame =
+            events.mapped_frame(system, |key| keys.is_scancode_pressed(key), &controls.saved);
         if let Some(pad) = self.pads.as_mut().and_then(Gamepads::connected) {
-            frame.add_gamepad(system, pad);
+            frame.add_gamepad(system, pad, &controls.saved);
         }
         frame.apply(core);
     }
@@ -111,10 +120,20 @@ impl InputState {
         self.keypad.consume_shortcut(scancode);
     }
 
+    #[cfg(test)]
     fn keyboard_frame(
         &mut self,
         system: SystemKind,
         down: impl Fn(Scancode) -> bool,
+    ) -> FrameInput {
+        self.mapped_frame(system, down, &Assignments::default())
+    }
+
+    fn mapped_frame(
+        &mut self,
+        system: SystemKind,
+        down: impl Fn(Scancode) -> bool,
+        assignments: &Assignments,
     ) -> FrameInput {
         let mut frame = FrameInput::default();
         self.keypad.update(&down);
@@ -128,7 +147,7 @@ impl InputState {
                 frame.press(binding.button);
             }
         }
-        self.keypad.add_to(&mut frame, system, down);
+        self.keypad.add_to(&mut frame, system, down, assignments);
         frame
     }
 }

@@ -2150,6 +2150,8 @@ dependencies = [
  "revive-core",
  "rfd",
  "sdl3",
+ "serde_json",
+ "tempfile",
  "wgpu",
 ]
 
