@@ -354,7 +354,7 @@ impl Controls {
             ui.small(if self.system == SystemKind::Nintendo64 {
                 "Left stick moves. Right stick controls C buttons."
             } else if self.system == SystemKind::PlayStation2 {
-                "Moving the left stick does not press the D-pad."
+                "The left stick and D-pad operate independently."
             } else {
                 "The left stick also moves the D-pad."
             });

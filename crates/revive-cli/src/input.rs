@@ -39,6 +39,8 @@ pub(crate) struct InputState {
     pressed: [bool; INPUT_BUTTONS.len()],
     just_pressed: [bool; INPUT_BUTTONS.len()],
     keypad: Keypad,
+    ps2_held: [bool; 4],
+    ps2_taps: [bool; 4],
 }
 
 impl InputState {
@@ -54,6 +56,8 @@ impl InputState {
 
     pub(crate) fn clear(&mut self) {
         self.pressed.fill(false);
+        self.ps2_held.fill(false);
+        self.ps2_taps.fill(false);
         self.just_pressed.fill(false);
     }
 }
@@ -108,6 +112,9 @@ impl GameInput {
         let keys = pump.keyboard_state();
         let mut frame =
             events.mapped_frame(system, |key| keys.is_scancode_pressed(key), &controls.saved);
+        if let CoreInstance::PlayStation2(ps2) = core {
+            events.ps2_keyboard_stick(&mut frame, ps2.at_field_start());
+        }
         if let Some(pad) = self.pads.as_mut().and_then(Gamepads::connected) {
             frame.add_gamepad(system, pad, &controls.saved);
         }
@@ -130,7 +137,11 @@ impl InputState {
         system: SystemKind,
         down: impl Fn(Scancode) -> bool,
     ) -> FrameInput {
-        self.mapped_frame(system, down, &Assignments::default())
+        let mut frame = self.mapped_frame(system, down, &Assignments::default());
+        if system == SystemKind::PlayStation2 {
+            self.ps2_keyboard_stick(&mut frame, true);
+        }
+        frame
     }
 
     fn mapped_frame(
@@ -156,6 +167,25 @@ impl InputState {
         self.just_pressed.fill(false);
         self.keypad.add_to(&mut frame, system, down, assignments);
         frame
+    }
+
+    // Poll before adding gamepad buttons. Preserve new keyboard presses across
+    // slice yields, but do not extend releases of previously sampled holds.
+    fn ps2_keyboard_stick(&mut self, frame: &mut FrameInput, field_start: bool) {
+        use VirtualButton::{Down, Left, Right, Up};
+        let held = [Right, Left, Down, Up].map(|b| frame.buttons[button_index(b)]);
+        for (i, &down) in held.iter().enumerate() {
+            self.ps2_taps[i] |= down && !self.ps2_held[i];
+        }
+        self.ps2_held = held;
+        let active = |i: usize| i16::from(held[i] || self.ps2_taps[i]);
+        frame.stick = (
+            (active(0) - active(1)) * i16::MAX,
+            (active(2) - active(3)) * i16::MAX,
+        );
+        if field_start {
+            self.ps2_taps.fill(false);
+        }
     }
 }
 
@@ -494,6 +524,29 @@ mod tests {
         state.set(VirtualButton::R2, true);
         state.clear();
         assert!(!state.is_pressed(VirtualButton::L2) && !state.is_pressed(VirtualButton::R2));
+    }
+
+    #[test]
+    fn ps2_keyboard_stick_buffers_only_new_presses_until_field_start() {
+        for key in [Scancode::Right, Scancode::Kp6] {
+            let mut state = InputState::default();
+            let mut poll = |down, start| {
+                let mut frame = state.mapped_frame(
+                    SystemKind::PlayStation2,
+                    |k| down && k == key,
+                    &Assignments::default(),
+                );
+                state.ps2_keyboard_stick(&mut frame, start);
+                frame.stick
+            };
+            poll(true, false);
+            poll(false, false);
+            assert_eq!(poll(false, true), (32767, 0));
+            assert_eq!(poll(false, true), (0, 0));
+            assert_eq!(poll(true, true), (32767, 0));
+            poll(true, false);
+            assert_eq!(poll(false, true), (0, 0));
+        }
     }
 
     #[test]

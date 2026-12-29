@@ -148,6 +148,10 @@ impl Ps2Adapter {
         self.fault.as_deref()
     }
 
+    fn sample_pad(&mut self) -> (u16, (i16, i16)) {
+        (self.buttons | std::mem::take(&mut self.taps), self.stick)
+    }
+
     /// Sample at field boundaries. Keep taps shorter than one emulated field
     /// until the guest gets a chance to poll them, even on a slow host.
     pub fn step_slice(&mut self) -> Result<bool> {
@@ -158,18 +162,8 @@ impl Ps2Adapter {
             return Ok(true);
         }
         if self.field_start {
-            let keys = self.buttons | std::mem::take(&mut self.taps);
+            let (keys, (x, y)) = self.sample_pad();
             self.machine.set_pad_buttons(keys);
-            let axis = |pos: u8, neg: u8| {
-                ((i16::from(keys & (1u16 << pos) != 0u16))
-                    - (i16::from(keys & (1u16 << neg) != 0u16)))
-                    * i16::MAX
-            };
-            let (x, y) = if self.stick == (0, 0) {
-                (axis(5, 7), axis(6, 4))
-            } else {
-                self.stick
-            };
             self.machine.set_pad_stick(x, y);
         }
         let result = self.machine.run_slice(350_000).inspect_err(|error| {
@@ -472,6 +466,12 @@ mod tests {
             halted: false,
             fault: None,
         };
+        adapter.set_button(1, Right, true);
+        assert_eq!(adapter.sample_pad(), (1 << 5, (0, 0)));
+        adapter.set_stick(1, -16384, 21300);
+        assert_eq!(adapter.sample_pad(), (1 << 5, (-16384, 21300)));
+        adapter.release_input();
+
         adapter.set_button(2, Start, true);
         adapter.set_button(1, C, true);
         assert_eq!(adapter.buttons, 0);

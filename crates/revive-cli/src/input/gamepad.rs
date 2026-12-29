@@ -135,7 +135,10 @@ impl FrameInput {
             }
         } else {
             if system == SystemKind::PlayStation2 {
-                self.stick = ps2_stick(x, y);
+                let stick = ps2_stick(x, y);
+                if stick != (0, 0) {
+                    self.stick = stick;
+                }
             } else {
                 self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             }
@@ -240,12 +243,28 @@ mod tests {
             frame
         };
         for system in revive_core::ALL_SYSTEMS {
+            if system == SystemKind::PlayStation2 {
+                use crate::input::InputState;
+                use sdl3::keyboard::Scancode;
+                let mut keys = InputState::default();
+                for (key, expected) in [
+                    (Scancode::Right, (32767, 0)),
+                    (Scancode::Kp7, (-32767, -32767)),
+                ] {
+                    let mut frame = keys.keyboard_frame(system, |k| k == key);
+                    frame.add_gamepad(system, pad, &Default::default());
+                    assert_eq!(frame.stick, expected);
+                }
+            }
             let mut covered = Vec::new();
             for &(physical, button) in DPAD.iter().chain(layout(system)) {
                 joystick.set_virtual_button(physical as u32, true).unwrap();
                 let frame = sample(system);
                 assert!(frame.buttons[button_index(button)], "{system:?} {button:?}");
                 assert_eq!(frame.buttons.iter().filter(|&&v| v).count(), 1);
+                if system == SystemKind::PlayStation2 {
+                    assert_eq!(frame.stick, (0, 0), "{physical:?} moved the stick");
+                }
                 joystick.set_virtual_button(physical as u32, false).unwrap();
                 covered.push(button);
             }
