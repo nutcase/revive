@@ -711,8 +711,10 @@ each run on a separate worker. Set `REVIVE_PS2_SCALE=2` to enable 2×
 rendering. Four additional workers rasterize separate color and depth
 samples, so a 512×447 display produces a 1024×894 frame. Guest VRAM stays
 at native resolution for readback and save states. Textures and video retain
-their original detail. After loading a state, the native frame is shown
-until the next redraw. Unsupported texture formats can leave missing surfaces.
+their original detail. To overlap drawing with emulation, 2× mode displays
+each image one field later (about 17 ms at 60 Hz). After loading a state,
+the native frame is shown until the first 2× image is ready. Unsupported
+texture formats can leave missing surfaces.
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
 On guest execution errors, Revive stops emulation and shows

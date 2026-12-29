@@ -27,6 +27,9 @@ const BATCH_SIZE: usize = 2048;
 // Let the EE finish bursts of GIF DMA while workers process a large
 // primitive. The shared queue holds at most 2 MiB of command payload.
 const QUEUE_BATCHES: usize = 32;
+// Only sample workers can lag behind the native field boundary. Their
+// queues share batches by Arc (up to 16 MiB of command payload).
+const SAMPLE_BATCHES: usize = 256;
 
 // Each native job owns the complete GS while the EE continues. A barrier
 // returns ownership without copying VRAM or depth. No worker owns its sender.
@@ -338,6 +341,7 @@ fn interleave_row(dst: &mut [u8], a: &[u8], b: &[u8]) {
 
 pub(crate) struct Display2x {
     outputs: Vec<Receiver<Vec<u8>>>,
+    pending: bool,
     pub rgb: Vec<u8>,
     pub width: usize,
     pub generation: u64,
@@ -351,7 +355,7 @@ impl Display2x {
         for offset in [(-4, -4), (4, -4), (-4, 4), (4, 4)] {
             let mut gs = native.clone();
             gs.sample_offset = offset;
-            let (send, input) = mpsc::sync_channel(QUEUE_BATCHES);
+            let (send, input) = mpsc::sync_channel(SAMPLE_BATCHES);
             let (output, recv) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name("ps2-gs".into())
@@ -366,15 +370,40 @@ impl Display2x {
         native.feed = Some(feed);
         Ok(Self {
             outputs,
+            pending: false,
             rgb: Vec::new(),
             width: 0,
             generation: 0,
         })
     }
 
-    pub(crate) fn finish(&mut self, native: &mut Graphics) -> Option<()> {
-        native.record(Command::Present);
-        native.feed.as_mut()?.stale = false;
+    // Retire the preceding presentation even on a repeated field. Keep
+    // only one in flight so a worker never blocks sending a second image.
+    pub(crate) fn field(&mut self, native: &mut Graphics, drawn: bool) -> Option<()> {
+        self.collect(native)?;
+        if drawn {
+            native.record(Command::Present);
+            self.pending = true;
+        }
+        Some(())
+    }
+
+    pub(crate) fn collect(&mut self, native: &mut Graphics) -> Option<()> {
+        let feed = native.feed.as_mut()?;
+        if feed.stale {
+            // A reset or resize invalidates both visible and queued pixels.
+            self.width = 0;
+            feed.stale = false;
+            if std::mem::take(&mut self.pending) {
+                for output in &self.outputs {
+                    output.recv().ok()?;
+                }
+            }
+            return Some(());
+        }
+        if !std::mem::take(&mut self.pending) {
+            return Some(());
+        }
         let w = native.width;
         self.width = w * 2;
         self.rgb.resize(native.pixels.len() * 4, 0);
@@ -482,7 +511,9 @@ mod tests {
         }
         gs.end_batch().unwrap();
         assert_eq!(&gs.pixels[..3], &[16, 32, 64]);
-        display.finish(&mut gs).unwrap();
+        display.field(&mut gs, true).unwrap();
+        assert_eq!(display.width, 0);
+        display.field(&mut gs, false).unwrap();
         for at in [0, 3, display.width * 3, display.width * 3 + 3] {
             assert_eq!(&display.rgb[at..at + 3], &[16, 32, 64]);
         }

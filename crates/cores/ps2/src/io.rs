@@ -803,9 +803,9 @@ impl Machine {
         }
         let frames = self.gs.frames;
         if self.gs.tick()? {
-            if self.gs.frames != frames
-                && let Some(display) = &mut self.display_2x
-                && display.finish(&mut self.gs).is_none()
+            let drawn = self.gs.frames != frames;
+            if let Some(display) = &mut self.display_2x
+                && display.field(&mut self.gs, drawn).is_none()
             {
                 self.set_double_resolution(false)?;
             }

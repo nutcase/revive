@@ -142,6 +142,7 @@ fn programs_stay_on_the_worker_across_yields_with_an_enhanced_image() {
         }
         m.gs.field_ticks = gs::FIELD_TICKS - 1;
         assert_eq!(m.run_slice(1).unwrap(), SliceResult::Field);
+        m.sync_graphics().unwrap();
         submit_vif(m);
     }
     assert!(fast.enhanced_frame_id().is_some());
@@ -176,6 +177,7 @@ fn programs_stay_on_the_worker_across_yields_with_an_enhanced_image() {
         m.gs.field_ticks = gs::FIELD_TICKS - 1;
         assert_eq!(m.run_slice(1).unwrap(), SliceResult::Field);
         assert_eq!(m.drawn_fields(), frames + 1);
+        m.sync_graphics().unwrap();
         assert_eq!(m.rgb()[..3], [0, 255, 0]);
     }
     same_state(&mut fast, &mut reference);

@@ -1654,6 +1654,8 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
     let mut enhanced = rom(&[13]);
     enhanced.set_double_resolution(true).unwrap();
     draw_small_field(&mut enhanced);
+    assert_eq!(enhanced.enhanced_frame_id(), None);
+    enhanced.sync_graphics().unwrap();
     assert_eq!(enhanced.dimensions(), (4, 4));
     let pixels = enhanced.rgb().as_chunks::<3>().0;
     assert_eq!(pixels[0], [255, 0, 0]);
@@ -1666,16 +1668,64 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
     enhanced.tick_devices().unwrap();
     assert_eq!(enhanced.enhanced_frame_id(), Some(frame));
     draw_small_field(&mut enhanced);
-    assert_ne!(enhanced.enhanced_frame_id(), Some(frame));
+    assert_eq!(enhanced.enhanced_frame_id(), None); // Reset invalidated the old image.
+    enhanced.sync_graphics().unwrap();
+    assert_eq!(enhanced.enhanced_frame_id(), Some(frame + 1));
     enhanced.load_state(&native).unwrap();
     assert_eq!(enhanced.enhanced_frame_id(), None);
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
     draw_small_field(&mut enhanced);
+    assert_eq!(enhanced.enhanced_frame_id(), None);
+    enhanced.sync_graphics().unwrap();
     assert_eq!(enhanced.dimensions(), (4, 4));
     enhanced.set_double_resolution(false).unwrap();
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
+}
+
+#[test]
+fn double_resolution_retires_one_image_per_field_in_order() {
+    let mut m = rom(&[]);
+    m.set_double_resolution(true).unwrap();
+    draw_small_field(&mut m);
+    assert_eq!(m.enhanced_frame_id(), None);
+    let field = |m: &mut Machine| {
+        m.gs.field_ticks = gs::FIELD_TICKS - 1;
+        assert_eq!(m.run_slice(1).unwrap(), SliceResult::Field);
+    };
+    for (id, previous, color) in [(1, [255, 0, 0], 0xff00), (2, [0, 255, 0], 0xff0000)] {
+        m.gs.begin_slice();
+        for word in [
+            (14u128 << 64) | (1 << 60) | 4,
+            6,
+            (1 << 64) | color,
+            5 << 64,
+            (5 << 64) | (32 << 16) | 32,
+        ] {
+            m.gs.push(word).unwrap();
+        }
+        field(&mut m);
+        assert_eq!(m.enhanced_frame_id(), Some(id));
+        assert_eq!(&m.rgb()[..3], &previous);
+    }
+    field(&mut m); // No new drawing, but the last image must still arrive.
+    assert_eq!(m.enhanced_frame_id(), Some(3));
+    assert_eq!(&m.rgb()[..3], &[0, 0, 255]);
+    field(&mut m);
+    m.sync_graphics().unwrap();
+    assert_eq!(m.enhanced_frame_id(), Some(3));
+}
+
+#[test]
+fn break_collects_the_last_pending_scanout() {
+    let mut m = rom(&[13]);
+    m.set_double_resolution(true).unwrap();
+    draw_small_field(&mut m);
+    assert_eq!(m.enhanced_frame_id(), None);
+    assert_eq!(m.run_slice(32).unwrap(), SliceResult::Break);
+    assert_eq!(m.enhanced_frame_id(), Some(1));
+    assert_eq!(m.dimensions(), (4, 4));
 }
 
 #[test]
@@ -1769,6 +1819,7 @@ fn yielded_draws_keep_completed_image_and_fence_native_access() {
     assert!(m.gs.finish().is_err());
     m.load_state(&original).unwrap();
     draw_small_field(&mut m);
+    m.sync_graphics().unwrap();
     queue(&mut m, &[ad, 0x61 << 64]);
     m.set_double_resolution(false).unwrap();
     assert_eq!(m.dimensions(), (2, 2));
@@ -1801,6 +1852,8 @@ fn deferred_gs_error_stops_snapshot_and_resize_invalidates_scanout() {
     m.gs.write(0x12000080, 3 << 32 | 1 << 44, 8).unwrap();
     assert_eq!(m.enhanced_frame_id(), None);
     assert_eq!(m.dimensions(), (4, 2));
+    m.sync_graphics().unwrap();
+    assert_eq!(m.enhanced_frame_id(), None);
     assert_eq!(m.rgb().len(), 24);
 }
 

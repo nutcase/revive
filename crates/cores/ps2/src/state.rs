@@ -51,7 +51,7 @@ struct DevicesV4 {
 
 impl Machine {
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
-        self.end_batch()?;
+        self.sync_graphics()?;
         let mut header = STATE.to_vec();
         header.extend_from_slice(&Sha256::digest(&self.mem.rom));
         let mut stream = ZlibEncoder::new(header, Compression::fast());
@@ -131,7 +131,7 @@ impl Machine {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        self.end_batch()?;
+        self.sync_graphics()?;
         let has_axes = data.starts_with(STATE) || data.starts_with(STATE_V10);
         let has_effects = has_axes || data.starts_with(STATE_V9);
         let has_targets = has_effects

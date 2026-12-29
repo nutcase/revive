@@ -175,10 +175,16 @@ impl Machine {
         }
     }
 
-    /// Complete deferred VU1 programs and GIF commands. Report any fault
-    /// before an operation whose own failure would otherwise be recoverable.
+    /// Complete deferred VU1 programs, GIF commands and pending 2x scanout.
+    /// Report faults before an otherwise recoverable operation.
     pub fn sync_graphics(&mut self) -> Result<(), String> {
-        self.end_batch()
+        self.end_batch()?;
+        if let Some(display) = &mut self.display_2x
+            && display.collect(&mut self.gs).is_none()
+        {
+            self.set_double_resolution(false)?;
+        }
+        Ok(())
     }
 
     // Take all VU1 and GS state back from the workers, even after a fault.
@@ -197,7 +203,8 @@ impl Machine {
     }
 
     fn finish_graphics(&mut self) -> Result<(), String> {
-        self.sync_gif()?;
+        // BREAK may be the last tick, with no following field to collect.
+        self.sync_graphics()?;
         self.gs.finish()
     }
 
@@ -268,7 +275,8 @@ impl Machine {
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
     /// At Yield, the previous scanout remains readable during threaded drawing.
-    /// Call sync_graphics for a snapshot of a partially drawn native frame.
+    /// The 2x scanout trails by one field. Call sync_graphics for the latest
+    /// completed 2x image or a snapshot of a partially drawn native frame.
     /// Deferred drawing errors surface at the next synchronization point.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
         if self.native_scanout.0 == 0
