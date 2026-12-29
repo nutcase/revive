@@ -252,6 +252,11 @@ fn run_sdl_loop(
         frame_width,
         frame_height,
         PANEL_WIDTH_DEFAULT as u32,
+        if core.system() == SystemKind::PlayStation2 {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        },
     )?;
     if matches!(
         core.system(),

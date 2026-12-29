@@ -31,18 +31,39 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return textureSample(game_texture, game_sampler, in.uv);
 }
 
-@fragment
-fn fs_rgb(in: VertexOut) -> @location(0) vec4<f32> {
-    let size = textureDimensions(game_texture);
-    let logical_size = vec2<u32>(size.x / 3u, size.y);
-    let pixel = min(vec2<u32>(max(in.uv, vec2<f32>(0.0)) * vec2<f32>(logical_size)), logical_size - vec2<u32>(1u));
-    let base = vec2<i32>(i32(pixel.x * 3u), i32(pixel.y));
-    let c = vec3<f32>(textureLoad(game_texture, base, 0).r,
+// RGB24 is packed in R8. Filtering the physical texture would mix channels.
+fn load_rgb(pixel: vec2<i32>) -> vec3<f32> {
+    let base = pixel * vec2<i32>(3, 1);
+    return vec3<f32>(textureLoad(game_texture, base, 0).r,
         textureLoad(game_texture, base + vec2<i32>(1, 0), 0).r,
         textureLoad(game_texture, base + vec2<i32>(2, 0), 0).r);
+}
+
+fn decode_rgb(c: vec3<f32>) -> vec4<f32> {
     // Match Rgba8UnormSrgb sampling; alpha is opaque for RGB24.
     let linear = select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
     return vec4<f32>(linear, 1.0);
+}
+
+@fragment
+fn fs_rgb(in: VertexOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(game_texture)) / vec2<i32>(3, 1);
+    let pixel = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
+    return decode_rgb(load_rgb(pixel));
+}
+
+@fragment
+fn fs_rgb_linear(in: VertexOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(game_texture)) / vec2<i32>(3, 1);
+    let pos = in.uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(pos));
+    let lo = clamp(base, vec2<i32>(0), size - vec2<i32>(1));
+    let hi = clamp(base + vec2<i32>(1), vec2<i32>(0), size - vec2<i32>(1));
+    let t = fract(pos);
+    // Interpolate video levels before sRGB decoding to preserve thin dark strokes.
+    let top = mix(load_rgb(lo), load_rgb(vec2<i32>(hi.x, lo.y)), t.x);
+    let bottom = mix(load_rgb(vec2<i32>(lo.x, hi.y)), load_rgb(hi), t.x);
+    return decode_rgb(mix(top, bottom, t.y));
 }
 "#;
 
@@ -70,7 +91,11 @@ pub(crate) struct WgpuGameRenderer {
 }
 
 impl WgpuGameRenderer {
-    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        rgb_filter: wgpu::FilterMode,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("game_frame_shader"),
             source: wgpu::ShaderSource::Wgsl(GAME_SHADER.into()),
@@ -141,7 +166,10 @@ impl WgpuGameRenderer {
             })
         };
         let pipeline = create_pipeline("fs_main");
-        let rgb_pipeline = create_pipeline("fs_rgb");
+        let rgb_pipeline = create_pipeline(match rgb_filter {
+            wgpu::FilterMode::Nearest => "fs_rgb",
+            wgpu::FilterMode::Linear => "fs_rgb_linear",
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("game_frame_sampler"),
             mag_filter: wgpu::FilterMode::Nearest,

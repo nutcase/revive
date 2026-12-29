@@ -695,11 +695,13 @@ selection when loading a state made with a different build.
 Kingdom Hearts Final Mix (Japan) has been tested through New Game,
 the opening movie and the first movement tutorial with this BIOS.
 Press Circle (X key) to dismiss the instructions and use the left stick
-or arrow keys to move. Some surfaces, including the floor, render black
-or with incorrect textures. Later areas and full audio have not been
-verified. Boot, movies and 3D scenes can run below real time on Apple Silicon.
-The title bar shows elapsed time and sectors read during startup. The GUI
-presents the GS output at 4:3 and polls input between instruction batches.
+or arrow keys to move. The tutorial floor and character shadow are visible.
+Some surfaces still have incorrect shading or textures. Later areas and full
+audio have not been verified. Boot, movies and 3D scenes can run below real
+time on Apple Silicon. The title bar shows elapsed time and sectors read
+during startup. The GUI polls input between instruction batches and scales
+PS2 video to 4:3 with bilinear filtering on the GPU. This leaves the GS
+render resolution and the other systems' scaling unchanged.
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
 On guest execution errors, Revive stops emulation and shows
