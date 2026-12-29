@@ -1630,6 +1630,11 @@ impl Graphics {
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
         let perspective = MODE != GENERAL || raster.prim & 0x110 == 16;
         let sizes = [26, 30].map(|shift: u32| (1u32 << ((raster.tex >> shift) & 15)) as f32);
+        // Sample fixed UVs at the same pixel origin as sprites. Moving
+        // the interpolation point by (-8, -8) changes each edge weight
+        // by 8 * (dy - dx). Keep coverage, depth, fog and color centered.
+        let uv_bias =
+            [(b, c), (c, a), (a, b)].map(|(p, q)| 8 * i64::from((q.y - p.y) - (q.x - p.x)));
         for y in y0..=y1 {
             let px = x0 * 16 + 8 + self.sample_offset.0;
             let py = y * 16 + 8 + self.sample_offset.1;
@@ -1720,11 +1725,16 @@ impl Graphics {
                 let (u, v) = if perspective {
                     let coord = |idx: usize| ((mix(idx) / q) * sizes[idx]).floor() as i32;
                     (coord(0), coord(1))
+                } else if raster.prim & 16 != 0 {
+                    let coord = |s: i32, t: i32, u: i32| {
+                        let sum = (w0 + uv_bias[0]) * i64::from(s)
+                            + (w1 + uv_bias[1]) * i64::from(t)
+                            + (w2 + uv_bias[2]) * i64::from(u);
+                        (sum.div_euclid(area) >> 4) as i32
+                    };
+                    (coord(a.uv.0, b.uv.0, c.uv.0), coord(a.uv.1, b.uv.1, c.uv.1))
                 } else {
-                    (
-                        interp(a.uv.0, b.uv.0, c.uv.0) >> 4,
-                        interp(a.uv.1, b.uv.1, c.uv.1) >> 4,
-                    )
+                    (0, 0)
                 };
                 let pos = 3 * (y as usize * self.width + x as usize);
                 let pixel = &mut self.pixels[pos..pos + 3];
@@ -2006,6 +2016,45 @@ mod tests {
                 reference.store(write);
             }
             assert!(fast.data == reference.data);
+        }
+    }
+
+    #[test]
+    fn fixed_uv_triangle_pair_does_not_sample_the_atlas_gutter() {
+        for offset in [(0, 0), (-4, -4), (4, -4), (-4, 4), (4, 4)] {
+            let mut gs = Graphics::new();
+            gs.sample_offset = offset;
+            gs.state.prim = 0x113;
+            gs.state.tex0 = (1 << 14) | (2 << 26) | (2 << 30);
+            gs.state.vram = vec![0; 1024];
+            for row in 0..3 {
+                for col in 0..3 {
+                    let i = row * 256 + col * 4;
+                    gs.state.vram[i..i + 4].copy_from_slice(&[42, 77, 92, 128]);
+                }
+            }
+            let v = |x, y| Vertex {
+                x,
+                y,
+                z: 0,
+                uv: (x + 8, y + 8),
+                stq: [0; 3],
+                fog: 0,
+                color: [128; 4],
+            };
+            gs.triangle(v(0, 0), v(48, 0), v(0, 48));
+            gs.triangle(v(0, 48), v(48, 0), v(48, 48));
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = 3 * (y * gs.width + x);
+                    let expected = if x < 3 && y < 3 { [42, 77, 92] } else { [0; 3] };
+                    assert_eq!(
+                        &gs.pixels[at..at + 3],
+                        &expected,
+                        "{offset:?} at ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 

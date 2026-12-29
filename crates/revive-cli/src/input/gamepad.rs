@@ -88,6 +88,24 @@ pub(super) const DPAD: [(B, V); 4] = [
     (B::DPadRight, V::Right),
 ];
 
+// SDL sticks commonly reach a circular rim. The PS2 pad exposes two
+// independent axes. Keep walking speeds intact and expand only the outer
+// half of travel towards the square boundary, preserving the direction.
+fn ps2_stick(x: i16, y: i16) -> (i16, i16) {
+    let (x, y) = deadzone(x, y);
+    let (x, y) = (f64::from(x), f64::from(y));
+    let peak = x.abs().max(y.abs());
+    let max = f64::from(i16::MAX);
+    let radius = x.hypot(y);
+    let travel = radius / max;
+    if travel <= 0.5 {
+        return (x as i16, y as i16);
+    }
+    let blend = ((travel - 0.5) * 2.0).min(1.0);
+    let scale = 1.0 + blend * (radius / peak - 1.0);
+    ((x * scale).round() as i16, (y * scale).round() as i16)
+}
+
 impl FrameInput {
     pub(super) fn add_gamepad(
         &mut self,
@@ -117,7 +135,7 @@ impl FrameInput {
             }
         } else {
             if system == SystemKind::PlayStation2 {
-                self.stick = deadzone(x, y);
+                self.stick = ps2_stick(x, y);
             }
             self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             if matches!(system, SystemKind::PlayStation | SystemKind::PlayStation2) {
@@ -183,6 +201,22 @@ mod tests {
                     ]),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn ps2_stick_reaches_all_corners_without_boosting_walk_input() {
+        assert_eq!(ps2_stick(3000, 3000), (0, 0));
+        assert_eq!(ps2_stick(12000, -12000), deadzone(12000, -12000));
+        assert_eq!(ps2_stick(25000, 0), deadzone(25000, 0));
+        assert_eq!(ps2_stick(0, i16::MIN), (0, -32767));
+        for x in [-1, 1] {
+            for y in [-1, 1] {
+                let (a, b) = ps2_stick(x * 23170, y * 23170);
+                assert_eq!(((a * x) >> 8, (b * y) >> 8), (127, 127));
+            }
+        }
+        let (x, y) = ps2_stick(30000, -15000);
+        assert!((i32::from(x) + 2 * i32::from(y)).abs() <= 2);
     }
 
     #[test]
@@ -265,7 +299,7 @@ mod tests {
                 assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
             } else {
                 if system == SystemKind::PlayStation2 {
-                    assert!(frame.stick.0 > 0 && frame.stick.1 < 0);
+                    assert_eq!((frame.stick.0 >> 8, frame.stick.1 >> 8), (127, -128));
                 }
                 assert!(
                     frame.buttons[button_index(V::Right)] && frame.buttons[button_index(V::Up)]
