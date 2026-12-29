@@ -66,7 +66,7 @@ static unsigned sd_status(unsigned core) {
 }
 static int sd_unsupported(void) { return -1; }
 LIBRARY(sd, "libsd", 1, 5, 22);
-static void sd_register(void) {
+void ob_sd_register(void) {
     for (unsigned i = 4; i < 22; ++i) sd.f[i] = FN(sd_unsupported);
     sd.f[4] = FN(sd_init);
     sd.f[5] = FN(sd_param);

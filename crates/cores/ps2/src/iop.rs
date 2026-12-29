@@ -29,6 +29,8 @@ pub(super) struct Iop {
     control: [u32; 3],
     dma: [u32; 8],
     timer: [u32; 3],
+    #[serde(skip)]
+    pub timer4: [u32; 4],
 }
 impl Iop {
     pub fn valid(&self) -> bool {
@@ -62,7 +64,15 @@ impl Iop {
             }
             0x1d000000 | 0x1d000010 | 0x1d000020 | 0x1d000030 => io.sif[((p >> 4) & 3) as usize],
             0x1f808408 if n == 4 => self.card.result,
-            0x1f801500..=0x1f801508 | 0x1f9005b0 | 0x1f900760..=0x1f900796 => self.sound.read(p),
+            0x1f8010c0..=0x1f8010cb | 0x1f801500..=0x1f80150b => {
+                self.sound.read(p & !3) >> ((p & 3) * 8)
+            }
+            0x1f900000..=0x1f9007ff
+            | 0x1f801404
+            | 0x1f80140c
+            | 0x1f801414
+            | 0x1f80141c
+            | 0x1f801014 => self.sound.read(p),
             0x1f808200..=0x1f808280 => self.sio2.read(p - 0x1f808200, n)?,
             0x1f801680 if n == 4 => self.usb_extension,
             0x1f801600..=0x1f80165c if n == 4 => self.usb.read(p - 0x1f801600)?,
@@ -72,9 +82,20 @@ impl Iop {
             0x1f801078 => std::mem::take(&mut self.control[2]),
             0x1f8010f0 | 0x1f8010f4 => self.dma[((p >> 2) & 3) as usize],
             0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize],
+            0x1f801540..=0x1f801548 | 0x1f801550..=0x1f801558 if n == 4 => {
+                self.sio2.dma[((p >> 4) & 1) as usize][((p >> 2) & 3) as usize]
+            }
             0x1f801520..=0x1f80153c if n == 4 => {
                 io.links[(p >> 4 & 1) as usize].iop[((p >> 2) & 3) as usize]
             }
+            0x1f80146e if n == 2 => 0xffff, // No DEV9 expansion
+            0x1f801490 => self.timer4[0],
+            0x1f801494 => {
+                let mode = self.timer4[1];
+                self.timer4[1] &= !0x1800;
+                mode
+            }
+            0x1f801498 => self.timer4[2],
             0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize],
             _ => return Err(format!("unmapped {n}-byte read {p:#010x}")),
         };
@@ -104,11 +125,24 @@ impl Iop {
             0x1f808400 if n == 4 => self.card.addr = value,
             0x1f808404 if n == 4 => self.card.len = value,
             0x1f808408 if n == 4 => self.card.command(mem, value),
-            0x1f801500..=0x1f801508 | 0x1f9005b0 | 0x1f900760..=0x1f900796 => {
-                self.sound.write(p, value)?
+            0x1f8010c0..=0x1f8010cb | 0x1f801500..=0x1f80150b => {
+                let shift = (p & 3) * 8;
+                let mask = (u32::MAX >> (32 - n * 8)) << shift;
+                let old = self.sound.read(p & !3);
+                self.sound
+                    .write(p & !3, (old & !mask) | ((value << shift) & mask))?;
             }
+            0x1f900000..=0x1f9007ff
+            | 0x1f801404
+            | 0x1f80140c
+            | 0x1f801414
+            | 0x1f80141c
+            | 0x1f801014 => self.sound.write(p, value)?,
             0x1f808200..=0x1f808280 => {
                 if self.sio2.write(p - 0x1f808200, value, n)? {
+                    if self.sio2.transfer(&mut mem.iop_ram, 1)? && self.dma[5] & (1 << 21) != 0 {
+                        self.dma[5] |= 1 << 29;
+                    }
                     self.control[0] |= 1 << 17;
                 }
             }
@@ -125,9 +159,15 @@ impl Iop {
             0x1f8010f4 => self.dma[1] = (self.dma[1] & !value & 0x7f000000) | (value & 0x00ffffff),
             0x1f801574 => self.dma[5] = (self.dma[5] & !value & 0x3f000000) | (value & 0x003fffff),
             0x1f801570..=0x1f80157c => self.dma[4 + ((p >> 2) & 3) as usize] = value,
+            0x1f801540..=0x1f801548 | 0x1f801550..=0x1f801558 if n == 4 => {
+                self.sio2.dma[((p >> 4) & 1) as usize][((p >> 2) & 3) as usize] = value
+            }
             0x1f801520..=0x1f80153c if n == 4 => {
                 io.links[(p >> 4 & 1) as usize].iop[((p >> 2) & 3) as usize] = value
             }
+            0x1f801490 => self.timer4[0] = value,
+            0x1f801494 => self.timer4 = [0, value & 0x63ff, self.timer4[2], 0],
+            0x1f801498 => self.timer4[2] = value,
             0x1f8014a0 | 0x1f8014a4 | 0x1f8014a8 => self.timer[((p >> 2) & 3) as usize] = value,
             _ => return Err(format!("unmapped {n}-byte write {p:#010x}={value:#010x}")),
         }
@@ -156,6 +196,12 @@ impl Iop {
         // DPCR2 channels 9/10 bridge IOP and EE. DPCR channel 3 reads CDVD.
 
         if self.dma[6] & 1 != 0 {
+            if self.sio2.dma[0][2] & (1 << 24) != 0
+                && self.sio2.transfer(&mut mem.iop_ram, 0)?
+                && self.dma[5] & (1 << 20) != 0
+            {
+                self.dma[5] |= 1 << 28;
+            }
             let done = io.tick_sif(mem, self.dma[4])?;
             self.dma[5] |= (done & (self.dma[5] >> 16)) << 24;
         }
@@ -186,11 +232,34 @@ impl Iop {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
         self.tick_dma(mem, io)?;
-        if self.sound.tick(mem)? && self.dma[5] & 0x10000 != 0 {
+        let done = self.sound.transfer_dma(mem)?;
+        if done & 1 != 0 && self.dma[1] & (1 << 20) != 0 {
+            self.dma[1] |= 1 << 28;
+        }
+        if (self.sound.tick(mem)? || done & 2 != 0) && self.dma[5] & 0x10000 != 0 {
             self.dma[5] |= 1 << 24;
         }
         if self.usb.tick(mem)? {
             self.control[0] |= 1 << 22;
+        }
+        // Timer 4 supplies module callbacks. Mode reads clear compare/overflow flags.
+        let [count, mode, target, phase] = &mut self.timer4;
+        let divisor = [1, 8, 16, 256][((*mode >> 13) & 3) as usize];
+        *phase = phase.wrapping_add(1);
+        if *phase >= divisor {
+            *phase = 0;
+            *count = count.wrapping_add(1);
+            let events = (u32::from(*count == *target) << 4) | (u32::from(*count == 0) << 5);
+            *mode |= events << 7;
+            if *mode & events != 0 {
+                self.control[0] |= 1 << 15;
+                if *mode & 64 == 0 {
+                    *mode &= !events;
+                }
+            }
+            if *count == *target && *mode & 8 != 0 {
+                *count = 0;
+            }
         }
         // IOP timer 5, unscaled system clock and target IRQ.
         self.timer[0] = self.timer[0].wrapping_add(1);
@@ -458,6 +527,23 @@ mod tests {
         assert_eq!(iop.control[0], 0);
     }
 
+    #[test]
+    fn timer4_divider_and_read_to_clear_compare_status() {
+        let mut mem = Memory::new(vec![], vec![0; 64]);
+        let mut iop = Iop::reset();
+        let mut io = Io::new();
+        iop.write(&mut mem, &mut io, 0x1f801498, 2, 4).unwrap();
+        iop.write(&mut mem, &mut io, 0x1f801494, 0x2058, 4).unwrap();
+        for _ in 0..15 {
+            iop.step(&mut mem, &mut io).unwrap();
+        }
+        assert_eq!(iop.control[0] & (1 << 15), 0);
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_ne!(iop.control[0] & (1 << 15), 0);
+        assert_eq!(iop.timer4[0], 0);
+        assert_eq!(iop.read(&mem, &io, 0x1f801494, 4).unwrap(), 0x2858);
+        assert_eq!(iop.read(&mem, &io, 0x1f801494, 4).unwrap(), 0x2058);
+    }
     #[test]
     fn timer_target_interrupt_saves_interrupted_pc() {
         let mut mem = Memory::new(vec![], vec![0; 8]);

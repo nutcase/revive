@@ -124,6 +124,9 @@ crates/cores/ps2/examples/openbios-pad/check.sh
 ## Audio, memory card and snapshots
 
 The same firmware patch adds a LIBSD subset and MCMAN/MCSERV services.
+The current build registers the LIBSD exports only when the guest loads
+`rom0:LIBSD`. This leaves discs free to load their own sound driver.
+Use `REVIVE_PS2_BIOS` to select the rebuilt ROM if keeping older builds.
 The original pad-only ROM lacks these extensions. The IOP still probes
 an unsupported CDVD subcommand and the newer pad service ID before fallback.
 
@@ -132,6 +135,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   emits a signed 16-bit stereo pair every 768 IOP ticks (48 kHz).
   RetroRegen's SOUND TEST exercises this path. The interpreter runs
   below real time, so host playback can have gaps.
+- DMA4 and non-streaming DMA7 share 2 MiB of SPU2 RAM. These transfers
+  complete on the next IOP tick. Sample voice playback is unavailable.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
   implements file operations on a private 8 MiB volume in slot 1.
   Names stay inside the volume. Capacity is approximate, with one KiB
@@ -143,9 +148,12 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 3 snapshots add the coprocessor accumulators, VIF uploads,
+  GS strip and blend state, SPU2 RAM, timer 4 and pad negotiation.
   Version 2 snapshots include VU0 registers, DMA channels 1, 8 and 9,
   GS buffer settings and queued CDVD S command replies. Version 1
-  snapshots load with those components reset.
+  snapshots load with those components reset. Older snapshots initialize
+  the version 3 additions to defaults.
 
 With the local RetroRegen 0.1.10 ISO, Quick Test reaches step 2 (Video
 Output). Main RAM and sound RAM checks can leave the image unchanged
@@ -196,11 +204,12 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   entries fall back to direct windows. There is no refill handler emulation,
   privilege enforcement or cache model. CACHE and PREF have no effect.
   COP1 uses host f32 arithmetic without PS2 rounding or exception flags.
-  VU0 supports LQC2, SQC2 and masked VADD, VSUB and VMUL in macro mode
-  using the same arithmetic approximation. Normal DMA transfers copy
+  The EE supports a subset of packed integer operations. VU0 supports
+  LQC2, SQC2 and a subset of macro mode arithmetic, including masked
+  vector and accumulator operations. Normal DMA transfers copy
   quadwords between main memory and the scratchpad on channels 8 and 9.
 - The IOP implements a MIPS I subset with branch and load delays, system
-  calls, interrupt dispatch, timer 5 target interrupts and 2 MiB shared RAM.
+  calls, interrupt dispatch, timers 4 and 5 and 2 MiB shared RAM.
   SIF0 and SIF1 implement a subset of bidirectional chain transfers and
   completion interrupts. Both ends must be armed. FIFO timing is omitted.
   Timing approximates one IOP step for every eight EE steps.
@@ -212,15 +221,20 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - The OHCI subset has two empty root ports, reset, power, start-of-frame
   interrupts, frame counter and HCCA frame writes. There is no endpoint
   processing, USB device emulation or host USB access. SIO2 separately
-  accepts a single digital pad poll through its FIFO on port 0.
-- VIF reset, STCYCL and STMOD are available. Channel 1 supports aligned
+  supports one pad on port 0 with FIFO and DMA transfers. Direct polls
+  support configuration, centered analog axes and binary pressure values.
+  The firmware's built-in pad RPC service remains digital.
+- VIF0 and VIF1 support a subset of DMA source chains, MPG uploads and
+  unmasked V4-32 UNPACK with equal cycle lengths. MSCAL stops execution.
+  Channel 1 supports aligned
   DIRECT packets and reverse transfers for linear GS readback. Flat sprites
   also write to the configured frame buffer. GIF accepts direct SQ, normal
   DMA and channel 2 source chains with REFE, CNT, NEXT, REF and END.
-  It handles PACKED A+D, REGLIST and IMAGE packets. The GS draws solid and
-  indexed textured sprites with nearest sampling and approximate alpha
-  blending to one RGB surface. Texture uploads use a linear representation
-  of PSMT8 and PSMCT32 with CSM1 palette lookup. Display timing, clipping
+  It handles a subset of PACKED, REGLIST and IMAGE packets. The GS draws
+  sprites and affine triangle strips with nearest sampling and approximate
+  alpha blending to one RGB surface. Linear texture storage covers parts
+  of PSMCT24, PSMCT32, PSMT8, PSMT4, PSMT4HL and PSMT4HH with approximate
+  CSM1 palette lookup. Display timing, clipping
   and FINISH are approximate. Full VRAM scanout, depth testing, context
   switching, VU microprograms, ADPCM voices and effects are still missing.
 

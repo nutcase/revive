@@ -33,6 +33,36 @@ pub(super) struct Io {
     pub spr: [ScratchDma; 2],
     #[serde(skip)]
     pub vif1: VifDma,
+    #[serde(skip)]
+    pub vif0: VifDma,
+    #[serde(skip)]
+    pub setup: [VifSetup; 2],
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct VifSetup {
+    err: u32,
+    mark: u32,
+    mask: u32,
+    mask_pending: bool,
+    base: u32,
+    offset: u32,
+    itops: u32,
+    mask_path3: bool,
+    tag: u32,
+    end: bool,
+    payload: Option<Upload>,
+    #[serde(with = "crate::state::bytes")]
+    micro: Vec<u8>,
+    #[serde(with = "crate::state::bytes")]
+    data: Vec<u8>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Upload {
+    micro: bool,
+    offset: usize,
+    words: u32,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -43,13 +73,118 @@ pub(super) struct VifDma {
     reverse: bool,
     direct: u32,
 }
+impl VifSetup {
+    pub fn valid(&self, id: usize) -> bool {
+        let size = 4096 << (id * 2);
+        (self.micro.is_empty() || self.micro.len() == size)
+            && (self.data.is_empty() || self.data.len() == size)
+            && self.base <= 1023
+            && self
+                .payload
+                .as_ref()
+                .is_none_or(|u| (1..=1024).contains(&u.words))
+    }
+
+    fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
+        if let Some(upload) = &mut self.payload {
+            let dst = if upload.micro {
+                &mut self.micro
+            } else {
+                &mut self.data
+            };
+            let size = 4096 << (id * 2);
+            if dst.is_empty() {
+                dst.resize(size, 0);
+            }
+            let at = upload.offset & (size - 4);
+            dst[at..at + 4].copy_from_slice(&cmd.to_le_bytes());
+            upload.offset = at + 4;
+            upload.words -= 1;
+            if upload.words == 0 {
+                self.payload = None;
+            }
+            return Ok(());
+        }
+        if self.mask_pending {
+            self.mask = cmd;
+            self.mask_pending = false;
+            return Ok(());
+        }
+        match cmd >> 24 {
+            0 | 0x10 | 0x11 | 0x13 => (),
+            2 if id == 1 => self.offset = cmd & 1023,
+            3 if id == 1 => self.base = cmd & 1023,
+            4 => self.itops = cmd & if id == 0 { 255 } else { 1023 },
+            6 if id == 1 => self.mask_path3 = cmd & 0x8000 != 0,
+            0x20 => self.mask_pending = true,
+            // MPG transfers 64-bit microinstructions. V4-32 UNPACK
+            // transfers 128-bit vectors, without masking or cycle skips.
+            kind @ (0x4a | 0x6c)
+                if kind == 0x4a || (vif[1] == 0 && (vif[0] & 255) == (vif[0] >> 8)) =>
+            {
+                let micro = kind == 0x4a;
+                let words = if micro { 2 } else { 4 };
+                let count = match (cmd >> 16) & 255 {
+                    0 => 256,
+                    n => n,
+                };
+                let mut offset = cmd & 0xffff;
+                if !micro {
+                    offset &= 1023;
+                    if id == 1 && cmd & 0x8000 != 0 {
+                        offset += self.base;
+                    }
+                }
+                self.payload = Some(Upload {
+                    micro,
+                    offset: (offset * words * 4) as usize,
+                    words: count * words,
+                });
+            }
+            0x14 | 0x15 | 0x17 => {
+                return Err(format!(
+                    "VIF{id}: VU microprogram execution is not implemented (command {cmd:#010x})"
+                ));
+            }
+            7 => self.mark = cmd & 0xffff,
+            1 => vif[0] = cmd & 0xffff,
+            5 => vif[1] = cmd & 3,
+            _ => return Err(format!("unsupported VIF command {cmd:#010x}")),
+        }
+        Ok(())
+    }
+}
+
 impl VifDma {
     fn tick(
         &mut self,
         mem: &mut crate::memory::Memory,
         gs: &mut crate::gs::Graphics,
+        id: usize,
+        setup: &mut VifSetup,
+        vif: &mut [u32; 2],
     ) -> Result<bool, String> {
         if self.ctrl & DMA_START == 0 {
+            return Ok(false);
+        }
+        if self.count == 0 && self.ctrl & 4 != 0 && !setup.end {
+            let tag = Io::dma_word(mem, setup.tag)?;
+            let kind = (tag >> 28) & 7;
+            let address = (tag >> 32) as u32 & !15;
+            let inline = setup.tag.wrapping_add(16);
+            self.count = tag as u32 & 65535;
+            self.ctrl = (self.ctrl & 65535) | (tag as u32 & 0xffff0000);
+            setup.end = matches!(kind, 0 | 7) || (tag & (1 << 31) != 0 && self.ctrl & 128 != 0);
+            (self.addr, setup.tag) = match kind {
+                0 | 3 => (address, inline),
+                1 | 7 => (inline, inline.wrapping_add(16 * self.count)),
+                2 => (inline, address),
+                _ => return Err(format!("unsupported VIF{id} DMA tag {kind}")),
+            };
+            if self.ctrl & 0x40 != 0 {
+                setup.command(vif, id, (tag >> 64) as u32)?;
+                setup.command(vif, id, (tag >> 96) as u32)?;
+            }
             return Ok(false);
         }
         if self.count > 0 {
@@ -59,7 +194,7 @@ impl VifDma {
                 }
                 mem.write(self.addr, &gs.read_image()?)?;
             } else {
-                let word = u128::from_le_bytes(mem.read(self.addr)?);
+                let word = Io::dma_word(mem, self.addr)?;
                 if self.direct > 0 {
                     gs.push(word)?;
                     self.direct -= 1;
@@ -67,14 +202,18 @@ impl VifDma {
                     for i in 0..4 {
                         let cmd = (word >> (32 * i)) as u32;
                         match cmd >> 24 {
-                            0 | 0x10 | 0x11 | 0x13 => (),
-                            0x50 | 0x51 if i == 3 => {
+                            0x50 | 0x51
+                                if id == 1
+                                    && i == 3
+                                    && !setup.mask_pending
+                                    && setup.payload.is_none() =>
+                            {
                                 self.direct = match cmd & 65535 {
                                     0 => 65536,
                                     n => n,
                                 };
                             }
-                            _ => return Err(format!("unsupported VIF1 DMA command {cmd:#010x}")),
+                            _ => setup.command(vif, id, cmd)?,
                         }
                     }
                 }
@@ -82,7 +221,7 @@ impl VifDma {
             self.addr = self.addr.wrapping_add(16);
             self.count -= 1;
         }
-        if self.count != 0 {
+        if self.count != 0 || self.ctrl & 4 != 0 && !setup.end {
             return Ok(false);
         }
         self.ctrl &= !DMA_START;
@@ -159,17 +298,17 @@ impl Io {
         Ok(done)
     }
 
-    fn gif_word(mem: &crate::memory::Memory, address: u32) -> Result<u128, String> {
+    fn dma_word(mem: &crate::memory::Memory, address: u32) -> Result<u128, String> {
         let addr = match address {
             0..=0x01ff_ffff => address,
             0x8000_0000..=0xffff_ffff => 0x7000_0000 | (address & 0x3fff),
-            _ => return Err(format!("GIF DMA outside RAM at {address:#010x}")),
+            _ => return Err(format!("DMA outside RAM at {address:#010x}")),
         };
         Ok(u128::from_le_bytes(mem.read(addr)?))
     }
 
     fn gif_chain(&mut self, mem: &crate::memory::Memory) -> Result<(), String> {
-        let tag = Self::gif_word(mem, self.gif_tag)? as u64;
+        let tag = Self::dma_word(mem, self.gif_tag)? as u64;
         let id = (tag >> 28) & 7;
         let addr = (tag >> 32) as u32 & !15;
         let inline = self.gif_tag.wrapping_add(16);
@@ -191,7 +330,7 @@ impl Io {
     pub fn pending(&self) -> (bool, bool) {
         (
             self.status & self.mask != 0,
-            self.dma_stat & (self.dma_stat >> 16) & (D2_DONE | 2 | 0x60 | 0x300) != 0,
+            self.dma_stat & (self.dma_stat >> 16) & (D2_DONE | 3 | 0x60 | 0x300) != 0,
         )
     }
 
@@ -213,15 +352,12 @@ impl Io {
     }
 
     pub fn vif_fifo(&mut self, p: u32, q: u128) -> Result<(), String> {
-        let vif = &mut self.vif[((p >> 12) & 1) as usize];
+        let id = ((p >> 12) & 1) as usize;
+        let vif = &mut self.vif[id];
+        let setup = &mut self.setup[id];
         for i in 0..4 {
             let cmd = (q >> (32 * i)) as u32;
-            match cmd >> 24 {
-                0 => (),
-                1 => vif[0] = cmd & 0xffff,
-                5 => vif[1] = cmd & 3,
-                _ => return Err(format!("unsupported VIF command {cmd:#010x}")),
-            }
+            setup.command(vif, id, cmd)?;
         }
         Ok(())
     }
@@ -232,6 +368,13 @@ impl Io {
             0x1000_0000..=0x1000_1830 => self.timers[((p >> 11) & 3) as usize]
                 .read(p & 0x7ff)
                 .ok_or_else(bad)?,
+            0x10003820 | 0x10003c20 => self.setup[((p >> 10) & 1) as usize].err,
+            0x10003800 => 0,
+            0x10003830 | 0x10003c30 => self.setup[((p >> 10) & 1) as usize].mark,
+            0x10003870 | 0x10003c70 => self.setup[((p >> 10) & 1) as usize].mask,
+            0x10003890 | 0x10003c90 => self.setup[((p >> 10) & 1) as usize].itops,
+            0x10003ca0 | 0x10003cc0 => self.setup[1].base,
+            0x10003cb0 => self.setup[1].offset,
             0x10003840 | 0x10003c40 => self.vif[((p >> 10) & 1) as usize][0],
             0x10003850 | 0x10003c50 => self.vif[((p >> 10) & 1) as usize][1],
             0x1000f200 | 0x1000f210 | 0x1000f220 | 0x1000f230 => self.sif[((p >> 4) & 3) as usize],
@@ -253,6 +396,11 @@ impl Io {
                 }
             }
             0x1000_3c00 => (self.vif1.reverse as u32) << 23,
+            0x1000_8000 => self.vif0.ctrl,
+            0x1000_8010 => self.vif0.addr,
+            0x1000_8020 => self.vif0.count,
+            0x1000_8030 => self.setup[0].tag,
+            0x1000_9030 => self.setup[1].tag,
             0x1000_9000 => self.vif1.ctrl,
             0x1000_9010 => self.vif1.addr,
             0x1000_9020 => self.vif1.count,
@@ -283,8 +431,20 @@ impl Io {
             0x1000_0000..=0x1000_1830 => {
                 self.timers[((p >> 11) & 3) as usize].write(p & 0x7ff, value as u16)?
             }
+            0x10003820 | 0x10003c20 => self.setup[((p >> 10) & 1) as usize].err = value & 7,
+            0x10003830 | 0x10003c30 => self.setup[((p >> 10) & 1) as usize].mark = value & 0xffff,
             0x10003810 | 0x10003c10 if value == 1 => {
-                self.vif[((p >> 10) & 1) as usize] = [0; 2];
+                let id = ((p >> 10) & 1) as usize;
+                self.vif[id] = [0; 2];
+                let old = &mut self.setup[id];
+                // FBRST resets the interface, leaving VU memories and TADR intact.
+                *old = VifSetup {
+                    tag: old.tag,
+                    end: old.end,
+                    micro: std::mem::take(&mut old.micro),
+                    data: std::mem::take(&mut old.data),
+                    ..Default::default()
+                };
                 if p == 0x10003c10 {
                     self.vif1.direct = 0;
                     self.vif1.reverse = false;
@@ -300,6 +460,7 @@ impl Io {
                     0x10 => channel.addr = value & 0x7fff_fff0,
                     0x20 => channel.count = value & 0xffff,
                     0x80 => channel.scratch = value & 0x3ff0,
+                    0x30 | 0x40 | 0x50 if value == 0 => (),
                     _ => {
                         return Err(format!(
                             "unsupported scratchpad DMA write {p:#010x}={value:#x}"
@@ -308,7 +469,25 @@ impl Io {
                 }
             }
             0x1000_3c00 => self.vif1.reverse = value & (1 << 23) != 0,
-            0x1000_9000 if value & DMA_START == 0 || value & 0xc == 0 => self.vif1.ctrl = value,
+            0x1000_8000 | 0x1000_9000 => {
+                let id = ((p >> 12) & 1) as usize;
+                let dma = if id == 1 {
+                    &mut self.vif1
+                } else {
+                    &mut self.vif0
+                };
+                if value & DMA_START != 0 {
+                    if value & 8 != 0 || (value & 1 == 0 && (id == 0 || value & 4 != 0)) {
+                        return Err(format!("unsupported VIF{id} DMA mode {value:#x}"));
+                    }
+                    self.setup[id].end = false;
+                }
+                dma.ctrl = value;
+            }
+            0x1000_8010 => self.vif0.addr = value & !15,
+            0x1000_8020 => self.vif0.count = value & 65535,
+            0x1000_8030 => self.setup[0].tag = value & !15,
+            0x1000_9030 => self.setup[1].tag = value & !15,
             0x1000_9010 => self.vif1.addr = value & !15,
             0x1000_9020 => self.vif1.count = value & 65535,
             0x1000_a000 => {
@@ -328,7 +507,6 @@ impl Io {
                     _ => value & !15,
                 };
             }
-            0x1000a080 if value == 0 => (),
             0x1000a030 => self.gif_tag = value & !15,
             0x1000a040 | 0x1000a050 => self.gif_stack[(p >> 4 & 1) as usize] = value & !15,
             0x1000e020 | 0x1000e030 | 0x1000e040 | 0x1000e050 => {
@@ -358,6 +536,21 @@ impl Io {
             }
             0x1000_f440 => self.mch_data = value,
             0x1000_f590 => self.dma_enable = value,
+            // SDK initialization clears the same register block on all ten channels,
+            // including unused ASR, TADR and SADR slots. Never swallow a DMA start.
+            _ if value == 0
+                && matches!(
+                    p & !0xff,
+                    0x1000_8000
+                        | 0x1000_9000
+                        | 0x1000_a000
+                        | 0x1000_b000
+                        | 0x1000_b400
+                        | 0x1000_c000
+                        | 0x1000_c400
+                        | 0x1000_c800
+                )
+                && matches!(p & 0xff, 0 | 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x80) => {}
             _ => {
                 return Err(format!(
                     "unsupported MMIO write at {p:#010x} value={value:#010x}"
@@ -391,7 +584,22 @@ impl Machine {
         if io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 {
             return Ok(());
         }
-        if io.vif1.tick(&mut self.mem, &mut self.gs)? {
+        if io.vif0.tick(
+            &mut self.mem,
+            &mut self.gs,
+            0,
+            &mut io.setup[0],
+            &mut io.vif[0],
+        )? {
+            io.dma_stat |= 1;
+        }
+        if io.vif1.tick(
+            &mut self.mem,
+            &mut self.gs,
+            1,
+            &mut io.setup[1],
+            &mut io.vif[1],
+        )? {
             io.dma_stat |= 2;
         }
         for (i, channel) in io.spr.iter_mut().enumerate() {
@@ -399,12 +607,12 @@ impl Machine {
                 io.dma_stat |= 1 << (8 + i);
             }
         }
-        if io.gif_ctrl & DMA_START == 0 {
+        if io.gif_ctrl & DMA_START == 0 || io.setup[1].mask_path3 {
             return Ok(());
         }
         // Transfer at most one quadword per tick so a guest cannot bypass the budget.
         if io.gif_count > 0 {
-            self.gs.push(Io::gif_word(&self.mem, io.gif_addr)?)?;
+            self.gs.push(Io::dma_word(&self.mem, io.gif_addr)?)?;
             io.gif_addr = io.gif_addr.wrapping_add(16);
             io.gif_count -= 1;
         } else if !io.gif_end {
@@ -415,5 +623,41 @@ impl Machine {
             io.dma_stat |= D2_DONE;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_tag_supplies_vif_commands_and_payload_spans_quadwords() {
+        let mut io = Io::new();
+        let mut gs = crate::gs::Graphics::new();
+        let mut mem = crate::memory::Memory::new(vec![0; 64], vec![]);
+        let words: [u32; 12] = [
+            0x70000002, 0, 0x10000000, 0x01000404, // END, FLUSHE, STCYCL
+            0x6c010001, 1, 2, 3, // V4-32 at vector 1
+            4, 0x4a010002, 0x50000011, 0x14000000, // MPG at instruction 2
+        ];
+        mem.write(0, words.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        io.write(0x10008030, 0).unwrap();
+        io.write(0x10008000, 0x145).unwrap();
+        for i in 0..3 {
+            assert_eq!(
+                io.vif0
+                    .tick(&mut mem, &mut gs, 0, &mut io.setup[0], &mut io.vif[0])
+                    .unwrap(),
+                i == 2
+            );
+        }
+        assert_eq!(io.read(0x10008000).unwrap() & DMA_START, 0);
+        assert_eq!(io.read(0x10003840).unwrap(), 0x404);
+        assert_eq!(&io.setup[0].data[16..32], &mem.ram[20..36]);
+        assert_eq!(&io.setup[0].micro[16..24], &mem.ram[40..48]);
+        assert!(io.vif_fifo(0x10004000, 0x14000000).is_err());
+        io.write(0x10003810, 1).unwrap();
+        assert_eq!(&io.setup[0].micro[16..24], &mem.ram[40..48]);
     }
 }

@@ -4,6 +4,89 @@ fn sx(value: u32) -> u64 {
     value as i32 as u64
 }
 
+// Both integer pipelines have independent sign-extended HI/LO pairs.
+fn mul_div(op: u32, x: u32, y: u32) -> (u64, u64) {
+    if op & 2 == 0 {
+        let p = if op & 1 == 0 {
+            ((x as i32 as i64) * (y as i32 as i64)) as u64
+        } else {
+            x as u64 * y as u64
+        };
+        (sx((p >> 32) as u32), sx(p as u32))
+    } else {
+        let (q, r) = if op & 1 == 0 {
+            let (x, y) = (x as i32, y as i32);
+            if y == 0 {
+                (if x < 0 { 1 } else { u32::MAX }, x as u32)
+            } else {
+                (x.wrapping_div(y) as u32, x.wrapping_rem(y) as u32)
+            }
+        } else if let Some(q) = x.checked_div(y) {
+            (q, x % y)
+        } else {
+            (u32::MAX, x)
+        };
+        (sx(r), sx(q))
+    }
+}
+
+fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
+    let result = match (op & 63, (op >> 6) & 31) {
+        (0x09, 18) => x & y,                                   // PAND
+        (0x09, 19) => x ^ y,                                   // PXOR
+        (0x29, 18) => x | y,                                   // POR
+        (0x29, 19) => !(x | y),                                // PNOR
+        (0x09, 14) => (x << 64) | u128::from(y as u64),        // PCPYLD
+        (0x29, 14) => (y & !u128::from(u64::MAX)) | (x >> 64), // PCPYUD
+        // PCPYH broadcasts the first halfword of each doubleword.
+        (0x29, 27) => (y & 0x0000_0000_0000_ffff_0000_0000_0000_ffff) * 0x0001_0001_0001_0001,
+        (0x28, 27) => {
+            // QFSRV
+            let bits = (sa & 15) * 8;
+            if bits == 0 {
+                y
+            } else {
+                (y >> bits) | (x << (128 - bits))
+            }
+        }
+        (0x08, sub @ (0 | 1 | 4 | 5 | 8 | 9)) | (0x28, sub @ (16 | 20 | 24)) => {
+            // PADD/PSUB wrap each lane. PADDU saturates unsigned sums.
+            let width = 32 >> ((sub & 15) / 4);
+            let mask = (1u128 << width) - 1;
+            let mut result = 0;
+            for i in 0..128 / width {
+                let shift = i * width;
+                let a = (x >> shift) & mask;
+                let b = (y >> shift) & mask;
+                let lane = if sub >= 16 {
+                    (a + b).min(mask)
+                } else if sub & 1 == 0 {
+                    (a + b) & mask
+                } else {
+                    a.wrapping_sub(b) & mask
+                };
+                result |= lane << shift;
+            }
+            result
+        }
+        (kind @ (0x08 | 0x28), sub @ (18 | 22 | 26)) => {
+            // PEXTL / PEXTU interleave lanes from the low or high halves.
+            let width = 32 >> ((sub - 18) / 4);
+            let mask = (1u128 << width) - 1;
+            let start = if kind == 8 { 0 } else { 64 };
+            let mut result = 0;
+            for i in 0..64 / width {
+                let shift = start + i * width;
+                let pair = (((x >> shift) & mask) << width) | ((y >> shift) & mask);
+                result |= pair << (i * 2 * width);
+            }
+            result
+        }
+        _ => return Err(format!("unsupported MMI {op:#010x}")),
+    };
+    Ok(result)
+}
+
 impl Machine {
     // Scalar instructions update only the low 64 bits of a 128-bit GPR.
     fn write64(&mut self, reg: usize, value: u64) {
@@ -114,32 +197,12 @@ impl Machine {
             0x14 => b << (a & 63),
             0x16 => b >> (a & 63),
             0x17 => ((b as i64) >> (a & 63)) as u64,
-            0x18 | 0x19 => {
-                let p = if op & 1 == 0 {
-                    ((x as i32 as i64) * (y as i32 as i64)) as u64
-                } else {
-                    x as u64 * y as u64
-                };
-                self.hi = sx((p >> 32) as u32);
-                self.lo = sx(p as u32);
+            0x18..=0x1b => {
+                (self.hi, self.lo) = mul_div(op, x, y);
+                if op & 2 != 0 {
+                    return Ok(());
+                }
                 self.lo
-            }
-            0x1a | 0x1b => {
-                let (q, r) = if op & 1 == 0 {
-                    let (x, y) = (x as i32, y as i32);
-                    if y == 0 {
-                        (if x < 0 { 1 } else { u32::MAX }, x as u32)
-                    } else {
-                        (x.wrapping_div(y) as u32, x.wrapping_rem(y) as u32)
-                    }
-                } else if let Some(q) = x.checked_div(y) {
-                    (q, x % y)
-                } else {
-                    (u32::MAX, x)
-                };
-                self.lo = sx(q);
-                self.hi = sx(r);
-                return Ok(());
             }
             0x20 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
             0x21 => sx(x.wrapping_add(y)),
@@ -211,6 +274,16 @@ impl Machine {
                 self.special(op, a, b, rd, pc, delay)?;
                 return Ok(false);
             }
+            1 if matches!(rt, 0x18 | 0x19) => {
+                // MTSAB / MTSAH set the byte offset consumed by QFSRV.
+                let offset = (a as u32) ^ op;
+                self.sa = if rt == 0x18 {
+                    offset & 15
+                } else {
+                    (offset & 7) << 1
+                };
+                return Ok(false);
+            }
             1 if rt & !0x13 == 0 => {
                 if rt & 16 != 0 {
                     self.write64(31, sx(pc4.wrapping_add(4)));
@@ -258,6 +331,14 @@ impl Machine {
                         target,
                     ),
                     0x42000038 | 0x42000039 => self.cop0.set_eie(op & 1 == 0),
+                    _ if rd == 25 && matches!(rs, 0 | 4) && matches!(op & 0x7ff, 1 | 3) => {
+                        let index = (op as usize >> 1) & 1;
+                        if rs == 0 {
+                            self.write64(rt, sx(self.cop0.counters[index]));
+                        } else {
+                            self.cop0.counters[index] = b as u32;
+                        }
+                    }
                     _ if rs == 0 && op & 0x7ff == 0 => self.write64(rt, sx(self.cop0.read(rd))),
                     _ if rs == 4 && op & 0x7ff == 0 => self.cop0.write(rd, b as u32),
                     _ => return Err(format!("unsupported COP0 instruction {op:#010x}")),
@@ -289,6 +370,21 @@ impl Machine {
                     (16, 5) => s.abs().to_bits(),
                     (16, 6) => s.to_bits(),
                     (16, 7) => (-s).to_bits(),
+                    (16, f @ (0x18..=0x1a | 0x1c..=0x1f)) => {
+                        let acc = f32::from_bits(self.fpu_acc);
+                        let value = match f {
+                            0x18 => s + t,
+                            0x19 => s - t,
+                            0x1a => s * t,
+                            0x1c | 0x1e => acc + s * t,
+                            _ => acc - s * t,
+                        };
+                        if !matches!(f, 0x1c | 0x1d) {
+                            self.fpu_acc = value.to_bits();
+                            return Ok(false);
+                        }
+                        value.to_bits()
+                    }
                     (16, 36) => s as i32 as u32,
                     (16, f @ (48 | 50 | 52 | 54)) => {
                         let cond = match f {
@@ -311,6 +407,24 @@ impl Machine {
                     4 => self.fpu[rd] = b as u32,
                     6 if rd == 31 => self.fcr31 = b as u32,
                     _ => return Err(format!("unsupported COP1 transfer {op:#010x}")),
+                }
+                return Ok(false);
+            }
+            0x12 if matches!(rs, 1 | 5) && op & 0x7fe == 0 => {
+                // QMFC2 / QMTC2 transfer a full vector.
+                if rs == 5 {
+                    self.vu0.write(rd, self.regs[rt]);
+                } else if rt != 0 {
+                    self.regs[rt] = self.vu0.read(rd);
+                }
+                return Ok(false);
+            }
+            0x12 if (rs == 2 && rd == 29 || matches!(rs, 2 | 6) && rd == 28) && op & 0x7fe == 0 => {
+                // FBRST reset/force-break strobes self-clear. VU1 is idle.
+                if rs == 2 {
+                    self.write64(rt, 0);
+                } else if b & 2 != 0 {
+                    self.vu0 = Default::default();
                 }
                 return Ok(false);
             }
@@ -369,6 +483,12 @@ impl Machine {
                         *lo = sx(sum as u32);
                         self.write64(rd, sx(sum as u32));
                     }
+                    0x08 | 0x09 | 0x28 | 0x29 => {
+                        let value = packed(op, self.regs[rs], self.regs[rt], self.sa)?;
+                        if rd != 0 {
+                            self.regs[rd] = value;
+                        }
+                    }
                     0x30 if (op >> 6) & 31 == 0 => {
                         // PMFHL.LW
                         if rd != 0 {
@@ -384,6 +504,12 @@ impl Machine {
                         let count =
                             |x: u32| u64::from((x ^ ((x as i32 >> 31) as u32)).leading_zeros() - 1);
                         self.write64(rd, count(a as u32) | (count((a >> 32) as u32) << 32));
+                    }
+                    0x18..=0x1b => {
+                        (self.hi1, self.lo1) = mul_div(op, a as u32, b as u32);
+                        if op & 2 == 0 {
+                            self.write64(rd, self.lo1);
+                        }
                     }
                     0x10 => self.write64(rd, self.hi1),
                     0x11 => self.hi1 = a,

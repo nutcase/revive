@@ -41,6 +41,8 @@ pub struct Machine {
     sa: u32,
     fpu: [u32; 32],
     fcr31: u32,
+    #[serde(skip)]
+    fpu_acc: u32,
     // Serialized separately so pre-VU0 snapshots remain readable.
     #[serde(skip)]
     vu0: vu0::Vu0,
@@ -124,6 +126,7 @@ impl Machine {
             sa: 0,
             fpu: [0; 32],
             fcr31: 0,
+            fpu_acc: 0,
             vu0: vu0::Vu0::default(),
             hi: 0,
             lo: 0,

@@ -27,6 +27,8 @@ const BD: u32 = 1 << 31;
 pub(super) struct Cop0 {
     regs: [u32; 32],
     tlb: Tlb,
+    #[serde(skip)]
+    pub counters: [u32; 2],
 }
 
 impl Cop0 {
@@ -48,6 +50,17 @@ impl Cop0 {
         } else {
             self.regs[RANDOM] - 1
         };
+        // Approximate cycle events with the interpreter clock. Other events
+        // remain at the explicitly programmed value.
+        let control = self.regs[25];
+        if control >> 31 != 0 {
+            for (i, counter) in self.counters.iter_mut().enumerate() {
+                let config = control >> (i * 10);
+                if config & 0x3e0 == 0x20 && config & 0x1e != 0 {
+                    *counter = counter.wrapping_add(1);
+                }
+            }
+        }
         self.regs[COUNT] = self.regs[COUNT].wrapping_add(1);
         if self.regs[COUNT] == self.regs[COMPARE] {
             self.regs[CAUSE] |= TIMER;

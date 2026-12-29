@@ -10,7 +10,8 @@ const LIMIT: u64 = 80 * 1024 * 1024;
 pub const CARD_LIMIT: u64 = 10 * 1024 * 1024;
 const CARD: &[u8; 8] = b"RVPS2MC1";
 const STATE_V1: &[u8; 8] = b"RVPS2ST1";
-const STATE: &[u8; 8] = b"RVPS2ST2";
+const STATE_V2: &[u8; 8] = b"RVPS2ST2";
+const STATE: &[u8; 8] = b"RVPS2ST3";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -34,13 +35,26 @@ impl Machine {
             .serialize_into(
                 &mut stream,
                 &(
-                    self,
-                    &self.vu0,
-                    &self.io.spr,
-                    &self.io.vif1,
-                    self.gs.busdir,
-                    self.gs.frame,
-                    self.iop.as_ref().map(|i| &i.drive.sub),
+                    (
+                        self,
+                        &self.vu0,
+                        &self.io.spr,
+                        &self.io.vif1,
+                        self.gs.busdir,
+                        self.gs.frame,
+                        self.iop.as_ref().map(|i| &i.drive.sub),
+                    ),
+                    self.fpu_acc,
+                    (&self.io.setup, &self.io.vif0),
+                    self.cop0.counters,
+                    self.vu0.random,
+                    self.vu0.acc,
+                    self.vu0.q,
+                    &self.gs.strip,
+                    self.gs.blend(),
+                    self.iop
+                        .as_ref()
+                        .map(|i| (&i.sound.spu, i.timer4, &i.sio2.pad, i.sio2.dma)),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -49,7 +63,9 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 40
-            || !(data.starts_with(STATE) || data.starts_with(STATE_V1))
+            || !(data.starts_with(STATE)
+                || data.starts_with(STATE_V2)
+                || data.starts_with(STATE_V1))
             || data[8..40] != Sha256::digest(&self.mem.rom)[..]
         {
             return Err("Incompatible PS2 state or BIOS".into());
@@ -67,6 +83,26 @@ impl Machine {
         let mut next: Self = if data.starts_with(STATE_V1) {
             codec.deserialize(&raw).map_err(|e| e.to_string())?
         } else {
+            // Version 3 extends the v2 body without changing any embedded
+            // layouts, so older snapshots restore with reset peripheral state.
+            let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
+                if data.starts_with(STATE_V2) {
+                    let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    (
+                        body,
+                        0,
+                        Default::default(),
+                        [0; 2],
+                        0,
+                        0,
+                        0,
+                        Vec::new(),
+                        [0; 2],
+                        None,
+                    )
+                } else {
+                    codec.deserialize(&raw).map_err(|e| e.to_string())?
+                };
             let (mut machine, vu0, spr, vif1, busdir, frame, sub): (
                 Self,
                 _,
@@ -75,8 +111,28 @@ impl Machine {
                 _,
                 _,
                 Option<_>,
-            ) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+            ) = body;
+            machine.fpu_acc = acc;
+            (machine.io.setup, machine.io.vif0) = setup;
+            machine.cop0.counters = counters;
             machine.vu0 = vu0;
+            machine.vu0.random = random;
+            machine.vu0.acc = vu_acc;
+            machine.vu0.q = q;
+            machine.gs.strip = strip;
+            machine.gs.set_blend(blend);
+            if data.starts_with(STATE) {
+                match (&mut machine.iop, devices) {
+                    (Some(iop), Some((spu, timer, pad, dma))) => {
+                        iop.sound.spu = spu;
+                        iop.timer4 = timer;
+                        iop.sio2.pad = pad;
+                        iop.sio2.dma = dma;
+                    }
+                    (None, None) => (),
+                    _ => return Err("Invalid IOP state".into()),
+                }
+            }
             machine.io.spr = spr;
             machine.io.vif1 = vif1;
             machine.gs.busdir = busdir;
@@ -92,6 +148,7 @@ impl Machine {
             || next.mem.iop_ram.len() != 0x200000
             || next.mem.scratch.len() != 0x4000
             || next.phase >= 8
+            || !next.io.setup.iter().enumerate().all(|(i, v)| v.valid(i))
             || !next.gs.valid()
             || !next.cop0.valid()
             || next.iop.is_some() != self.iop.is_some()

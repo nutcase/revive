@@ -684,6 +684,20 @@ Select an ISO in the file picker or run the release build directly.
 cargo run --release -- "roms/ps2/RetroRegen-0.1.10.iso"
 ```
 
+Extract compressed discs to ISO first. For discs that supply their own
+sound driver, rebuild the Revive firmware with the current patch. To keep
+older save states usable, leave the original BIOS in place and select the
+new build explicitly, for example with this filename.
+
+```sh
+REVIVE_PS2_BIOS="roms/ps2/OpenPS2BIOS-0.8-revive-v2.bin" \
+  cargo run --release -- "roms/ps2/game.iso"
+```
+
+Kingdom Hearts Final Mix (Japan) reaches the title menu and New Game
+settings with this build. Confirming the settings stops at VIF1 MSCAL.
+VU1 microprogram execution and gameplay remain unsupported.
+
 The Rust interpreter runs well below real time. Allow one to two minutes for
 RetroRegen 0.1.10 to reach PRESS START on an Apple M2. The title bar shows
 elapsed time and sectors read during startup. The GUI presents the GS
@@ -700,9 +714,9 @@ output at 4:3 and polls input between short batches of instructions.
 
 Use F2 or Tab to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
-Only one digital pad is emulated. Analog reports, pressure buttons and
-cheats are unavailable. The target is homebrew diagnostics. Commercial
-games and the full diagnostic suite are unverified.
+One pad accepts digital input. Games using the SIO2 interface can request
+analog and pressure reports. Stick axes stay centered and button pressure
+is either zero or full. Rumble and cheats are unavailable.
 
 - **Audio** streams 48 kHz stereo PCM to SDL. The slow interpreter can
   cause audible gaps. Use `--no-audio` to mute playback. SPU2 voices,

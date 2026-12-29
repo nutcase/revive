@@ -9,15 +9,17 @@
  void ob_loadcore_init(void) {
 --- a/src/iop/rpc.c
 +++ b/src/iop/rpc.c
-@@ -201,5 +201,9 @@
+@@ -201,5 +201,11 @@
  #endif
          if (path[0] == 'r' && path[1] == 'o' && path[2] == 'm' && path[3] == '0' && path[4] == ':') {
 -            id = ob_rom_name_from_path(path, &rom) ? KE_NOFILE :
 +            if (ob_equal(path, "rom0:SIO2MAN", 13) || ob_equal(path, "rom0:PADMAN", 12) ||
 +                ob_equal(path, "rom0:MCMAN", 11) || ob_equal(path, "rom0:MCSERV", 12) ||
-+                ob_equal(path, "rom0:LIBSD", 11))
++                ob_equal(path, "rom0:LIBSD", 11)) {
++                extern void ob_sd_register(void);
++                if (ob_equal(path, "rom0:LIBSD", 11)) ob_sd_register();
 +                id = ob_iop_module_ids(path + 5, &id, 1, 0) ? id : KE_NOFILE;
-+            else id = ob_rom_name_from_path(path, &rom) ? KE_NOFILE :
++            } else id = ob_rom_name_from_path(path, &rom) ? KE_NOFILE :
                  ob_iop_load_module(rom.data, rom.size, path, (const char *)in + 8 + 252,
                                     args_len, &modres);
 @@ -657,13 +661,24 @@
@@ -68,9 +70,8 @@
      }
 --- a/src/iop/libs.c
 +++ b/src/iop/libs.c
-@@ -249,3 +249,5 @@
+@@ -245,3 +245,4 @@
+ LIBRARY(sysclib, "sysclib", 1, 4, 44);
 +#include "sound.c"
- void ob_iop_libraries_init(void) {
-     unsigned i;
-+    sd_register();
-     for (i = 0; i < 4; ++i) {
+ LIBRARY(sysmem, "sysmem", 1, 2, 16);
+ LIBRARY(loadcore, "loadcore", 1, 3, 28);

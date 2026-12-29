@@ -636,3 +636,79 @@ fn vif1_direct_and_reverse_dma_read_back_drawn_pixels() {
     );
     assert_eq!(m.io.read(0x10009020).unwrap(), 0);
 }
+
+#[test]
+fn packed_lanes_saturate_wrap_and_shift_across_quadwords() {
+    let mut m = rom(&[
+        0x70221c28, // padduw r3,r1,r2
+        0x70222248, // psubb r4,r1,r2
+        0x04b80002, // mtsab r5,2
+        0x702236e8, // qfsrv r6,r1,r2
+        0x70223e88, // pextlb r7,r1,r2
+        0x70000c28, // padduw r1,r0,r0
+        13,
+    ]);
+    let a = 0xffff_ffff_0000_0000_ff00_ff00_0000_0000u128;
+    let b = 0x0000_0001_0000_0002_0101_0101_0000_0001u128;
+    m.regs[1] = a;
+    m.regs[2] = b;
+    m.regs[5] = 3;
+    m.run_until_break(7).unwrap();
+    assert_eq!(m.regs[1], 0);
+    assert_eq!(m.regs[3], 0xffff_ffff_0000_0002_ffff_ffff_0000_0001);
+    assert_eq!(m.regs[4] as u64, 0xfeff_feff_0000_00ff);
+    assert_eq!(m.regs[6], (a << 120) | (b >> 8));
+    assert_eq!(m.regs[7], 0xff01_0001_ff01_0001_0000_0000_0000_0001);
+}
+
+#[test]
+fn coprocessor_accumulators_and_pending_mask_survive_restore() {
+    let mut m = rom(&[0x4602081a, 0x460208dc, 13]); // MULA.S, MADD.S
+    m.fpu[1] = 2f32.to_bits();
+    m.fpu[2] = 3f32.to_bits();
+    m.step().unwrap();
+    m.io.vif_fifo(0x10005000, 0x20000000_04000009_02000001_03000002)
+        .unwrap();
+    m.vu0.write(6, u128::from(2f32.to_bits()));
+    m.vu0.write(5, u128::from(3f32.to_bits()));
+    m.vu0.execute(0x4bc531bc).unwrap(); // VMULAx.xyz
+    let saved = m.save_state().unwrap();
+    m.io.write(0x10003c10, 1).unwrap();
+    m.fpu_acc = 0;
+    m.vu0 = Default::default();
+    m.load_state(&saved).unwrap();
+    m.run_until_break(2).unwrap();
+    assert_eq!(m.fpu[3], 12f32.to_bits());
+    assert_eq!(m.vu0.acc as u32, 6f32.to_bits());
+    m.io.vif_fifo(0x10005000, 0xfedcba98).unwrap();
+    assert_eq!(m.io.read(0x10003c70).unwrap(), 0xfedcba98);
+    assert_eq!(m.io.read(0x10003c90).unwrap(), 9);
+    assert_eq!(m.io.read(0x10003ca0).unwrap(), 2);
+    assert_eq!(m.io.read(0x10003cb0).unwrap(), 1);
+    m.io.write(0x10003c10, 1).unwrap();
+    assert_eq!(m.io.read(0x10003c70).unwrap(), 0);
+    assert!(m.io.write(0x10008000, 0x109).is_err());
+}
+
+#[test]
+fn sound_ram_wraps_and_is_shared_across_dma_channels_and_restore() {
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    m.mem.iop_ram[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let sound = &mut m.iop.as_mut().unwrap().sound;
+    sound.write(0x1f9001a8, 15).unwrap();
+    sound.write(0x1f9001aa, 65534).unwrap();
+    sound.write(0x1f8010c4, 0x10002).unwrap();
+    sound.write(0x1f8010c8, 0x1000201).unwrap();
+    assert_eq!(sound.transfer_dma(&mut m.mem).unwrap(), 1);
+    assert_eq!(sound.read(0x1f9001aa), 2);
+    let saved = m.save_state().unwrap();
+    m.iop.as_mut().unwrap().sound = Default::default();
+    m.load_state(&saved).unwrap();
+    let sound = &mut m.iop.as_mut().unwrap().sound;
+    sound.write(0x1f801500, 16).unwrap();
+    sound.write(0x1f801504, 0x10001).unwrap();
+    sound.write(0x1f801508, 0x1000200).unwrap();
+    assert_eq!(sound.transfer_dma(&mut m.mem).unwrap(), 2);
+    assert_eq!(sound.transfer_dma(&mut m.mem).unwrap(), 0);
+    assert_eq!(&m.mem.iop_ram[16..20], &[5, 6, 7, 8]);
+}

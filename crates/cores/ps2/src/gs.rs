@@ -1,4 +1,4 @@
-//! GIF PATH3, PACKED A+D, REGLIST, IMAGE and a single RGB debug surface. No VRAM scanout.
+//! GIF PATH3, PACKED, REGLIST, IMAGE and a single RGB debug surface. No VRAM scanout.
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
@@ -11,6 +11,8 @@ pub(super) struct Graphics {
     pub busdir: bool,
     #[serde(skip)]
     pub frame: [u64; 2],
+    #[serde(skip)]
+    pub strip: Vec<Vertex>,
     #[serde(with = "crate::state::bytes")]
     pub pixels: Vec<u8>,
     pub field_ticks: u32,
@@ -29,6 +31,8 @@ pub(super) struct Graphics {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct GsState {
+    #[serde(skip)]
+    blend: [u64; 2],
     imr: u64,
     format: u8,
     registers: u64,
@@ -46,17 +50,77 @@ struct GsState {
     #[serde(with = "crate::state::bytes")]
     vram: Vec<u8>,
 }
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct Vertex {
+    x: i32,
+    y: i32,
+    uv: (i32, i32),
+    color: [u8; 4],
+}
+
 impl GsState {
-    // Linear host uploads. Indexed PSMT8 with PSMCT32 CSM1 palette.
+    fn shade(&self, dst: &mut [u8], color: [u8; 4], u: i32, v: i32) {
+        let tex = if self.prim & 16 != 0 {
+            self.sample(u, v)
+        } else {
+            [128; 4]
+        };
+        let alpha = if self.prim & 0x40 != 0 {
+            (tex[3] as i32 * color[3] as i32 / 128).min(255)
+        } else {
+            128
+        };
+        for c in 0..3 {
+            let src = (tex[c] as i32 * color[c] as i32 / 128).min(255);
+            let old = dst[c] as i32;
+            let blend = self.blend[((self.prim >> 9) & 1) as usize];
+            dst[c] = if self.prim & 0x40 == 0 {
+                src as u8
+            } else if blend == 0x48 {
+                (old + ((src * alpha) >> 7)).min(255) as u8
+            } else {
+                (old + (((src - old) * alpha) >> 7)).clamp(0, 255) as u8
+            };
+        }
+    }
+    // Linear RGB and indexed 4/8-bit textures with CSM1 palettes.
     fn sample(&self, u: i32, v: i32) -> [u8; 4] {
         let tex = self.tex0;
         let base = (tex & 0x3fff) as usize * 256;
-        let stride = ((tex >> 14) & 63) as usize * 64;
+        let stride = (((tex >> 14) & 63) as usize * 64).max(1 << ((tex >> 26) & 15).min(6));
         let u = (u as usize) & ((1 << ((tex >> 26) & 15)) - 1);
         let v = (v as usize) & ((1 << ((tex >> 30) & 15)) - 1);
-        let index = self.vram.get(base + v * stride + u).copied().unwrap_or(0) as usize;
-        // CSM1 exchanges bits 3 and 4 of the palette address.
-        let entry = (index & !24) | ((index & 8) << 1) | ((index & 16) >> 1);
+        if matches!((tex >> 20) & 63, 0 | 1) {
+            let offset = base + 4 * (v * stride + u);
+            let mut color: [u8; 4] = self
+                .vram
+                .get(offset..offset + 4)
+                .map_or([0; 4], |p| p.try_into().unwrap());
+            if tex & (1 << 20) != 0 || tex & (1 << 34) == 0 {
+                color[3] = 128;
+            }
+            return color;
+        }
+        let pos = v * stride + u;
+        let index = match (tex >> 20) & 63 {
+            0x14 | 0x24 | 0x2c => {
+                let (offset, shift) = match (tex >> 20) & 63 {
+                    0x14 => (pos / 2, (pos & 1) * 4),
+                    0x24 => (pos * 4 + 3, 0),
+                    _ => (pos * 4 + 3, 4),
+                };
+                let pixel = self.vram.get(base + offset).copied().unwrap_or(0);
+                (((tex >> 56) & 15) as usize) * 16 + (((pixel >> shift) & 15) as usize)
+            }
+            _ => self.vram.get(base + pos).copied().unwrap_or(0) as usize,
+        };
+        // Approximate the CSM1 palette cache. An 8-bit load swaps entry
+        // bits 3 and 4, including when CLD=0 reuses it for a 4-bit texture.
+        let entry = if (tex >> 20) & 63 == 0x13 || (tex >> 61) == 0 {
+            (index & !24) | ((index & 8) << 1) | ((index & 16) >> 1)
+        } else {
+            index
+        };
         let offset = ((tex >> 37) & 0x3fff) as usize * 256 + 4 * entry;
         self.vram
             .get(offset..offset + 4)
@@ -64,8 +128,21 @@ impl GsState {
     }
 }
 impl Graphics {
+    pub fn blend(&self) -> [u64; 2] {
+        self.state.blend
+    }
+    pub fn set_blend(&mut self, value: [u64; 2]) {
+        self.state.blend = value;
+    }
     pub fn valid(&self) -> bool {
-        (1..=2048).contains(&self.width)
+        self.strip.len() <= 2
+            && self.strip.iter().all(|v| {
+                (-65535..=65535).contains(&v.x)
+                    && (-65535..=65535).contains(&v.y)
+                    && (0..16384).contains(&v.uv.0)
+                    && (0..16384).contains(&v.uv.1)
+            })
+            && (1..=2048).contains(&self.width)
             && self.pixels.len().is_multiple_of(self.width * 3)
             && (1..=2048).contains(&(self.pixels.len() / self.width / 3))
             && self.field_ticks < FIELD_TICKS
@@ -82,6 +159,7 @@ impl Graphics {
             state: GsState::default(),
             busdir: false,
             frame: [0; 2],
+            strip: Vec::new(),
             pixels: vec![0; WIDTH * HEIGHT * 3],
             field_ticks: 0,
             csr: 0,
@@ -163,6 +241,19 @@ impl Graphics {
             return Err("excess GS readback".into());
         }
         let mut word = [0; 16];
+        if (st.upload >> 24) & 63 == 1 {
+            for byte in &mut word {
+                if st.cursor >= st.end {
+                    break;
+                }
+                *byte = st.vram[st.cursor];
+                st.cursor += 1;
+                if st.cursor & 3 == 3 && st.cursor < st.end {
+                    st.cursor += 1;
+                }
+            }
+            return Ok(word);
+        }
         word[..n].copy_from_slice(&st.vram[st.cursor..st.cursor + n]);
         st.cursor += n;
         Ok(word)
@@ -180,7 +271,7 @@ impl Graphics {
             self.state.index = 0;
             self.state.registers = (word >> 64) as u64;
             match self.state.format {
-                0 if regs == 1 && self.state.registers & 15 == 14 => {
+                0 => {
                     if word & (1 << 46) != 0 {
                         self.prim(((word >> 47) & 0x7ff) as u64)?;
                     }
@@ -212,17 +303,77 @@ impl Graphics {
             }
             2 => {
                 let st = &mut self.state;
-                let n = (st.end - st.cursor).min(16);
+                let format = (st.upload >> 56) & 63;
+                let packed = matches!(format, 0x24 | 0x2c);
+                let n = (st.end - st.cursor).min(if packed { 128 } else { 16 });
                 if n == 0 {
                     return Err("excess GS image data".into());
                 }
-                st.vram[st.cursor..st.cursor + n].copy_from_slice(&word.to_le_bytes()[..n]);
+                if format == 1 {
+                    // PSMCT24 consumes RGB triples across qword boundaries, but
+                    // the upper byte belongs to the independent high textures.
+                    for byte in word.to_le_bytes() {
+                        if st.cursor == st.end {
+                            break;
+                        }
+                        st.vram[st.cursor] = byte;
+                        st.cursor += 1;
+                        if st.cursor & 3 == 3 && st.cursor < st.end {
+                            st.cursor += 1;
+                        }
+                    }
+                    self.remaining -= 1;
+                    return Ok(());
+                }
+                if packed {
+                    // PSMT4HL / PSMT4HH target one nibble of the alpha byte.
+                    let shift = if format == 0x24 { 0 } else { 4 };
+                    for (i, pixel) in st.vram[st.cursor..st.cursor + n]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let nibble = ((word >> (i * 4)) as u8) & 15;
+                        pixel[3] = (pixel[3] & !(15 << shift)) | (nibble << shift);
+                    }
+                } else {
+                    st.vram[st.cursor..st.cursor + n].copy_from_slice(&word.to_le_bytes()[..n]);
+                }
                 st.cursor += n;
                 self.remaining -= 1;
             }
             _ => {
-                self.remaining -= 1;
-                self.register((word >> 64) as u8, word as u64)?;
+                let reg = (self.state.registers >> (self.state.index * 4)) as u8 & 15;
+                match reg {
+                    0 => self.prim(word as u64 & 0x7ff)?,
+                    1 => self.register(
+                        1,
+                        (0..4).fold(0, |v, i| v | (((word >> (32 * i)) as u64 & 255) << (8 * i))),
+                    )?,
+                    3 => {
+                        self.register(3, word as u64 & 0x3fff | ((word >> 16) as u64 & 0x3fff0000))?
+                    }
+                    4 | 5 | 12 | 13 => {
+                        let xyz = word as u64 & 65535 | ((word >> 16) as u64 & 0xffff0000);
+                        self.register(
+                            if reg >= 12 || word & (1 << 111) != 0 {
+                                13
+                            } else {
+                                5
+                            },
+                            xyz,
+                        )?;
+                    }
+                    14 => self.register((word >> 64) as u8, word as u64)?,
+                    15 => (),
+                    _ => return Err(format!("unsupported PACKED register {reg:x}")),
+                }
+                self.state.index += 1;
+                if self.state.index == self.state.count {
+                    self.state.index = 0;
+                    self.remaining -= 1;
+                }
             }
         }
         Ok(())
@@ -235,14 +386,20 @@ impl Graphics {
                 self.state.alpha = (data >> 24) as u8;
             }
             3 => self.state.uv = ((data & 0x3fff) as i32, ((data >> 16) & 0x3fff) as i32),
-            6 if (data >> 20) & 63 == 0x13 && (data >> 51) & 31 == 0 && (data >> 35) & 3 == 0 => {
+            6 if matches!((data >> 20) & 63, 0 | 1)
+                || matches!((data >> 20) & 63, 0x13 | 0x14 | 0x24 | 0x2c)
+                    && (data >> 51) & 15 <= 1 =>
+            {
                 self.state.tex0 = data
             }
-            5 if self.sprite => {
+            4 | 5 | 12 | 13 if self.state.prim & 7 == 4 => self.vertex(data, reg < 12),
+            4 | 5 | 12 | 13 if self.sprite => {
                 let x = (data as u16 as i32) - self.offset.0;
                 let y = ((data >> 16) as u16 as i32) - self.offset.1;
                 if let Some((x0, y0)) = self.first.take() {
-                    self.rectangle(x0, y0, x, y);
+                    if reg < 12 {
+                        self.rectangle(x0, y0, x, y);
+                    }
                 } else {
                     self.state.uv0 = self.state.uv;
                     self.first = Some((x, y));
@@ -250,14 +407,30 @@ impl Graphics {
             }
             0x18 => self.offset = (data as u16 as i32, (data >> 32) as u16 as i32),
             0x40 => self.scissor = std::array::from_fn(|i| ((data >> (16 * i)) & 0x7ff) as i32),
+            0x16 => {
+                let mask = (63 << 20) | (0x7ffffffu64 << 37);
+                self.state.tex0 = (self.state.tex0 & !mask) | (data & mask);
+            }
             // The debug surface approximates one target. Context 2 setup,
-            // dithering and filter settings do not affect it.
-            0x19 | 0x41 | 0x44 | 0x46 | 0x3b | 0x3f | 8 | 9 | 0x14 | 0x15 => (),
-            0x49 if data == 0 => (),
-            0x42 | 0x43 if matches!(data, 1 | 0x44) => (),
-            0x4c | 0x4d if (data >> 24) <= 1 => self.frame[(reg & 1) as usize] = data,
-            0x4e | 0x4f if data >> 32 == 1 => (),
-            0x47 | 0x48 if data & 1 == 0 && matches!(data >> 16, 0 | 3) => (),
+            // depth, dithering and filter settings do not affect it.
+            7
+            | 0x17
+            | 0x34..=0x37
+            | 0x19
+            | 0x41
+            | 0x44
+            | 0x46
+            | 0x3b
+            | 0x3f
+            | 8
+            | 9
+            | 0x14
+            | 0x15 => (),
+            0x22 | 0x45 | 0x49..=0x4b if data == 0 => (),
+            0x42 | 0x43 => self.state.blend[(reg & 1) as usize] = data,
+            0x4c | 0x4d if (data >> 24) & 63 <= 1 => self.frame[(reg & 1) as usize] = data,
+            0x4e | 0x4f if data >> 32 <= 1 && matches!((data >> 24) & 15, 0 | 1 | 2 | 10) => (),
+            0x47 | 0x48 if data >> 19 == 0 => (),
             0x50 => self.state.upload = data,
             0x51 if data == 0 => (),
             0x52 => self.state.extent = data,
@@ -287,12 +460,26 @@ impl Graphics {
                 };
                 let size = match (buffer >> 24) & 63 {
                     0 => 4,
+                    0x24 | 0x2c if data == 0 => 4,
+                    0x14 => 0,
                     0x13 => 1,
-                    _ => return Err("unsupported GS upload format".into()),
+                    2 | 10 => 2,
+                    1 => 4,
+                    format => {
+                        return Err(format!(
+                            "unsupported GS transfer {data} format {format:#x}, buffer {buffer:#x}, extent {:#x}",
+                            st.extent
+                        ));
+                    }
                 };
                 st.cursor = (buffer & 0x3fff) as usize * 256;
+                let pixels = (st.extent as usize & 4095) * ((st.extent >> 32) as usize & 4095);
                 st.end = st.cursor
-                    + size * (st.extent as usize & 4095) * ((st.extent >> 32) as usize & 4095);
+                    + if size == 0 {
+                        pixels.div_ceil(2)
+                    } else {
+                        size * pixels
+                    };
                 if st.end > 4 * 1024 * 1024 {
                     return Err("GS upload exceeds VRAM".into());
                 }
@@ -309,18 +496,103 @@ impl Graphics {
     }
 
     fn prim(&mut self, value: u64) -> Result<(), String> {
-        if !matches!(value & !0x40, 6 | 0x116) {
+        if !matches!(value & !0x248, 0 | 6 | 0x116 | 4 | 0x114) {
             return Err(format!("unsupported GS PRIM {value:#x}"));
         }
+        self.strip.clear();
         self.state.prim = value;
-        self.sprite = true;
+        self.sprite = value & 7 == 6;
         self.first = None;
         Ok(())
     }
 
+    fn vertex(&mut self, data: u64, kick: bool) {
+        let vertex = Vertex {
+            x: data as u16 as i32 - self.offset.0,
+            y: (data >> 16) as u16 as i32 - self.offset.1,
+            uv: self.state.uv,
+            color: [
+                self.color[0],
+                self.color[1],
+                self.color[2],
+                self.state.alpha,
+            ],
+        };
+        if self.strip.len() == 2 {
+            let a = self.strip[0];
+            let b = self.strip[1];
+            if kick {
+                self.triangle(a, b, vertex);
+            }
+            self.strip.remove(0);
+        }
+        self.strip.push(vertex);
+    }
+
+    // Fixed-point edge tests with a top-left fill rule. The debug surface
+    // has no Z buffer. FST uses affine interpolation of 12.4 UV coordinates.
+    fn triangle(&mut self, a: Vertex, mut b: Vertex, mut c: Vertex) {
+        let edge = |a: Vertex, b: Vertex, x: i32, y: i32| {
+            i64::from(b.x - a.x) * i64::from(y - a.y) - i64::from(b.y - a.y) * i64::from(x - a.x)
+        };
+        if (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) & 0xffffff == 0xffffff {
+            return;
+        }
+        let last = c.color;
+        let mut area = edge(a, b, c.x, c.y);
+        if area == 0 {
+            return;
+        }
+        if area < 0 {
+            std::mem::swap(&mut b, &mut c);
+            area = -area;
+        }
+        let inclusive = |p: Vertex, q: Vertex| q.y < p.y || (p.y == q.y && q.x > p.x);
+        let [left, right, top, bottom] = self.scissor;
+        let x0 = (a.x.min(b.x).min(c.x) >> 4).max(left);
+        let x1 = (a.x.max(b.x).max(c.x) >> 4)
+            .min(right)
+            .min(self.width as i32 - 1);
+        let y0 = (a.y.min(b.y).min(c.y) >> 4).max(top);
+        let y1 = (a.y.max(b.y).max(c.y) >> 4)
+            .min(bottom)
+            .min((self.pixels.len() / 3 / self.width) as i32 - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let px = x * 16 + 8;
+                let py = y * 16 + 8;
+                let w0 = edge(b, c, px, py);
+                let w1 = edge(c, a, px, py);
+                let w2 = edge(a, b, px, py);
+                if w0 < i64::from(!inclusive(b, c))
+                    || w1 < i64::from(!inclusive(c, a))
+                    || w2 < i64::from(!inclusive(a, b))
+                {
+                    continue;
+                }
+                let interp = |s: i32, t: i32, u: i32| {
+                    ((w0 * s as i64 + w1 * t as i64 + w2 * u as i64) / area) as i32
+                };
+                let color = if self.state.prim & 8 == 0 {
+                    last
+                } else {
+                    std::array::from_fn(|i| {
+                        interp(a.color[i] as i32, b.color[i] as i32, c.color[i] as i32) as u8
+                    })
+                };
+                let u = interp(a.uv.0, b.uv.0, c.uv.0) >> 4;
+                let v = interp(a.uv.1, b.uv.1, c.uv.1) >> 4;
+                let pos = 3 * (y as usize * self.width + x as usize);
+                self.state
+                    .shade(&mut self.pixels[pos..pos + 3], color, u, v);
+                self.dirty = true;
+            }
+        }
+    }
+
     fn rectangle(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         // 12.4 fixed point. Exclude the right/bottom edges; SCISSOR is inclusive.
-        let ceil = |v: i32| (v + 15) >> 4;
+        let ceil = |v: i32| (v + 7) >> 4;
         let [left, right, top, bottom] = self.scissor;
         let x0_px = ceil(x0.min(x1)).max(left);
         let x1_px = ceil(x0.max(x1)).min(right + 1).min(self.width as i32);
@@ -337,7 +609,10 @@ impl Graphics {
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;
             let pixels = self.pixels[range].as_chunks_mut::<3>().0;
             if self.state.prim & 0x10 == 0 {
-                pixels.fill(self.color);
+                let mask = (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) as u32;
+                if mask & 0xffffff == 0 {
+                    pixels.fill(self.color);
+                }
                 // Mirror flat sprites to the active FRAME buffer for local
                 // copies and reverse VIF1 transfers. GS memory is linear here.
                 let frame = self.frame[((self.state.prim >> 9) & 1) as usize];
@@ -353,13 +628,20 @@ impl Graphics {
                         }
                         let [r, g, b] = self.color;
                         for pixel in st.vram[start..end].as_chunks_mut::<4>().0 {
-                            pixel[..3].copy_from_slice(&[r, g, b]);
-                            if frame >> 24 == 0 {
-                                pixel[3] = st.alpha;
-                            }
+                            let keep = if frame & (1 << 24) != 0 {
+                                mask | 0xff000000
+                            } else {
+                                mask
+                            };
+                            let rgba = u32::from_le_bytes([r, g, b, st.alpha]);
+                            *pixel = ((u32::from_le_bytes(*pixel) & keep) | (rgba & !keep))
+                                .to_le_bytes();
                         }
                     }
                 }
+                continue;
+            }
+            if (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) & 0xffffff == 0xffffff {
                 continue;
             }
             let st = &self.state;
@@ -369,17 +651,12 @@ impl Graphics {
             let v = interp(y, y0, y1, st.uv0.1, st.uv.1);
             for (x, dst) in (x0_px..x1_px).zip(pixels) {
                 let u = interp(x, x0, x1, st.uv0.0, st.uv.0);
-                let tex = st.sample(u, v);
-                let alpha = if st.prim & 0x40 != 0 {
-                    (tex[3] as i32 * st.alpha as i32 / 128).min(255)
-                } else {
-                    128
-                };
-                for c in 0..3 {
-                    let src = (tex[c] as i32 * self.color[c] as i32 / 128).min(255);
-                    let old = dst[c] as i32;
-                    dst[c] = (old + (((src - old) * alpha) >> 7)).clamp(0, 255) as u8;
-                }
+                st.shade(
+                    dst,
+                    [self.color[0], self.color[1], self.color[2], st.alpha],
+                    u,
+                    v,
+                );
             }
         }
     }
@@ -396,6 +673,70 @@ impl Graphics {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rgb24_crosses_qwords_preserving_high_texture_nibbles() {
+        let mut gs = Graphics::new();
+        let mut upload = |format: u64, data: &[u8]| {
+            gs.register(0x50, format << 56).unwrap();
+            gs.register(0x52, (1 << 32) | 16).unwrap();
+            gs.register(0x53, 0).unwrap();
+            gs.push((2u128 << 58) | data.len().div_ceil(16) as u128)
+                .unwrap();
+            for chunk in data.chunks(16) {
+                let mut q = [0; 16];
+                q[..chunk.len()].copy_from_slice(chunk);
+                gs.push(u128::from_le_bytes(q)).unwrap();
+            }
+        };
+        upload(0x24, &[0x21; 8]);
+        upload(0x2c, &[0x43; 8]);
+        upload(1, &(0..48).collect::<Vec<u8>>());
+        assert_eq!(
+            &gs.state.vram[20..28],
+            &[15, 16, 17, 0x42, 18, 19, 20, 0x31]
+        );
+        assert_eq!(gs.state.cursor, 64);
+        gs.register(0x50, 1 << 24).unwrap();
+        gs.register(0x53, 1).unwrap();
+        for i in 0..3u8 {
+            assert_eq!(
+                gs.read_image().unwrap(),
+                std::array::from_fn(|j| i * 16 + j as u8)
+            );
+        }
+        assert!(gs.read_image().is_err());
+    }
+
+    #[test]
+    fn high_nibble_texture_reuses_banked_csm1_palette() {
+        let mut gs = Graphics::new();
+        gs.state.vram = vec![0; 512];
+        gs.state.vram[3] = 0x81;
+        gs.state.vram[256 + 16 * 4..256 + 17 * 4].fill(123);
+        gs.register(6, (1 << 37) | (1 << 14) | (0x13 << 20) | (1 << 61))
+            .unwrap();
+        gs.register(0x16, (1 << 37) | (0x2c << 20)).unwrap();
+        assert_eq!(gs.state.sample(0, 0), [123; 4]);
+        gs.register(0x16, (1 << 37) | (1 << 56) | (0x24 << 20))
+            .unwrap();
+        gs.state.vram[256 + 9 * 4..256 + 10 * 4].fill(91);
+        assert_eq!(gs.state.sample(0, 0), [91; 4]);
+    }
+
+    #[test]
+    fn packed_strip_shares_edge_without_double_blending() {
+        let mut gs = Graphics::new();
+        gs.register(0x42, 0x48).unwrap();
+        gs.push((0x51 << 64) | (2 << 60) | (0x44 << 47) | (1 << 46) | 4)
+            .unwrap();
+        for (x, y) in [(0u128, 0u128), (32, 0), (0, 32), (32, 32)] {
+            gs.push((64 << 96) | 128).unwrap();
+            gs.push(x | (y << 32)).unwrap();
+        }
+        gs.finish().unwrap();
+        assert_eq!(&gs.pixels[..9], &[64, 0, 0, 64, 0, 0, 0, 0, 0]);
+        assert_eq!(&gs.pixels[WIDTH * 3..WIDTH * 3 + 6], &[64, 0, 0, 64, 0, 0]);
+    }
     #[test]
     fn image_upload_and_reglist_draw_indexed_sprite_with_alpha() {
         let mut gs = Graphics::new();
