@@ -128,6 +128,29 @@ fn executes_eor_dn_to_ea_for_register_and_memory_destinations() {
 }
 
 #[test]
+fn register_bcd_updates_decimal_counters_without_changing_the_source() {
+    let mut rom = vec![0u8; 0x400];
+    rom[4..8].copy_from_slice(&0x100u32.to_be_bytes());
+    rom[0x100..0x102].copy_from_slice(&0xC101u16.to_be_bytes()); // ABCD D1,D0
+    rom[0x102..0x104].copy_from_slice(&0x8501u16.to_be_bytes()); // SBCD D1,D2
+    let mut memory = MemoryMap::new(Cartridge::from_bytes(rom).unwrap());
+    let mut cpu = M68k::new();
+    cpu.reset(&mut memory);
+    cpu.d_regs[0] = 0x1234_5659;
+    cpu.d_regs[1] = 1;
+    cpu.d_regs[2] = 0x1234_5600;
+    cpu.sr = (cpu.sr | CCR_Z) & !CCR_X;
+
+    assert_eq!(cpu.step(&mut memory), 6);
+    assert_eq!(cpu.d_regs[0], 0x1234_5660);
+    assert_eq!(cpu.sr() & (CCR_X | CCR_C | CCR_Z), 0);
+    assert_eq!(cpu.step(&mut memory), 6);
+    assert_eq!(cpu.d_regs[2], 0x1234_5699);
+    assert_eq!(cpu.sr() & (CCR_X | CCR_C | CCR_Z), CCR_X | CCR_C);
+    assert_eq!(cpu.d_regs[1], 1);
+}
+
+#[test]
 fn abcd_memory_mode_updates_xc_and_preserves_zero_until_nonzero_result() {
     let mut rom = vec![0u8; 0x400];
     rom[0x0..0x4].copy_from_slice(&0x00FF_1000u32.to_be_bytes());

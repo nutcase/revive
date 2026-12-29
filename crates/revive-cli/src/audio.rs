@@ -1,11 +1,15 @@
 use std::error::Error;
-use std::io;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use revive_core::CoreInstance;
-use sdl3::audio::{AudioFormat, AudioSpec, AudioStreamOwner};
+use sdl3::audio::{AudioDevice, AudioDeviceID, AudioFormat, AudioSpec, AudioStreamOwner};
+use sdl3::sys::audio::{SDL_OpenAudioDevice, SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK};
 
-pub(crate) struct AudioOutput {
+struct AudioOutput {
     stream: AudioStreamOwner,
+    // The bound device must outlive the stream.
+    _device: AudioDevice,
     source: revive_core::AudioSpec,
     playing: bool,
     underruns: usize,
@@ -21,69 +25,179 @@ fn queued_bytes_for_ms(source: revive_core::AudioSpec, ms: usize) -> usize {
     source.sample_rate_hz as usize * source.channels as usize * size_of::<i16>() * ms / 1000
 }
 
-impl AudioOutput {
-    pub(crate) fn clear(&mut self) {
-        let _ = self.stream.pause();
-        let _ = self.stream.clear();
-        self.playing = false;
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+enum PlaybackState {
+    Disabled,
+    Waiting(Instant),
+    Opening(AudioStartup),
+    Ready(AudioOutput),
+}
+
+pub(crate) struct AudioPlayback {
+    state: PlaybackState,
+    scratch: Vec<i16>,
+}
+
+impl AudioPlayback {
+    pub(crate) fn new(core: &mut CoreInstance, enabled: bool) -> Self {
+        let state = if enabled {
+            core.configure_audio_output(core.audio_spec().sample_rate_hz);
+            PlaybackState::Waiting(Instant::now())
+        } else {
+            PlaybackState::Disabled
+        };
+        Self {
+            state,
+            scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn update(&mut self, sdl: &sdl3::Sdl, core: &mut CoreInstance, paused: bool) {
+        if !paused {
+            // Discard unavailable frames rather than queuing stale audio for recovery.
+            core.drain_audio_i16(&mut self.scratch);
+        }
+        if let Err(err) = self.try_update(sdl, core.audio_spec(), paused) {
+            eprintln!(
+                "warning: audio unavailable ({err}), continuing silently. Retrying default output in {}s",
+                RETRY_DELAY.as_secs()
+            );
+            self.state = PlaybackState::Waiting(Instant::now() + RETRY_DELAY);
+        }
+        self.scratch.clear();
+    }
+
+    fn try_update(
+        &mut self,
+        sdl: &sdl3::Sdl,
+        source: revive_core::AudioSpec,
+        paused: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        match &mut self.state {
+            PlaybackState::Waiting(retry_at) if Instant::now() >= *retry_at => {
+                self.state = PlaybackState::Opening(AudioStartup::start(sdl, source)?);
+            }
+            PlaybackState::Opening(startup) if startup.is_finished() => {
+                self.state = PlaybackState::Ready(startup.finish()?);
+            }
+            _ => {}
+        }
+        if let PlaybackState::Ready(output) = &mut self.state {
+            if paused {
+                output.clear()?;
+            } else {
+                output.feed(&self.scratch)?;
+            }
+        }
+        Ok(())
     }
 }
 
-pub(crate) fn open_audio_output(
-    sdl: &sdl3::Sdl,
-    core: &mut CoreInstance,
-) -> Result<AudioOutput, Box<dyn Error>> {
-    let audio = sdl.audio().map_err(sdl_error)?;
-    let source = core.audio_spec();
-    let desired = AudioSpec {
+// Opening a disconnected display's audio device can block in CoreAudio for
+// several seconds. Keep pumping events and draining PCM while SDL opens it.
+struct AudioStartup {
+    audio: sdl3::AudioSubsystem,
+    source: revive_core::AudioSpec,
+    worker: Option<JoinHandle<Result<AudioDeviceID, sdl3::Error>>>,
+}
+
+fn playback_spec(source: revive_core::AudioSpec) -> AudioSpec {
+    AudioSpec {
         freq: Some(source.sample_rate_hz as i32),
         channels: Some(source.channels as i32),
         format: Some(AudioFormat::s16_sys()),
-    };
-    let device = audio
-        .open_playback_device(&desired)
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    let stream = device
-        .open_device_stream(Some(&desired))
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    // The stream was opened for the core's native PCM. SDL alone converts
-    // it to the device format. Feeding device-rate PCM here resamples twice.
-    core.configure_audio_output(source.sample_rate_hz);
-    // N64 delivers audio in DMA bursts, not one fixed block per video frame.
-    // Start paused so the first callback cannot consume an empty stream.
-    stream
-        .pause()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-    println!(
-        "Audio source: {} Hz, {} ch",
-        source.sample_rate_hz, source.channels
-    );
-
-    Ok(AudioOutput {
-        stream,
-        source,
-        playing: false,
-        underruns: 0,
-        source_gaps: 0,
-        overflows: 0,
-        refill_ms: 50,
-        debug: std::env::var_os("REVIVE_AUDIO_DEBUG").is_some(),
-    })
+    }
 }
 
-pub(crate) fn feed_audio(
-    output: &mut AudioOutput,
-    core: &mut CoreInstance,
-    scratch: &mut Vec<i16>,
-) {
-    core.drain_audio_i16(scratch);
-    output.feed(scratch);
-    scratch.clear();
+fn open_default_device(spec: AudioSpec) -> Result<AudioDeviceID, sdl3::Error> {
+    // SAFETY: SDL_OpenAudioDevice is thread-safe. The spec lives through the
+    // call and AudioStartup joins the worker before releasing the subsystem.
+    // Only the device ID crosses threads, never SDL's main-thread RAII types.
+    let opened = unsafe { SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec.into()) };
+    if opened.0 == 0 {
+        Err(sdl3::get_error())
+    } else {
+        Ok(AudioDeviceID::Device(opened))
+    }
+}
+
+impl AudioStartup {
+    fn start(sdl: &sdl3::Sdl, source: revive_core::AudioSpec) -> Result<Self, Box<dyn Error>> {
+        let audio = sdl.audio()?;
+        let worker = std::thread::Builder::new()
+            .name("audio-open".into())
+            .spawn(move || open_default_device(playback_spec(source)))?;
+        Ok(Self {
+            audio,
+            source,
+            worker: Some(worker),
+        })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn join(&mut self) -> Result<AudioDevice, Box<dyn Error>> {
+        let id = self
+            .worker
+            .take()
+            .ok_or("audio device worker already joined")?
+            .join()
+            .map_err(|_| "audio device worker panicked")??;
+        Ok(AudioDevice::new(id, self.audio.clone()))
+    }
+
+    fn finish(&mut self) -> Result<AudioOutput, Box<dyn Error>> {
+        let device = self.join()?;
+        let source = self.source;
+        // Bind the stream to the device we already opened. SDL converts from
+        // the core's native PCM to the playback device's format.
+        let stream = self
+            .audio
+            .new_playback_stream(&playback_spec(source), None)?;
+        device.bind_stream(&stream)?;
+        stream.pause()?;
+        println!(
+            "Audio source: {} Hz, {} ch, output: {}",
+            source.sample_rate_hz,
+            source.channels,
+            device.name().unwrap_or_default()
+        );
+        Ok(AudioOutput {
+            stream,
+            _device: device,
+            source,
+            playing: false,
+            underruns: 0,
+            source_gaps: 0,
+            overflows: 0,
+            refill_ms: 50,
+            debug: std::env::var_os("REVIVE_AUDIO_DEBUG").is_some(),
+        })
+    }
+}
+
+impl Drop for AudioStartup {
+    fn drop(&mut self) {
+        // An early quit must close a late device before SDL shuts down.
+        if self.worker.is_some() {
+            let _ = self.join();
+        }
+    }
 }
 
 impl AudioOutput {
-    fn feed(&mut self, samples: &[i16]) {
-        let queued = self.stream.queued_bytes().unwrap_or(0) as usize;
+    fn clear(&mut self) -> Result<(), sdl3::Error> {
+        self.stream.pause()?;
+        self.stream.clear()?;
+        self.playing = false;
+        Ok(())
+    }
+
+    fn feed(&mut self, samples: &[i16]) -> Result<(), sdl3::Error> {
+        let queued = self.stream.queued_bytes()? as usize;
         if self.playing && queued == 0 {
             if samples.is_empty() {
                 // Games can stop the AI DMA entirely during scene transitions.
@@ -99,7 +213,7 @@ impl AudioOutput {
                 }
             }
             // Preserve the stream's resampler history across an empty queue.
-            let _ = self.stream.pause();
+            self.stream.pause()?;
             self.playing = false;
         } else if queued > queued_bytes_for_ms(self.source, 250) {
             self.overflows += 1;
@@ -110,37 +224,28 @@ impl AudioOutput {
                 );
             }
             // Recover from a stalled device without leaving seconds of stale audio.
-            self.clear();
+            self.clear()?;
         }
         if !samples.is_empty() {
-            if let Err(err) = self.stream.put_data_i16(samples) {
-                eprintln!("Audio queue failed: {err}");
-                return;
-            }
+            self.stream.put_data_i16(samples)?;
         }
         // Start with 50 ms for DMA bursts; increase to at most 100 ms after
         // scheduling stalls. Refill after pause/underrun instead of repeatedly
         // playing tiny fragments.
         if !self.playing
-            && self.stream.queued_bytes().unwrap_or(0) as usize
+            && self.stream.queued_bytes()? as usize
                 >= queued_bytes_for_ms(self.source, self.refill_ms)
         {
-            match self.stream.resume() {
-                Ok(()) => self.playing = true,
-                Err(err) => eprintln!("Audio resume failed: {err}"),
-            }
+            self.stream.resume()?;
+            self.playing = true;
         }
+        Ok(())
     }
-}
-
-fn sdl_error(message: sdl3::Error) -> io::Error {
-    io::Error::other(message.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn queue_limits_count_source_pcm_bytes() {
@@ -158,6 +263,87 @@ mod tests {
     }
 
     #[test]
+    fn megadrive_keeps_running_until_default_audio_recovers() {
+        // SDL initialization is process-global and thread-affine. Isolate the
+        // dummy driver from the gamepad test and the user's real audio output.
+        const CHILD: &str = "REVIVE_AUDIO_RECOVERY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("SDL_AUDIO_DRIVER", "dummy")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let sdl = sdl3::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop.md");
+        let mut rom = vec![0; 0x400];
+        rom[4..8].copy_from_slice(&0x200_u32.to_be_bytes());
+        rom[0x200..0x202].copy_from_slice(&[0x60, 0xfe]); // BRA.S to self
+        std::fs::write(&path, rom).unwrap();
+        let mut core = CoreInstance::load_rom(&path, None).unwrap();
+
+        let mut playback = AudioPlayback::new(&mut core, false);
+        playback.update(&sdl, &mut core, false);
+        assert!(matches!(playback.state, PlaybackState::Disabled));
+
+        // Hold the open in flight for several frames, then return the error
+        // observed on a display whose audio hardware stopped responding.
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut playback = AudioPlayback::new(&mut core, true);
+        playback.state = PlaybackState::Opening(AudioStartup {
+            audio: sdl.audio().unwrap(),
+            source: core.audio_spec(),
+            worker: Some(std::thread::spawn(move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                sdl3::set_error("CoreAudio error (AudioQueueStart): 1937010544").unwrap();
+                Err(sdl3::get_error())
+            })),
+        });
+        for _ in 0..4 {
+            core.step_frame().unwrap();
+            playback.update(&sdl, &mut core, false);
+            assert!(matches!(playback.state, PlaybackState::Opening(_)));
+        }
+        release.send(()).unwrap();
+        let poll = |playback: &mut AudioPlayback, core: &mut CoreInstance| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(playback.state, PlaybackState::Opening(_)) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+                playback.update(&sdl, core, false);
+            }
+        };
+        poll(&mut playback, &mut core);
+        core.step_frame().unwrap();
+        playback.update(&sdl, &mut core, false);
+        assert!(matches!(playback.state, PlaybackState::Waiting(at) if at > Instant::now()));
+        let mut remaining = Vec::new();
+        core.drain_audio_i16(&mut remaining);
+        assert!(remaining.is_empty());
+
+        playback.state = PlaybackState::Waiting(Instant::now());
+        playback.update(&sdl, &mut core, false);
+        poll(&mut playback, &mut core);
+        let PlaybackState::Ready(output) = &playback.state else {
+            panic!("expected recovery on dummy device")
+        };
+        assert_eq!(output.stream.queued_bytes().unwrap(), 0);
+        for _ in 0..5 {
+            core.step_frame().unwrap();
+            playback.update(&sdl, &mut core, false);
+        }
+        assert!(matches!(&playback.state, PlaybackState::Ready(output) if output.playing));
+        playback.update(&sdl, &mut core, true);
+        assert!(matches!(&playback.state, PlaybackState::Ready(output)
+            if !output.playing && output.stream.queued_bytes().unwrap() == 0));
+    }
+
+    #[test]
     #[ignore = "plays a local ROM through the real SDL audio device; set REVIVE_AUDIO_TEST_ROM"]
     fn local_rom_audio_delivery() {
         let path =
@@ -170,7 +356,9 @@ mod tests {
         std::env::set_current_dir(&save_dir).unwrap();
         let sdl = sdl3::init().unwrap();
         let mut core = CoreInstance::load_rom(&path, None).unwrap();
-        let mut output = open_audio_output(&sdl, &mut core).unwrap();
+        let source = core.audio_spec();
+        core.configure_audio_output(source.sample_rate_hz);
+        let mut output = AudioStartup::start(&sdl, source).unwrap().finish().unwrap();
         if std::env::var_os("REVIVE_AUDIO_TEST_MUTE").is_some() {
             output.stream.set_gain(0.0).unwrap();
         }
@@ -183,10 +371,10 @@ mod tests {
         // Startup and explicit pause must buffer, even when samples are ready.
         assert!(output.stream.device_paused().unwrap());
         let short_block = queued_bytes_for_ms(output.source, 10) / size_of::<i16>();
-        output.feed(&vec![0; short_block]);
+        output.feed(&vec![0; short_block]).unwrap();
         assert!(!output.playing);
         assert!(output.stream.device_paused().unwrap());
-        output.clear();
+        output.clear().unwrap();
         assert_eq!(output.stream.queued_bytes().unwrap(), 0);
         let mut clock = crate::frame_clock::FrameClock::with_rate(core.frame_rate_hz());
         let mut scratch = vec![];
@@ -221,7 +409,7 @@ mod tests {
                     tick.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            output.feed(&scratch);
+            output.feed(&scratch).unwrap();
             scratch.clear();
             clock.wait();
         }

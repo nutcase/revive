@@ -71,7 +71,7 @@ fn and_and_or_ea_to_dn_with_displacement_memory_source() {
 }
 
 #[test]
-fn and_and_or_dn_to_ea_with_register_and_memory_destinations() {
+fn and_and_or_with_register_and_memory_destinations() {
     let mut rom = vec![0u8; 0x1000];
     rom[0x0..0x4].copy_from_slice(&0x00FF_1000u32.to_be_bytes());
     rom[0x4..0x8].copy_from_slice(&0x0000_0100u32.to_be_bytes());
@@ -81,9 +81,9 @@ fn and_and_or_dn_to_ea_with_register_and_memory_destinations() {
     // moveq #$30, d1
     rom[0x102..0x104].copy_from_slice(&0x7230u16.to_be_bytes());
     // or.b d0, d1
-    rom[0x104..0x106].copy_from_slice(&0x8101u16.to_be_bytes());
+    rom[0x104..0x106].copy_from_slice(&0x8200u16.to_be_bytes());
     // and.b d0, d1
-    rom[0x106..0x108].copy_from_slice(&0xC101u16.to_be_bytes());
+    rom[0x106..0x108].copy_from_slice(&0xC200u16.to_be_bytes());
     // movea.l #$00FF0040, a0
     rom[0x108..0x10A].copy_from_slice(&0x207Cu16.to_be_bytes());
     rom[0x10A..0x10E].copy_from_slice(&0x00FF_0040u32.to_be_bytes());

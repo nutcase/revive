@@ -185,6 +185,11 @@ cheat panel captures only its active tab and swaps reusable current/previous
 buffers. Pausing skips core/audio work and unchanged frame uploads; state keys,
 memory edits and cheats invalidate the cached frame and memory view.
 
+Revive opens the system default playback device in the background. If opening
+or streaming fails, the game continues silently. Revive discards audio while
+waiting and retries the default output five seconds after each failure. It
+never selects another device on its own. Use `--no-audio` to skip all attempts.
+
 Revive feeds SDL the core's native PCM (32 kHz stereo on SNES). SDL converts
 it to the playback device's format. Queue limits use the input PCM rate.
 Playback initially buffers 50 ms, increasing up to 100 ms if scheduling
