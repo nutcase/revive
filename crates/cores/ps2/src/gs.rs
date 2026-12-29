@@ -1364,6 +1364,19 @@ impl Graphics {
                 }
                 if data == 0 {
                     let base = buffer as u16 & 0x3fff;
+                    // A contiguous linear upload replaces tiled views inside
+                    // its range too. Leave gaps in strided transfers alone.
+                    if size <= 1 && width >= stride {
+                        let first = st.cursor.div_ceil(256) as u16;
+                        let end = (st.end / 256) as u16;
+                        if first < end {
+                            for (_, layout) in st.pitches.range_mut(first..end) {
+                                if *layout & 0x8000 != 0 {
+                                    *layout = 0; // Use TEX0's pitch for this view.
+                                }
+                            }
+                        }
+                    }
                     if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
                         st.pitches.insert(base, 0x8000);
                         // TEX0 can start on a later row of PSMCT32 pages.
@@ -2182,6 +2195,32 @@ mod tests {
         assert_eq!(gs.state.sample(8, 0), [10, 20, 30, 128]);
         assert_eq!(gs.state.sample(0, 0), [0; 4]);
         assert!(!gs.state.pitches.contains_key(&(palette as u16)));
+
+        // Reuse the same memory for linear indices. The second row must
+        // no longer use the PSMCT32 word mapping for either index depth.
+        for (format, height, byte) in [(0x13, 128, 8), (0x14, 256, 4)] {
+            let mut linear = gs.clone();
+            linear.register(0x50, (format << 56) | (4 << 48)).unwrap();
+            linear.register(0x52, (height << 32) | 256).unwrap();
+            linear.register(0x53, 0).unwrap();
+            linear.push((2 << 58) | 2048).unwrap();
+            for i in 0..2048 {
+                linear
+                    .push(if i == 1024 { 1 << (8 * byte) } else { 0 })
+                    .unwrap();
+            }
+            linear
+                .register(
+                    6,
+                    (1 << 61) | (palette << 37) | (8 << 26) | (format << 20) | (4 << 14) | row,
+                )
+                .unwrap();
+            assert_eq!(
+                linear.state.sample(8, 0),
+                [10, 20, 30, 128],
+                "format {format:#x}"
+            );
+        }
     }
 
     #[test]
