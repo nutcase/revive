@@ -30,13 +30,23 @@ enum Access {
     Fetch,
 }
 
+const PAGE_SLOTS: usize = 256;
+
+struct PageCache([[(u32, u32); PAGE_SLOTS]; 3]);
+
+impl Default for PageCache {
+    fn default() -> Self {
+        Self([[(0, 0); PAGE_SLOTS]; 3])
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Cop0 {
     regs: [u32; 32],
     tlb: Tlb,
     // Derived translations only. Never cache instruction bytes or MMIO data.
     #[serde(skip)]
-    pages: [[(u32, u32); 32]; 3],
+    pages: PageCache,
     #[serde(skip)]
     pub counters: [u32; 2],
 }
@@ -163,7 +173,7 @@ impl Cop0 {
         // since virtual page zero and ASID zero are both legitimate.
         let asid = self.regs[ENTRY_HI] as u8;
         let tag = (addr & !4095) | 0x100 | u32::from(asid);
-        let slot = &mut self.pages[access as usize][((addr >> 12) & 31) as usize];
+        let slot = &mut self.pages.0[access as usize][(addr >> 12) as usize & (PAGE_SLOTS - 1)];
         if slot.0 == tag {
             return Ok(slot.1 | (addr & 4095));
         }

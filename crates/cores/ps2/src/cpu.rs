@@ -123,6 +123,48 @@ fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
     Ok(result)
 }
 
+// Keep the instruction stream local across a batch. Slow instructions
+// and interrupt dispatch still use the architectural state in Machine.
+#[derive(Clone, Copy)]
+pub(super) struct Cursor {
+    pub pc: u32,
+    next: u32,
+    pub delay: bool,
+}
+
+impl Cursor {
+    pub fn from_machine(ee: &Machine) -> Self {
+        Self {
+            pc: ee.pc,
+            next: ee.next_pc,
+            delay: ee.delay,
+        }
+    }
+
+    pub fn commit(self, ee: &mut Machine) {
+        (ee.pc, ee.next_pc, ee.delay) = (self.pc, self.next, self.delay);
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.pc = self.next;
+        self.next = self.next.wrapping_add(4);
+        self.delay = false;
+    }
+
+    #[inline(always)]
+    fn branch(&mut self, take: bool, likely: bool, target: u32) {
+        if !take && likely {
+            self.advance();
+        } else {
+            self.delay = true;
+            if take {
+                self.next = target;
+            }
+        }
+    }
+}
+
 // Cache only the translated instruction page. Fetch the current word
 // directly so stores through aliases never require line invalidation.
 pub(super) struct InstructionCache {
@@ -139,8 +181,13 @@ impl InstructionCache {
     }
 
     #[inline(always)]
-    pub fn execute(&mut self, ee: &mut Machine, ticks: &mut u32) -> Result<bool, String> {
-        let pc = ee.pc;
+    pub fn execute(
+        &mut self,
+        ee: &mut Machine,
+        cursor: &mut Cursor,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        let pc = cursor.pc;
         if pc & !0xffc != self.page {
             if pc & 3 != 0 {
                 return Err("unaligned instruction fetch".into());
@@ -154,7 +201,7 @@ impl InstructionCache {
         } else {
             ee.mem.read(p)?
         };
-        ee.execute_word(u32::from_le_bytes(op), ticks)
+        ee.execute_word(u32::from_le_bytes(op), cursor, ticks)
     }
 }
 
@@ -173,14 +220,9 @@ impl Machine {
     }
 
     fn branch(&mut self, condition: bool, likely: bool, target: u32) {
-        if !condition && likely {
-            self.redirect(self.next_pc);
-        } else {
-            self.delay = true;
-            if condition {
-                self.next_pc = target;
-            }
-        }
+        let mut cursor = Cursor::from_machine(self);
+        cursor.branch(condition, likely, target);
+        cursor.commit(self);
     }
 
     #[inline(always)]
@@ -373,13 +415,23 @@ impl Machine {
         } else {
             self.mem.read(p)?
         });
-        self.execute_word(op, ticks)
+        let mut cursor = Cursor::from_machine(self);
+        let result = self.execute_word(op, &mut cursor, ticks);
+        cursor.commit(self);
+        result
     }
 
     // Keep common operations in the fetch loop. Single stepping and cached
     // execution share the same instruction semantics.
     #[inline(always)]
-    fn execute_word(&mut self, op: u32, ticks: &mut u32) -> Result<bool, String> {
+    fn execute_word(
+        &mut self,
+        op: u32,
+        cursor: &mut Cursor,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        let current = *cursor;
+        cursor.advance();
         let kind = op >> 26;
         let rt = (op >> 16 & 31) as usize;
         let rs = (op >> 21 & 31) as usize;
@@ -391,7 +443,6 @@ impl Machine {
         let addr = (x as u32).wrapping_add_signed(imm);
         let value = match kind {
             0 if op == 0 => {
-                self.redirect(self.next_pc);
                 return Ok(false);
             }
             0 => {
@@ -400,8 +451,7 @@ impl Machine {
                     0 => sx((y as u32) << ((op >> 6) & 31)),
                     0x02 => sx((y as u32) >> ((op >> 6) & 31)),
                     0x08 => {
-                        self.redirect(self.next_pc);
-                        self.branch(true, false, x as u32);
+                        cursor.branch(true, false, x as u32);
                         return Ok(false);
                     }
                     0x23 => sx((x as u32).wrapping_sub(y as u32)),
@@ -410,16 +460,15 @@ impl Machine {
                     0x21 => sx((x as u32).wrapping_add(y as u32)),
                     0x25 => x | y,
                     0x2d => x.wrapping_add(y),
-                    _ => return self.execute_other(op, ticks),
+                    _ => return self.execute_slow(op, current, cursor, ticks),
                 }
             }
             2 | 3 => {
-                let pc4 = self.pc.wrapping_add(4);
-                self.redirect(self.next_pc);
+                let pc4 = current.pc.wrapping_add(4);
                 if kind == 3 {
                     self.write64(31, sx(pc4.wrapping_add(4)));
                 }
-                self.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
+                cursor.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
                 return Ok(false);
             }
             4..=7 | 20..=23 => {
@@ -429,9 +478,8 @@ impl Machine {
                     2 => (x as i64) <= 0,
                     _ => (x as i64) > 0,
                 };
-                let pc = self.pc;
-                self.redirect(self.next_pc);
-                self.branch(
+                let pc = current.pc;
+                cursor.branch(
                     take,
                     kind >= 20,
                     pc.wrapping_add(4).wrapping_add_signed(imm * 4),
@@ -446,7 +494,6 @@ impl Machine {
             14 => x ^ u64::from(op as u16),
             15 if rs == 0 => sx(op << 16),
             0x1e | 0x1f | 0x36 | 0x3e => {
-                self.redirect(self.next_pc);
                 let vector = kind >= 0x36;
                 let store = matches!(kind, 0x1f | 0x3e);
                 if vector && addr & 15 != 0 {
@@ -497,18 +544,15 @@ impl Machine {
             // Frequent word transfers share the same alignment, TLB and
             // device checks as other widths, without decoding twice.
             0x37 => {
-                self.redirect(self.next_pc);
                 let value = self.load::<8>(addr, ticks)?;
                 self.write64(rt, value);
                 return Ok(false);
             }
             0x3f => {
-                self.redirect(self.next_pc);
                 self.store::<8>(addr, y, ticks)?;
                 return Ok(false);
             }
             0x23 | 0x31 => {
-                self.redirect(self.next_pc);
                 let word = self.load::<4>(addr, ticks)? as u32;
                 if kind == 0x23 {
                     self.write64(rt, sx(word));
@@ -518,25 +562,35 @@ impl Machine {
                 return Ok(false);
             }
             0x2b | 0x39 => {
-                self.redirect(self.next_pc);
                 let value = if kind == 0x2b { y } else { self.fpu[rt] as u64 };
                 self.store::<4>(addr, value, ticks)?;
                 return Ok(false);
             }
             0x2f | 0x33 => {
-                self.redirect(self.next_pc);
                 return Ok(false);
             }
             0x12 if rs >= 16 && !matches!(op & 63, 56 | 57) => {
-                self.redirect(self.next_pc);
                 self.vu0.execute(op)?;
                 return Ok(false);
             }
-            _ => return self.execute_other(op, ticks),
+            _ => return self.execute_slow(op, current, cursor, ticks),
         };
-        self.redirect(self.next_pc);
         self.write64(dest, value);
         Ok(false)
+    }
+
+    #[inline(always)]
+    fn execute_slow(
+        &mut self,
+        op: u32,
+        current: Cursor,
+        cursor: &mut Cursor,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        current.commit(self);
+        let result = self.execute_other(op, ticks);
+        *cursor = Cursor::from_machine(self);
+        result
     }
 
     fn execute_other(&mut self, op: u32, ticks: &mut u32) -> Result<bool, String> {

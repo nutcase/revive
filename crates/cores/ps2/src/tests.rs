@@ -1023,6 +1023,24 @@ fn ee_instruction_cache_observes_aliased_stores_and_unaligned_targets() {
             .unwrap_err()
             .contains("unaligned instruction fetch")
     );
+    assert_eq!(m.pc(), 9);
+}
+
+#[test]
+fn ee_batch_syscall_in_delay_slot_preserves_branch_pc() {
+    let mut m = rom(&[]);
+    m.pc = 0x8000_0000;
+    m.next_pc = m.pc + 4;
+    m.cop0.write(12, 0x1040_0001);
+    // ADDIU, unconditional BEQ, SYSCALL in its delay slot.
+    let program = [0x2408_0001u32, 0x1000_0004, 0x0000_000c];
+    m.mem
+        .write(0, program.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    assert_eq!(m.run_quiet(3).unwrap(), (3, false));
+    assert_eq!(m.pc(), 0xbfc0_0380);
+    assert_eq!(m.cop0.read(14), 0x8000_0004);
+    assert_ne!(m.cop0.read(13) & (1 << 31), 0);
 }
 
 #[test]

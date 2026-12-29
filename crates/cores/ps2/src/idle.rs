@@ -47,13 +47,28 @@ impl Machine {
         self.run_batch::<false>(limit)
     }
 
+    #[inline(never)]
     pub(super) fn run_batch<const VIF1: bool>(
         &mut self,
         limit: u32,
     ) -> Result<(u32, bool), String> {
+        let mut cursor = crate::cpu::Cursor::from_machine(self);
+        // Publish the current PC even when a fetch or device access fails.
+        let result = self.execute_batch::<VIF1>(limit, &mut cursor);
+        cursor.commit(self);
+        result
+    }
+
+    #[inline(always)]
+    fn execute_batch<const VIF1: bool>(
+        &mut self,
+        limit: u32,
+        cursor: &mut crate::cpu::Cursor,
+    ) -> Result<(u32, bool), String> {
+        // IOP writes can change instruction bytes but not EE translations.
         let mut code = crate::cpu::InstructionCache::new();
         let mut elapsed = 0;
-        let mut ticks = 0;
+
         while elapsed < limit {
             let begin = elapsed;
             let phase = u32::from(self.phase);
@@ -68,8 +83,6 @@ impl Machine {
             let regular = begin == until;
             if regular {
                 self.tick_iop()?;
-                // A card RPC can write directly into EE RAM without SIF DMA.
-                code = crate::cpu::InstructionCache::new();
                 active = self.io.links.iter().any(crate::sif::Link::active);
                 until = if active {
                     begin + 1
@@ -77,12 +90,14 @@ impl Machine {
                     limit.min(begin + 8)
                 };
             }
+            let mut ticks;
             let mut stopped;
             let mut exit;
             loop {
                 elapsed += 1;
-                ticks += 1;
-                let pc = self.pc;
+                // A clock sync clears ticks and always ends the batch.
+                ticks = elapsed;
+                let pc = cursor.pc;
                 // DMA reads the current RAM contents before the EE can
                 // overwrite them. Completion can interrupt this very
                 // instruction, so retire clocks and check interrupt lines.
@@ -92,17 +107,20 @@ impl Machine {
                         .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 stopped = if done {
                     self.sync_clocks(&mut ticks);
-                    self.execute_after_tick()
+                    cursor.commit(self);
+                    let result = self.execute_after_tick();
+                    *cursor = crate::cpu::Cursor::from_machine(self);
+                    result
                 } else {
-                    code.execute(self, &mut ticks)
+                    code.execute(self, cursor, &mut ticks)
                 }
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 exit = stopped
                     || ticks == 0
                     || (!VIF1
-                        && self.pc >= 0x8000_0000
-                        && self.pc == pc.wrapping_sub(4)
-                        && !self.delay);
+                        && cursor.pc >= 0x8000_0000
+                        && cursor.pc == pc.wrapping_sub(4)
+                        && !cursor.delay);
                 if exit || elapsed == until {
                     break;
                 }
@@ -119,7 +137,7 @@ impl Machine {
                 return Ok((elapsed, stopped));
             }
         }
-        self.sync_clocks(&mut ticks);
+        self.advance_clocks(elapsed);
         Ok((elapsed, false))
     }
 
