@@ -181,13 +181,7 @@ impl InstructionCache {
     }
 
     #[inline(always)]
-    pub fn execute(
-        &mut self,
-        ee: &mut Machine,
-        cursor: &mut Cursor,
-        ticks: &mut u32,
-    ) -> Result<bool, String> {
-        let pc = cursor.pc;
+    fn translate(&mut self, ee: &mut Machine, pc: u32) -> Result<u32, String> {
         if pc & !0xffc != self.page {
             if pc & 3 != 0 {
                 return Err("unaligned instruction fetch".into());
@@ -195,13 +189,52 @@ impl InstructionCache {
             self.page = pc & !4095;
             self.physical = ee.cop0.fetch_address(pc)? & !4095;
         }
-        let p = self.physical | (pc & 4095);
-        let op = if (p as usize) < crate::RAM_BYTES {
-            ee.mem.ram.as_chunks::<4>().0[p as usize / 4]
+        Ok(self.physical | (pc & 4095))
+    }
+
+    // The caller has already counted the first instruction. Run through
+    // the delay slot while fetches are sequential, but never cross a page
+    // or the next scheduled event. DMA supplies a one-instruction budget.
+    #[inline(always)]
+    pub fn execute_block(
+        &mut self,
+        ee: &mut Machine,
+        cursor: &mut Cursor,
+        elapsed: &mut u32,
+        until: u32,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        let pc = cursor.pc;
+        let mut at = self
+            .translate(ee, pc)
+            .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+        let ram = (at as usize) < crate::RAM_BYTES;
+        let end = if ram {
+            *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4)
         } else {
-            ee.mem.read(p)?
+            *elapsed
         };
-        ee.execute_word(u32::from_le_bytes(op), cursor, ticks)
+        loop {
+            let current = cursor.pc;
+            // Reload each word after the previous instruction's stores,
+            // including stores through another mapping of the code page.
+            let word = if ram {
+                ee.mem.ram.as_chunks::<4>().0[at as usize / 4]
+            } else {
+                ee.mem
+                    .read(at)
+                    .map_err(|e| format!("EE at {current:#010x}: {e}"))?
+            };
+            *ticks = *elapsed;
+            let stopped = ee
+                .execute_word(u32::from_le_bytes(word), cursor, ticks)
+                .map_err(|e| format!("EE at {current:#010x}: {e}"))?;
+            if stopped || *ticks == 0 || *elapsed == end || cursor.pc != current.wrapping_add(4) {
+                return Ok(stopped);
+            }
+            *elapsed += 1;
+            at += 4;
+        }
     }
 }
 

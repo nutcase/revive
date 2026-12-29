@@ -74,7 +74,7 @@ impl Vu0 {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn compute<const F: u32>(&mut self, op: u32, to_acc: bool) {
+    pub(super) fn compute<const F: u32>(&mut self, op: u32, to_acc: bool) {
         let dest = (op >> 6 & 31) as usize;
         let fs = self.read((op >> 11 & 31) as usize);
         let ft = self.read((op >> 16 & 31) as usize);
@@ -144,11 +144,15 @@ impl Vu0 {
 
 #[target_feature(enable = "neon")]
 fn masked(value: uint32x4_t, op: u32, old: u128) -> u128 {
-    let mask = vtstq_u32(
-        vdupq_n_u32(op >> 21),
-        lanes(0x00000001_00000002_00000004_00000008),
-    );
-    let bits = vbslq_u32(mask, value, lanes(old));
+    let bits = if op >> 21 & 15 == 15 {
+        value
+    } else {
+        let mask = vtstq_u32(
+            vdupq_n_u32(op >> 21),
+            lanes(0x00000001_00000002_00000004_00000008),
+        );
+        vbslq_u32(mask, value, lanes(old))
+    };
     let halves = vreinterpretq_u64_u32(bits);
     u128::from(vgetq_lane_u64::<0>(halves)) | (u128::from(vgetq_lane_u64::<1>(halves)) << 64)
 }

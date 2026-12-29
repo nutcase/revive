@@ -1080,6 +1080,53 @@ fn ee_instruction_cache_observes_aliased_stores_and_unaligned_targets() {
 }
 
 #[test]
+fn ee_blocks_match_step_across_page_delay_and_budget_boundaries() {
+    let setup = || {
+        let mut m = rom(&[]);
+        m.pc = 0x8000_0ff0;
+        m.next_pc = m.pc + 4;
+        let code = [
+            0x2408_0003u32, // t0 = 3
+            0x2508_ffff,    // --t0
+            0x1500_fffe,    // bnez t0, -2
+            0x2529_0001,    // delay slot at the end of the page
+            0x5500_0001,    // bnel t0, zero: annul the next instruction
+            0x2529_0100,
+            0x2529_0010,
+            13,
+        ];
+        m.mem
+            .write(0xff0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m
+    };
+    for budget in [1, 3, 4, 6, 10, 11, 13] {
+        let (mut fast, mut reference) = (setup(), setup());
+        let mut stopped = false;
+        for _ in 0..budget {
+            stopped = reference.step().unwrap();
+        }
+        assert_eq!(fast.run_quiet(budget).unwrap(), (budget, stopped));
+        assert_eq!(fast.pc, reference.pc);
+        assert_eq!(fast.next_pc, reference.next_pc);
+        assert_eq!(fast.delay, reference.delay);
+        assert_eq!(fast.regs, reference.regs);
+        assert_eq!(fast.cop0.read(9), reference.cop0.read(9));
+    }
+}
+
+#[test]
+fn ee_block_fault_reports_the_failing_instruction() {
+    let mut m = rom(&[]);
+    m.pc = 0x8000_0000;
+    m.next_pc = m.pc + 4;
+    m.mem.write(12, &0x8c08_0001u32.to_le_bytes()).unwrap(); // unaligned LW
+    let error = m.run_quiet(32).unwrap_err();
+    assert!(error.contains("EE at 0x8000000c"), "{error}");
+    assert_eq!(m.pc, 0x8000_0010);
+}
+
+#[test]
 fn ee_batch_syscall_in_delay_slot_preserves_branch_pc() {
     let mut m = rom(&[]);
     m.pc = 0x8000_0000;

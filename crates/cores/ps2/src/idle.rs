@@ -102,21 +102,25 @@ impl Machine {
                     && self
                         .tick_graphics_dma()
                         .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+                let first = elapsed;
                 stopped = if done {
                     self.sync_clocks(&mut ticks);
                     cursor.commit(self);
                     let result = self.execute_after_tick();
                     *cursor = crate::cpu::Cursor::from_machine(self);
-                    result
+                    result.map_err(|e| format!("EE at {pc:#010x}: {e}"))?
                 } else {
-                    code.execute(self, cursor, &mut ticks)
-                }
-                .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+                    let end = if DMA { first } else { until };
+                    code.execute_block(self, cursor, &mut elapsed, end, &mut ticks)?
+                };
+                // Compare against the last instruction in the block (the
+                // delay slot), not the PC at which the block started.
+                let last = pc.wrapping_add((elapsed - first) * 4);
                 exit = stopped
                     || ticks == 0
                     || (!DMA
                         && cursor.pc >= 0x8000_0000
-                        && cursor.pc == pc.wrapping_sub(4)
+                        && cursor.pc == last.wrapping_sub(4)
                         && !cursor.delay);
                 if exit || elapsed == until {
                     break;

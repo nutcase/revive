@@ -113,6 +113,29 @@ impl Vu0 {
         ))]
         // SAFETY: NEON is enabled at compile time.
         unsafe {
+            // Full-vector matrix transforms need neither a lane mask nor
+            // the old destination. Specialize the accumulator target too.
+            if op >> 21 & 15 == 15 {
+                match op & 0x7ff {
+                    0x1bc => {
+                        self.compute::<0x18>(op, true);
+                        return Ok(());
+                    } // VMULAx
+                    0xbd => {
+                        self.compute::<9>(op, true);
+                        return Ok(());
+                    } // VMADDAy
+                    0xbe => {
+                        self.compute::<10>(op, true);
+                        return Ok(());
+                    } // VMADDAz
+                    _ if op & 63 == 11 => {
+                        self.compute::<11>(op, false);
+                        return Ok(());
+                    } // VMADDw
+                    _ => (),
+                }
+            }
             let function = op & 63;
             if function < 0x30 {
                 self.arithmetic(function, op, false);
