@@ -1274,6 +1274,61 @@ impl Graphics {
         }
         Ok(())
     }
+    // Local transfers use the same linear or PSMCT32-backed view as sampling.
+    // Traverse in TRXPOS order because the two rectangles can overlap.
+    fn copy_indexed(&mut self, four: bool) {
+        let st = &mut self.state;
+        let pos = self.trxpos;
+        let width = (st.extent & 4095) as usize;
+        let height = (st.extent >> 32 & 4095) as usize;
+        let address = |buffer: u64, xy: u64| {
+            let base = (buffer & 0x3fff) as u16;
+            let layout = st.pitches.get(&base).copied().unwrap_or(0);
+            let pitch = if (1..4096).contains(&layout) {
+                layout as usize
+            } else {
+                (buffer >> 16 & 63) as usize * 64
+            };
+            move |dx: usize, dy: usize| {
+                let x = ((xy as usize & 2047) + dx) & 2047;
+                let y = ((xy >> 16) as usize + dy) & 2047;
+                let linear = y * pitch + x;
+                let (byte, shift) = if layout & 0x8000 != 0 {
+                    indexed_word(x, y, pitch, four)
+                } else if four {
+                    (linear / 2, (linear & 1) * 4)
+                } else {
+                    (linear, 0)
+                };
+                ((base as usize * 256 + byte) & 0x3f_ffff, shift)
+            }
+        };
+        let src = address(st.upload, pos);
+        let dst = address(st.upload >> 32, pos >> 32);
+        let mask = if four { 0x0f } else { 0xff };
+        for row in 0..height {
+            let y = if pos & (1 << 59) != 0 {
+                height - 1 - row
+            } else {
+                row
+            };
+            for col in 0..width {
+                let x = if pos & (1 << 60) != 0 {
+                    width - 1 - col
+                } else {
+                    col
+                };
+                let (a, from) = src(x, y);
+                let (b, to) = dst(x, y);
+                let value = (st.vram.get(a).copied().unwrap_or(0) >> from) & mask;
+                if b >= st.vram.len() {
+                    st.vram.resize(b + 1, 0);
+                }
+                st.vram[b] = (st.vram[b] & !(mask << to)) | (value << to);
+            }
+        }
+    }
+
     fn register(&mut self, reg: u8, mut data: u64) -> Result<(), String> {
         // XYZF updates the fog latch even when ADC suppresses the draw.
         // XYZ uses all 32 depth bits and retains the previous coefficient.
@@ -1349,6 +1404,11 @@ impl Graphics {
             0x51 => self.trxpos = data,
             0x52 => self.state.extent = data,
             0x53 if data == 2 => {
+                let format = self.state.upload >> 24 & 63;
+                if matches!(format, 0x13 | 0x14) && format == self.state.upload >> 56 & 63 {
+                    self.copy_indexed(format == 0x14);
+                    return Ok(());
+                }
                 let st = &mut self.state;
                 let src = (st.upload as usize & 0x3fff) * 256;
                 let dst = ((st.upload >> 32) as usize & 0x3fff) * 256;
@@ -2380,6 +2440,52 @@ mod tests {
                 assert!(!overlap.copy_row(&mut fast, &mut pixels, (2, 0), (4, 0)));
             }
         }
+    }
+
+    #[test]
+    fn local_psmt4_copy_uses_rectangle_pitch_and_preserves_adjacent_nibbles() {
+        let mut gs = Graphics::new();
+        gs.register(0x50, 0x1408300014083000).unwrap();
+        gs.register(0x52, 0x1000000020).unwrap();
+        gs.register(0x51, (17 << 48) | (33 << 32)).unwrap();
+        let base = 0x300000;
+        gs.state.vram.resize(base + 33 * 256, 0xab);
+        for y in 0..16 {
+            gs.state.vram[base + y * 256..base + y * 256 + 16].fill(0x20 + y as u8);
+        }
+        gs.register(0x53, 2).unwrap();
+        for y in 0..16 {
+            let at = base + (17 + y) * 256 + 16;
+            assert_eq!(gs.state.vram[at], (y as u8) << 4 | 0xb);
+            assert_eq!(&gs.state.vram[at + 1..at + 16], &[(y as u8) << 4 | 2; 15]);
+            assert_eq!(gs.state.vram[at + 16], 0xa2);
+        }
+    }
+
+    #[test]
+    fn local_indexed_copy_handles_overlap_and_tiled_sources() {
+        let mut gs = Graphics::new();
+        gs.state.vram = vec![0x21, 0x43, 0x65];
+        gs.register(0x50, 0x1402000014020000).unwrap();
+        gs.register(0x52, (1 << 32) | 5).unwrap();
+        gs.register(0x51, (1 << 60) | (1 << 32)).unwrap();
+        gs.register(0x53, 2).unwrap();
+        assert_eq!(gs.state.vram, [0x11, 0x32, 0x54]);
+
+        gs.state.pitches.insert(0, 0x8000);
+        gs.register(0x50, 0x1402000114020000).unwrap();
+        gs.register(0x52, (1 << 32) | 1).unwrap();
+        gs.register(0x51, 8).unwrap();
+        gs.register(0x53, 2).unwrap();
+        assert_eq!(gs.state.vram[256], 2);
+
+        gs.register(0x50, 0x1302000113020001).unwrap();
+        gs.register(0x52, (2 << 32) | 1).unwrap();
+        gs.register(0x51, (1 << 59) | (1 << 48)).unwrap();
+        gs.state.vram.resize(385, 0xfe);
+        gs.register(0x53, 2).unwrap();
+        assert_eq!(gs.state.vram[384], 2);
+        assert_eq!(gs.state.vram[512], 0xfe);
     }
 
     #[test]
