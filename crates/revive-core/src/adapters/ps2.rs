@@ -6,7 +6,6 @@ use crate::{
     FrameView, PixelFormat, Result, SystemKind, VirtualButton,
 };
 use ps2_core::{Machine, SliceResult, ROM_BYTES};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -69,11 +68,7 @@ impl Ps2Adapter {
             ));
         }
         let mut machine = Machine::from_iso(&bytes, path, None)?;
-        // Hash in bounded chunks. A DVD can be several GiB.
-        let mut hash = Sha256::new();
-        let mut iso = File::open(path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut iso, &mut hash).map_err(|e| e.to_string())?;
-        let slots = Slots::with_digest(SystemKind::PlayStation2, path, hash.finalize().into());
+        let slots = Slots::with_digest(SystemKind::PlayStation2, path, machine.disc_digest()?);
         let card = slots.dir.join("memory-card.ps2mc");
         match File::open(&card) {
             Ok(file) => {
@@ -330,6 +325,22 @@ mod tests {
         pvd[87] = 17;
         pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
         disc
+    }
+
+    #[test]
+    fn disc_digest_follows_the_mounted_file_across_path_replacement() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("test.iso");
+        let mut disc = test_disc();
+        fs::write(&iso, &disc).unwrap();
+        let mut machine = Machine::from_iso(&vec![0; ROM_BYTES], &iso, None).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&disc).into();
+        fs::rename(&iso, tmp.path().join("old.iso")).unwrap();
+        disc[0] ^= 1;
+        fs::write(&iso, disc).unwrap();
+        assert_eq!(machine.disc_digest().unwrap(), expected);
+        assert_eq!(machine.sectors_read(), 0);
     }
 
     #[test]

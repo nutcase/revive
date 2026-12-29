@@ -1,4 +1,5 @@
 //! Read-only 2048-byte data tracks. The guest BIOS handles directories and BOOT2.
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -65,6 +66,17 @@ impl Disc {
         }
         Err("missing ISO9660 primary volume descriptor".into())
     }
+    pub fn digest(&mut self) -> Result<[u8; 32], String> {
+        // Sector reads always seek, so hashing may leave the cursor at EOF.
+        let mut hash = Sha256::new();
+        self.file.rewind().map_err(|e| e.to_string())?;
+        let len = std::io::copy(&mut self.file, &mut hash).map_err(|e| e.to_string())?;
+        if len != u64::from(self.sectors) * SECTOR as u64 {
+            return Err("ISO size changed while mounting".into());
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub fn read(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), String> {
         if lba >= self.sectors || dst.len() != SECTOR {
             return Err(format!("invalid ISO sector {lba}"));

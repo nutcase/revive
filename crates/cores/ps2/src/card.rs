@@ -2,6 +2,7 @@
 //! pathname reaches the host filesystem. Slot 1 is a private virtual volume.
 use crate::memory::Memory;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const CLUSTERS: usize = 8192;
@@ -75,7 +76,31 @@ fn ee_range(addr: u32, n: usize) -> Result<std::ops::Range<usize>> {
     }
     Ok(start..start + n)
 }
+pub(super) type WriteTargets = [Option<[u8; 32]>; 8];
+
 impl Card {
+    pub fn write_targets(&self) -> WriteTargets {
+        self.handles.each_ref().map(|slot| {
+            let h = slot.as_ref().filter(|h| h.flags & 2 != 0)?;
+            let file = self.volume.entries.get(&h.path)?.as_ref()?;
+            Some(Sha256::digest(file).into())
+        })
+    }
+
+    // A snapshot rewinds the IOP but keeps the current memory card. Never
+    // continue a partial save into a changed file. Keep its fd until close.
+    pub fn check_write_targets(&mut self, saved: WriteTargets) {
+        let current = self.write_targets();
+        for (i, slot) in self.handles.iter_mut().enumerate() {
+            if let Some(h) = slot
+                && h.flags & 2 != 0
+                && (saved[i].is_none() || current[i] != saved[i])
+            {
+                h.flags &= !2;
+            }
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.cursor <= MAX_FILES
             && self

@@ -510,6 +510,27 @@ fn memory_card_rpc_round_trip_survives_reboot_and_rewind() {
     assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
     assert!(m.card_dirty());
     let mut card = m.export_card().unwrap();
+    // Resume an unchanged open writer, then replace the file and rewind.
+    assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
+    assert_eq!(rpc(&mut m, 4, &[0, 0, 0, 0, 16, 0], b""), 16);
+    let writer = m.save_state().unwrap();
+    m.load_state(&writer).unwrap();
+    let write = [0, 0, 0, 8, 0, 0, 0x4000];
+    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+    assert_eq!(rpc(&mut m, 15, &[0, 0], path), 0);
+    assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], path), 0);
+    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+    let replaced = m.export_card().unwrap();
+    m.load_state(&writer).unwrap();
+    assert_eq!(rpc(&mut m, 6, &write, b""), -5);
+    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+    assert_eq!(m.export_card().unwrap(), replaced);
+    m.import_card(&card).unwrap();
+    assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
+    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
     m.load_state(&before).unwrap();
     assert!(m.card_dirty());
     assert_eq!(m.export_card().unwrap(), card);

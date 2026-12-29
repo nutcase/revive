@@ -153,6 +153,9 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 6 checks the contents of each file open for writing. Restored
+  handles lose write access if the file changed or the snapshot predates
+  these checks. The guest can still close and reopen the file.
   Version 5 saves ADPCM playback positions, decoded blocks and envelopes.
   Earlier versions resume voices on the next guest key-on command.
   Version 4 adds VU execution state, partial GIF transfers, the IPU FIFO

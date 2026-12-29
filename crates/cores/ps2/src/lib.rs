@@ -101,6 +101,14 @@ impl Machine {
             iop.sound.drain(out);
         }
     }
+    /// Identify the mounted image even if its path has since been replaced.
+    pub fn disc_digest(&mut self) -> Result<[u8; 32], String> {
+        self.iop
+            .as_mut()
+            .and_then(|iop| iop.drive.disc.as_mut())
+            .ok_or("No PS2 disc mounted")?
+            .digest()
+    }
     pub fn sectors_read(&self) -> u64 {
         self.iop.as_ref().map_or(0, |i| i.drive.sectors_read)
     }

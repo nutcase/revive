@@ -13,7 +13,8 @@ const STATE_V1: &[u8; 8] = b"RVPS2ST1";
 const STATE_V2: &[u8; 8] = b"RVPS2ST2";
 const STATE_V3: &[u8; 8] = b"RVPS2ST3";
 const STATE_V4: &[u8; 8] = b"RVPS2ST4";
-const STATE: &[u8; 8] = b"RVPS2ST5";
+const STATE_V5: &[u8; 8] = b"RVPS2ST5";
+const STATE: &[u8; 8] = b"RVPS2ST6";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -103,6 +104,10 @@ impl Machine {
                         self.iop.as_ref().map(|i| i.sio2.stick).unwrap_or_default(),
                     ),
                     self.iop.as_ref().map(|i| &i.sound.voices),
+                    self.iop
+                        .as_ref()
+                        .map(|i| i.card.write_targets())
+                        .unwrap_or_default(),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -110,8 +115,9 @@ impl Machine {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        let has_voices = data.starts_with(STATE) || data.starts_with(STATE_V5);
         if data.len() < 40
-            || !(data.starts_with(STATE)
+            || !(has_voices
                 || data.starts_with(STATE_V4)
                 || data.starts_with(STATE_V3)
                 || data.starts_with(STATE_V2)
@@ -130,6 +136,7 @@ impl Machine {
             return Err("Invalid PS2 state length".into());
         }
         let codec = bincode::options().with_limit(LIMIT);
+        let mut write_targets = Default::default();
         let mut next: Self = if data.starts_with(STATE_V1) {
             codec.deserialize(&raw).map_err(|e| e.to_string())?
         } else {
@@ -153,6 +160,13 @@ impl Machine {
                         None,
                     )
                 } else if data.starts_with(STATE) {
+                    let (body, ext, audio, targets) =
+                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    extra = Some(ext);
+                    voices = audio;
+                    write_targets = targets;
+                    body
+                } else if data.starts_with(STATE_V5) {
                     let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
                     extra = Some(ext);
                     voices = audio;
@@ -173,7 +187,7 @@ impl Machine {
                 _,
                 Option<_>,
             ) = body;
-            if data.starts_with(STATE) {
+            if has_voices {
                 match (&mut machine.iop, voices) {
                     (Some(iop), Some(state)) => iop.sound.voices = state,
                     (None, None) => (),
@@ -232,7 +246,7 @@ impl Machine {
                     _ => return Err("Invalid SPU2 stream state".into()),
                 }
             }
-            if data.starts_with(STATE) || data.starts_with(STATE_V4) || data.starts_with(STATE_V3) {
+            if has_voices || data.starts_with(STATE_V4) || data.starts_with(STATE_V3) {
                 match (&mut machine.iop, devices) {
                     (Some(iop), Some((spu, timer, pad, dma))) => {
                         iop.sound.spu = spu;
@@ -255,7 +269,7 @@ impl Machine {
             }
             machine
         };
-        if !data.starts_with(STATE) && !data.starts_with(STATE_V4) {
+        if !has_voices && !data.starts_with(STATE_V4) {
             next.gs.stq[2] = 1.0f32.to_bits();
         }
         if next.mem.ram.len() != RAM_BYTES
@@ -276,6 +290,7 @@ impl Machine {
             new.drive.disc = old.drive.disc.take();
             new.sound.set_muted(old.sound.muted());
             new.card.volume = std::mem::take(&mut old.card.volume);
+            new.card.check_write_targets(write_targets);
         }
         *self = next;
         Ok(())
