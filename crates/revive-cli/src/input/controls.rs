@@ -130,6 +130,23 @@ impl Assignments {
         let entries: BTreeMap<String, String> =
             serde_json::from_slice(data).map_err(|e| e.to_string())?;
         let mut candidate = self.clone();
+        // Older PS2 configs could use stick clicks as sources before L3/R3
+        // became actions. Follow each reassignment to the vacated button.
+        for click in [Button(B::LeftStick), Button(B::RightStick)] {
+            if entries.contains_key(&click.id()) || !candidate.0.iter().any(|&(s, _)| s == click) {
+                continue;
+            }
+            let mut free = click.id();
+            for _ in 0..entries.len() {
+                let Some((slot, _)) = entries.iter().find(|(_, source)| **source == free) else {
+                    break;
+                };
+                free = slot.clone();
+            }
+            if let Some(&(source, _)) = PAD.iter().find(|(s, _)| s.id() == free) {
+                candidate.assign(click, source);
+            }
+        }
         for (id, value) in entries {
             let Some((slot, assigned)) = candidate.0.iter_mut().find(|(s, _)| s.id() == id) else {
                 return Err(format!("Unknown control {id}"));
@@ -184,12 +201,14 @@ fn action(system: SystemKind, source: Source) -> Option<&'static str> {
         Key(K::KpPlus) => match system {
             Nintendo64 => return Some("Hold for C"),
             MegaDrive => V::C,
-            Snes | PlayStation | PlayStation2 => V::X,
+            PlayStation2 => return Some("Triangle / Alt R3"),
+            Snes | PlayStation => V::X,
             _ => return None,
         },
         Key(K::KpMinus) => match system {
             Nintendo64 => return Some("Hold for D-pad"),
-            Snes | PlayStation | PlayStation2 | MegaDrive => V::Y,
+            PlayStation2 => return Some("Square / Alt L3"),
+            Snes | PlayStation | MegaDrive => V::Y,
             _ => return None,
         },
         Key(K::KpDivide | K::KpMultiply) => {
@@ -241,6 +260,7 @@ pub(crate) struct Controls {
     gamepad: bool,
     connected: Option<String>,
     pressed: Vec<Source>,
+    sticks: Option<[(i16, i16); 2]>,
     error: Option<String>,
     message: &'static str,
 }
@@ -277,6 +297,7 @@ impl Controls {
             gamepad: false,
             connected: None,
             pressed: Vec::new(),
+            sticks: None,
             error,
             message: "",
         }
@@ -319,7 +340,15 @@ impl Controls {
 impl Controls {
     pub(crate) fn preview(&mut self, pump: &sdl3::EventPump, pad: Option<&Gamepad>) {
         let keys = pump.keyboard_state();
-        self.connected = pad.and_then(Gamepad::name);
+        self.connected = pad.map(|p| p.name().unwrap_or_else(|| "Gamepad".into()));
+        self.sticks = pad
+            .filter(|_| self.system == SystemKind::PlayStation2)
+            .map(|pad| {
+                // Preview the same deadzone and response curve used in gameplay.
+                let mut frame = super::FrameInput::default();
+                frame.add_gamepad(self.system, pad, &self.saved);
+                [frame.stick, frame.right_stick]
+            });
         self.pressed.clear();
         for &(source, _) in KEYS.iter().chain(PAD) {
             if source.pressed(&|key| keys.is_scancode_pressed(key), pad) {
@@ -339,9 +368,10 @@ impl Controls {
         });
         if self.system == SystemKind::PlayStation2 {
             ui.label("Keyboard");
-            ui.small("Arrows move. Enter or Space starts. Shift or Backspace selects.");
+            ui.small("Arrows move. I/J/K/L control the right stick.");
+            ui.small("Enter or Space starts. Shift or Backspace selects.");
             ui.small("Z Cross    X Circle    A Square    S Triangle");
-            ui.small("Q / W   L1 / R1       E / R   L2 / R2");
+            ui.small("Q / W   L1 / R1       E / R   L2 / R2     C / V   L3 / R3");
         }
         ui.add_space(4.);
         ui.horizontal(|ui| {
@@ -354,7 +384,7 @@ impl Controls {
             ui.small(if self.system == SystemKind::Nintendo64 {
                 "Left stick moves. Right stick controls C buttons."
             } else if self.system == SystemKind::PlayStation2 {
-                "The left stick and D-pad operate independently."
+                "Both sticks and the D-pad operate independently."
             } else {
                 "The left stick also moves the D-pad."
             });
@@ -381,6 +411,26 @@ impl Controls {
             }
         });
         ui.add_space(4.);
+        if self.gamepad {
+            if let Some(sticks) = self.sticks {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+                ui.horizontal_wrapped(|ui| {
+                    for (name, (x, y)) in ["Left", "Right"].into_iter().zip(sticks) {
+                        let color = if (x, y) == (0, 0) {
+                            ui.visuals().weak_text_color()
+                        } else {
+                            accent
+                        };
+                        ui.colored_label(
+                            color,
+                            egui::RichText::new(format!("{name} X{:+4} Y{:+4}", x >> 8, y >> 8))
+                                .monospace(),
+                        );
+                    }
+                });
+            }
+        }
         let dirty = self.draft != self.saved;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -459,6 +509,22 @@ impl Controls {
 mod tests {
     use super::*;
     use crate::input::{button_index, InputState};
+
+    #[test]
+    fn ps2_legacy_stick_click_bindings_keep_their_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ps2.json");
+        fs::write(
+            &path,
+            r#"{"gamepad/Bottom":"gamepad/Left stick click","gamepad/Right":"gamepad/Bottom"}"#,
+        )
+        .unwrap();
+        let c = Controls::open(SystemKind::PlayStation2, path);
+        assert!(c.error.is_none());
+        assert_eq!(c.saved.get(Button(B::South)), Button(B::LeftStick));
+        assert_eq!(c.saved.get(Button(B::LeftStick)), Button(B::East));
+        assert_eq!(c.saved.get(Button(B::RightStick)), Button(B::RightStick));
+    }
 
     #[test]
     fn changes_are_per_system_and_only_applied_on_save() {

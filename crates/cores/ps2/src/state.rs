@@ -17,7 +17,8 @@ const STATE_V5: &[u8; 8] = b"RVPS2ST5";
 const STATE_V6: &[u8; 8] = b"RVPS2ST6";
 const STATE_V7: &[u8; 8] = b"RVPS2ST7";
 const STATE_V8: &[u8; 8] = b"RVPS2ST8";
-const STATE: &[u8; 8] = b"RVPS2ST9";
+const STATE_V9: &[u8; 8] = b"RVPS2ST9";
+const STATE: &[u8; 8] = b"RVPS2STA";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -117,6 +118,10 @@ impl Machine {
                     self.gs.state.filter,
                     (self.gs.state.fog_color, self.gs.state.fog, fog_vertices),
                     self.iop.as_ref().map(|i| &i.sound.voices.effects),
+                    self.iop
+                        .as_ref()
+                        .map(|i| i.sio2.right_stick)
+                        .unwrap_or_default(),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -125,7 +130,8 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.end_batch()?;
-        let has_targets = data.starts_with(STATE)
+        let has_effects = data.starts_with(STATE) || data.starts_with(STATE_V9);
+        let has_targets = has_effects
             || data.starts_with(STATE_V8)
             || data.starts_with(STATE_V7)
             || data.starts_with(STATE_V6);
@@ -161,59 +167,67 @@ impl Machine {
             let mut fog = ([0u8; 3], 0u8, [0u8; 2]);
             let mut voices = None;
             let mut effects = None;
-            let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
-                if data.starts_with(STATE_V2) {
-                    let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                    (
-                        body,
-                        0,
-                        Default::default(),
-                        [0; 2],
-                        0,
-                        0,
-                        0,
-                        Vec::new(),
-                        [0; 2],
-                        None,
-                    )
-                } else if has_targets {
-                    let (body, ext, audio, targets) = if data.starts_with(STATE) {
-                        let (body, ext, audio, targets, tex1, gs_fog, dsp) =
-                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                        effects = dsp;
-                        filter = tex1;
-                        fog = gs_fog;
-                        (body, ext, audio, targets)
-                    } else if data.starts_with(STATE_V8) {
-                        let (body, ext, audio, targets, tex1, gs_fog) =
-                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                        filter = tex1;
-                        fog = gs_fog;
-                        (body, ext, audio, targets)
-                    } else if data.starts_with(STATE_V7) {
-                        let (body, ext, audio, targets, tex1) =
-                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                        filter = tex1;
-                        (body, ext, audio, targets)
+            let mut right_stick = [0; 2];
+            let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) = if data
+                .starts_with(STATE_V2)
+            {
+                let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                (
+                    body,
+                    0,
+                    Default::default(),
+                    [0; 2],
+                    0,
+                    0,
+                    0,
+                    Vec::new(),
+                    [0; 2],
+                    None,
+                )
+            } else if has_targets {
+                let (body, ext, audio, targets) = if has_effects {
+                    let (body, ext, audio, targets, tex1, gs_fog, dsp) = if data.starts_with(STATE)
+                    {
+                        let (v9, axes) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        right_stick = axes;
+                        v9
                     } else {
                         codec.deserialize(&raw).map_err(|e| e.to_string())?
                     };
-                    extra = Some(ext);
-                    voices = audio;
-                    write_targets = targets;
-                    body
-                } else if data.starts_with(STATE_V5) {
-                    let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                    extra = Some(ext);
-                    voices = audio;
-                    body
-                } else if data.starts_with(STATE_V4) {
-                    let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                    extra = Some(ext);
-                    body
+                    effects = dsp;
+                    filter = tex1;
+                    fog = gs_fog;
+                    (body, ext, audio, targets)
+                } else if data.starts_with(STATE_V8) {
+                    let (body, ext, audio, targets, tex1, gs_fog) =
+                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    filter = tex1;
+                    fog = gs_fog;
+                    (body, ext, audio, targets)
+                } else if data.starts_with(STATE_V7) {
+                    let (body, ext, audio, targets, tex1) =
+                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    filter = tex1;
+                    (body, ext, audio, targets)
                 } else {
                     codec.deserialize(&raw).map_err(|e| e.to_string())?
                 };
+                extra = Some(ext);
+                voices = audio;
+                write_targets = targets;
+                body
+            } else if data.starts_with(STATE_V5) {
+                let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                extra = Some(ext);
+                voices = audio;
+                body
+            } else if data.starts_with(STATE_V4) {
+                let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                extra = Some(ext);
+                body
+            } else {
+                codec.deserialize(&raw).map_err(|e| e.to_string())?
+            };
             let (mut machine, vu0, spr, vif1, busdir, frame, sub): (
                 Self,
                 _,
@@ -230,7 +244,7 @@ impl Machine {
                     _ => return Err("Invalid SPU2 voices".into()),
                 }
             }
-            if data.starts_with(STATE) {
+            if has_effects {
                 match (&mut machine.iop, effects) {
                     (Some(iop), Some(state)) => iop.sound.voices.effects = state,
                     (None, None) => (),
@@ -290,6 +304,7 @@ impl Machine {
                     (Some(iop), Some(s)) => {
                         iop.sound.stream0 = s;
                         iop.sio2.stick = stick;
+                        iop.sio2.right_stick = right_stick;
                     }
                     (None, None) => (),
                     _ => return Err("Invalid SPU2 stream state".into()),

@@ -227,6 +227,8 @@ fn pce_button_bit(button: VirtualButton) -> Option<u8> {
         | VirtualButton::Mode
         | VirtualButton::L2
         | VirtualButton::R2
+        | VirtualButton::L3
+        | VirtualButton::R3
         | VirtualButton::CUp
         | VirtualButton::CDown
         | VirtualButton::CLeft

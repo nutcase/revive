@@ -135,11 +135,10 @@ impl Keypad {
         }
         let extra = match system {
             SystemKind::MegaDrive => [V::C, V::Y, V::X, V::Z],
-            SystemKind::PlayStation | SystemKind::PlayStation2
-                if down(K::LAlt) || down(K::RAlt) =>
-            {
-                [V::X, V::Y, V::L2, V::R2]
+            SystemKind::PlayStation2 if down(K::LAlt) || down(K::RAlt) => {
+                [V::R3, V::L3, V::L2, V::R2]
             }
+            SystemKind::PlayStation if down(K::LAlt) || down(K::RAlt) => [V::X, V::Y, V::L2, V::R2],
             SystemKind::PlayStation | SystemKind::PlayStation2 | SystemKind::Snes => {
                 [V::X, V::Y, V::L, V::R]
             }
@@ -221,6 +220,8 @@ mod tests {
             (SystemKind::Nintendo64, [K::KpMinus, K::Kp6], V::Right),
             (SystemKind::PlayStation, [K::LAlt, K::KpDivide], V::L2),
             (SystemKind::PlayStation2, [K::RAlt, K::KpMultiply], V::R2),
+            (SystemKind::PlayStation2, [K::LAlt, K::KpMinus], V::L3),
+            (SystemKind::PlayStation2, [K::RAlt, K::KpPlus], V::R3),
             (SystemKind::MegaDrive, [K::KpComma, K::Unknown], V::Mode),
         ] {
             let frame = sample(system, &keys);

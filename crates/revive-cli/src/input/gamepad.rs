@@ -32,6 +32,19 @@ impl Gamepads {
     }
 }
 
+const PS2_BUTTONS: [(B, V); 10] = [
+    (B::East, V::A),
+    (B::South, V::B),
+    (B::North, V::X),
+    (B::West, V::Y),
+    (B::Start, V::Start),
+    (B::Back, V::Select),
+    (B::LeftShoulder, V::L),
+    (B::RightShoulder, V::R),
+    (B::LeftStick, V::L3),
+    (B::RightStick, V::R3),
+];
+
 // SDL names buttons by position, regardless of the printed labels.
 pub(super) fn layout(system: SystemKind) -> &'static [(B, V)] {
     use SystemKind::*;
@@ -50,16 +63,8 @@ pub(super) fn layout(system: SystemKind) -> &'static [(B, V)] {
             (B::LeftShoulder, V::L),
             (B::RightShoulder, V::R),
         ],
-        Snes | PlayStation | PlayStation2 => &[
-            (B::East, V::A),
-            (B::South, V::B),
-            (B::North, V::X),
-            (B::West, V::Y),
-            (B::Start, V::Start),
-            (B::Back, V::Select),
-            (B::LeftShoulder, V::L),
-            (B::RightShoulder, V::R),
-        ],
+        Snes | PlayStation => &PS2_BUTTONS[..8],
+        PlayStation2 => &PS2_BUTTONS,
         Sg1000 | MasterSystem => &[(B::South, V::A), (B::East, V::B)],
         MegaDrive => &[
             (B::West, V::A),
@@ -135,6 +140,10 @@ impl FrameInput {
             }
         } else {
             if system == SystemKind::PlayStation2 {
+                let right = ps2_stick(pad.axis(Axis::RightX), pad.axis(Axis::RightY));
+                if right != (0, 0) {
+                    self.right_stick = right;
+                }
                 let stick = ps2_stick(x, y);
                 if stick != (0, 0) {
                     self.stick = stick;
@@ -244,6 +253,16 @@ mod tests {
         };
         for system in revive_core::ALL_SYSTEMS {
             if system == SystemKind::PlayStation2 {
+                joystick
+                    .set_virtual_axis(Axis::RightY as u32, i16::MAX)
+                    .unwrap();
+                let down = sample(system);
+                assert_eq!(down.right_stick, (0, i16::MAX));
+                assert_eq!(down.stick, (0, 0));
+                assert_eq!(down.buttons, [false; INPUT_BUTTONS.len()]);
+                joystick.set_virtual_axis(Axis::RightY as u32, 0).unwrap();
+                assert_eq!(sample(system).right_stick, (0, 0));
+
                 use crate::input::InputState;
                 use sdl3::keyboard::Scancode;
                 let mut keys = InputState::default();
@@ -320,6 +339,20 @@ mod tests {
             } else if system == SystemKind::PlayStation2 {
                 assert_eq!((frame.stick.0 >> 8, frame.stick.1 >> 8), (127, -128));
                 assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
+
+                joystick
+                    .set_virtual_axis(Axis::RightX as u32, -25000)
+                    .unwrap();
+                joystick
+                    .set_virtual_axis(Axis::RightY as u32, 25000)
+                    .unwrap();
+                let both = sample(system);
+                assert_eq!(both.right_stick, ps2_stick(-25000, 25000));
+                assert_eq!(both.stick, frame.stick);
+                assert_eq!(both.buttons, frame.buttons);
+                joystick.set_virtual_axis(Axis::RightX as u32, 0).unwrap();
+                joystick.set_virtual_axis(Axis::RightY as u32, 0).unwrap();
+                assert_eq!(sample(system).right_stick, (0, 0));
 
                 // A physical D-pad press stays independent of analog movement.
                 joystick

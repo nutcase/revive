@@ -10,7 +10,7 @@ use gamepad::Gamepads;
 pub(crate) use keypad::polled_only;
 use keypad::Keypad;
 
-const INPUT_BUTTONS: [VirtualButton; 21] = [
+const INPUT_BUTTONS: [VirtualButton; 23] = [
     VirtualButton::Up,
     VirtualButton::Down,
     VirtualButton::Left,
@@ -32,6 +32,8 @@ const INPUT_BUTTONS: [VirtualButton; 21] = [
     VirtualButton::CDown,
     VirtualButton::CLeft,
     VirtualButton::CRight,
+    VirtualButton::L3,
+    VirtualButton::R3,
 ];
 
 #[derive(Debug, Default)]
@@ -39,8 +41,8 @@ pub(crate) struct InputState {
     pressed: [bool; INPUT_BUTTONS.len()],
     just_pressed: [bool; INPUT_BUTTONS.len()],
     keypad: Keypad,
-    ps2_held: [bool; 4],
-    ps2_taps: [bool; 4],
+    ps2_held: [bool; 8],
+    ps2_taps: [bool; 8],
 }
 
 impl InputState {
@@ -72,6 +74,7 @@ pub(crate) struct GameInput {
 struct FrameInput {
     buttons: [bool; INPUT_BUTTONS.len()],
     stick: (i16, i16),
+    right_stick: (i16, i16),
 }
 
 impl FrameInput {
@@ -80,6 +83,9 @@ impl FrameInput {
     }
 
     fn apply(&self, core: &mut CoreInstance) {
+        if let CoreInstance::PlayStation2(ps2) = core {
+            ps2.set_right_stick(self.right_stick.0, self.right_stick.1);
+        }
         core.set_stick(1, self.stick.0, self.stick.1);
         for button in INPUT_BUTTONS {
             core.set_button(1, button, self.buttons[button_index(button)]);
@@ -165,6 +171,15 @@ impl InputState {
             }
         }
         self.just_pressed.fill(false);
+        if system == SystemKind::PlayStation2 {
+            let axis = |positive, negative| {
+                (i16::from(down(positive)) - i16::from(down(negative))) * i16::MAX
+            };
+            frame.right_stick = (
+                axis(Scancode::L, Scancode::J),
+                axis(Scancode::K, Scancode::I),
+            );
+        }
         self.keypad.add_to(&mut frame, system, down, assignments);
         frame
     }
@@ -173,7 +188,10 @@ impl InputState {
     // slice yields, but do not extend releases of previously sampled holds.
     fn ps2_keyboard_stick(&mut self, frame: &mut FrameInput, field_start: bool) {
         use VirtualButton::{Down, Left, Right, Up};
-        let held = [Right, Left, Down, Up].map(|b| frame.buttons[button_index(b)]);
+        let [right, left, down, up] =
+            [Right, Left, Down, Up].map(|b| frame.buttons[button_index(b)]);
+        let (x, y) = frame.right_stick;
+        let held = [right, left, down, up, x > 0, x < 0, y > 0, y < 0];
         for (i, &down) in held.iter().enumerate() {
             self.ps2_taps[i] |= down && !self.ps2_held[i];
         }
@@ -182,6 +200,10 @@ impl InputState {
         frame.stick = (
             (active(0) - active(1)) * i16::MAX,
             (active(2) - active(3)) * i16::MAX,
+        );
+        frame.right_stick = (
+            (active(4) - active(5)) * i16::MAX,
+            (active(6) - active(7)) * i16::MAX,
         );
         if field_start {
             self.ps2_taps.fill(false);
@@ -213,7 +235,8 @@ struct ButtonBinding {
 fn bindings_for_system(system: SystemKind) -> &'static [ButtonBinding] {
     match system {
         SystemKind::Nintendo64 => &N64_BINDINGS,
-        SystemKind::PlayStation | SystemKind::PlayStation2 => &PLAYSTATION_BINDINGS,
+        SystemKind::PlayStation => &PS2_BINDINGS[..14],
+        SystemKind::PlayStation2 => &PS2_BINDINGS,
         SystemKind::Nes => &NES_BINDINGS,
         SystemKind::Snes => &SNES_BINDINGS,
         SystemKind::Sg1000 | SystemKind::MasterSystem => &SEGA_8_BIT_BINDINGS,
@@ -428,6 +451,8 @@ fn button_index(button: VirtualButton) -> usize {
         VirtualButton::CDown => 18,
         VirtualButton::CLeft => 19,
         VirtualButton::CRight => 20,
+        VirtualButton::L3 => 21,
+        VirtualButton::R3 => 22,
     }
 }
 
@@ -454,11 +479,13 @@ pub(crate) fn button_label(button: VirtualButton) -> &'static str {
         VirtualButton::CDown => "C Down",
         VirtualButton::CLeft => "C Left",
         VirtualButton::CRight => "C Right",
+        VirtualButton::L3 => "L3",
+        VirtualButton::R3 => "R3",
     }
 }
 
 // Face buttons follow physical positions: Z=Cross, X=Circle, A=Square, S=Triangle.
-static PLAYSTATION_BINDINGS: [ButtonBinding; 14] = [
+static PS2_BINDINGS: [ButtonBinding; 16] = [
     binding(VirtualButton::Up, &[Keycode::Up], &[Scancode::Up]),
     binding(VirtualButton::Down, &[Keycode::Down], &[Scancode::Down]),
     binding(VirtualButton::Left, &[Keycode::Left], &[Scancode::Left]),
@@ -481,6 +508,9 @@ static PLAYSTATION_BINDINGS: [ButtonBinding; 14] = [
         &[Keycode::Backspace, Keycode::RShift, Keycode::LShift],
         &[Scancode::Backspace, Scancode::RShift, Scancode::LShift],
     ),
+    // PS2 only.
+    binding(VirtualButton::L3, &[Keycode::C], &[Scancode::C]),
+    binding(VirtualButton::R3, &[Keycode::V], &[Scancode::V]),
 ];
 
 #[cfg(test)]
@@ -527,8 +557,21 @@ mod tests {
     }
 
     #[test]
+    fn ps2_right_stick_and_clicks_leave_movement_neutral() {
+        let mut keys = InputState::default();
+        let frame = keys.keyboard_frame(SystemKind::PlayStation2, |k| {
+            matches!(k, Scancode::J | Scancode::I | Scancode::C | Scancode::V)
+        });
+        assert_eq!(frame.right_stick, (-32767, -32767));
+        assert_eq!(frame.stick, (0, 0));
+        assert!(frame.buttons[button_index(VirtualButton::L3)]);
+        assert!(frame.buttons[button_index(VirtualButton::R3)]);
+        assert_eq!(frame.buttons.iter().filter(|&&b| b).count(), 2);
+    }
+
+    #[test]
     fn ps2_keyboard_stick_buffers_only_new_presses_until_field_start() {
-        for key in [Scancode::Right, Scancode::Kp6] {
+        for key in [Scancode::Right, Scancode::Kp6, Scancode::L] {
             let mut state = InputState::default();
             let mut poll = |down, start| {
                 let mut frame = state.mapped_frame(
@@ -537,7 +580,11 @@ mod tests {
                     &Assignments::default(),
                 );
                 state.ps2_keyboard_stick(&mut frame, start);
-                frame.stick
+                if key == Scancode::L {
+                    frame.right_stick
+                } else {
+                    frame.stick
+                }
             };
             poll(true, false);
             poll(false, false);

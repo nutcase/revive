@@ -254,6 +254,11 @@ impl Machine {
             iop.sio2.stick = [x, y];
         }
     }
+    pub fn set_pad_right_stick(&mut self, x: i16, y: i16) {
+        if let Some(iop) = &mut self.iop {
+            iop.sio2.right_stick = [x, y];
+        }
+    }
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
     /// At Yield, a completed 2× image can be read while the next is rendering.

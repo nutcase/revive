@@ -722,6 +722,8 @@ to quit. Saving a slot while stopped by an error is disabled.
 | PS2 action | Keyboard | SDL gamepad |
 | --- | --- | --- |
 | Left stick | Arrow keys or numeric keypad | Left stick |
+| Right stick | I / J / K / L (up / left / down / right) | Right stick |
+| L3 / R3 | C / V or Option (Alt) + keypad − / + | Left / right stick click |
 | D-pad | Arrow keys or numeric keypad | D-pad |
 | Start / Select | Enter or Space / Shift or Backspace | Start / Back |
 | Cross / Circle | Z / X | Bottom / right |
@@ -731,10 +733,12 @@ to quit. Saving a slot while stopped by an error is disabled.
 
 Use F2 to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
-Games using SIO2 can poll the left analog stick on the first pad.
-The gamepad D-pad and left stick operate independently. Arrow keys and
+The Gamepad tab shows both sticks after deadzone correction. X increases
+to the right and Y increases downwards. Both axes read zero at rest.
+Games using SIO2 can poll both analog sticks on the first pad.
+The gamepad D-pad and both sticks operate independently. Arrow keys and
 numeric keypad directions also supply full stick deflection when the
-physical stick is centered. The right stick stays centered. Button pressure is
+physical left stick is centered. Button pressure is
 either zero or full. Rumble is unavailable.
 
 Press `Tab` and open **Cheat Search**. Choose 8, 16 or 32 bits, enter a

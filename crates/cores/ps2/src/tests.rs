@@ -439,10 +439,12 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
     // No IOP in this fixture, so the v9 DSP suffix is None.
-    let v8 = raw.strip_suffix(&[0][..]).unwrap();
+    let v9 = raw.strip_suffix(&[0, 0][..]).unwrap();
+    let v8 = v9.strip_suffix(&[0][..]).unwrap();
     let v7 = v8.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
     let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
     for (version, body, expected) in [
+        (b"RVPS2ST9", v9, filters),
         (b"RVPS2ST8", v8, filters),
         (b"RVPS2ST7", v7, filters),
         (b"RVPS2ST6", v6, [0; 2]),
@@ -453,7 +455,7 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         stream.write_all(body).unwrap();
         m.load_state(&stream.finish().unwrap()).unwrap();
         assert_eq!(m.gs.state.filter, expected);
-        if version == b"RVPS2ST8" {
+        if version == b"RVPS2ST8" || version == b"RVPS2ST9" {
             assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
             assert_eq!(m.gs.state.fog, 77);
             continue;
@@ -462,6 +464,23 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         assert_eq!(m.gs.state.fog, 0);
         assert!(m.gs.strip.iter().all(|v| v.fog == 0));
     }
+}
+
+#[test]
+fn pad_snapshot_preserves_both_sticks_and_clicks() {
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    m.set_pad_stick(4000, -5000);
+    m.set_pad_right_stick(-21000, 12000);
+    m.set_pad_buttons(6);
+    let saved = m.save_state().unwrap();
+    m.set_pad_stick(0, 0);
+    m.set_pad_right_stick(0, 0);
+    m.set_pad_buttons(0);
+    m.load_state(&saved).unwrap();
+    let pad = &m.iop.as_ref().unwrap().sio2;
+    assert_eq!(pad.stick, [4000, -5000]);
+    assert_eq!(pad.right_stick, [-21000, 12000]);
+    assert_eq!(pad.buttons, 6);
 }
 
 #[test]

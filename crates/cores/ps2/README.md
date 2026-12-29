@@ -156,6 +156,7 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 10 saves the right stick position. Older snapshots restore it centered.
   Version 9 saves ADPCM interpolation history, reverb cursors and filter
   state. Earlier snapshots start with zeroed filter history.
   Version 8 saves FOGCOL, FOG and the fog coefficients of pending vertices.
@@ -307,7 +308,7 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   interrupts, frame counter and HCCA frame writes. There is no endpoint
   processing, USB device emulation or host USB access. SIO2 separately
   supports one pad on port 0 with FIFO and DMA transfers. Direct polls
-  support configuration, left-stick axes and binary pressure values.
+  support configuration, both sticks, L3/R3 and binary pressure values.
   The firmware's built-in pad RPC service remains digital.
 - VIF0 and VIF1 handle MPG and unmasked V2-16 and V4-32/16/8 UNPACK
   with sign extension and destination skipping. VIF1 MSCAL, MSCALF and

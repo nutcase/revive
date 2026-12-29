@@ -7,6 +7,8 @@ pub(super) struct Sio2 {
     #[serde(skip)]
     pub stick: [i16; 2],
     #[serde(skip)]
+    pub right_stick: [i16; 2],
+    #[serde(skip)]
     pub pad: Pad,
     #[serde(skip)]
     pub dma: [[u32; 3]; 2],
@@ -25,7 +27,13 @@ pub(super) struct Pad {
 }
 
 impl Pad {
-    fn reply(&mut self, buttons: u16, stick: [i16; 2], request: &[u8]) -> Option<[u8; 21]> {
+    fn reply(
+        &mut self,
+        buttons: u16,
+        stick: [i16; 2],
+        right_stick: [i16; 2],
+        request: &[u8],
+    ) -> Option<[u8; 21]> {
         let [1, command, _, args @ ..] = request else {
             return None;
         };
@@ -47,7 +55,7 @@ impl Pad {
             }
             result[3..5].copy_from_slice(&(!buttons).to_le_bytes());
             if self.analog {
-                result[5..7].fill(128);
+                result[5..7].copy_from_slice(&right_stick.map(|v| ((v as i32 + 32768) >> 8) as u8));
                 result[7..9].copy_from_slice(&stick.map(|v| ((v as i32 + 32768) >> 8) as u8));
             }
             if self.pressure && *command == 0x42 {
@@ -146,8 +154,12 @@ impl Sio2 {
                             ));
                         }
                         let reply = if desc & 3 == 0 {
-                            self.pad
-                                .reply(self.buttons, self.stick, &data.make_contiguous()[..tx])
+                            self.pad.reply(
+                                self.buttons,
+                                self.stick,
+                                self.right_stick,
+                                &data.make_contiguous()[..tx],
+                            )
                         } else {
                             None
                         };
@@ -203,7 +215,7 @@ mod tests {
             ..Pad::default()
         };
         for (axes, expected) in [([i16::MIN, i16::MAX], [0, 255]), ([0, -16384], [128, 64])] {
-            let reply = pad.reply(0, axes, &[1, 0x42, 0]).unwrap();
+            let reply = pad.reply(0, axes, [0; 2], &[1, 0x42, 0]).unwrap();
             assert_eq!(reply[1], 0x73);
             assert_eq!(reply[5..7], [128; 2]);
             assert_eq!(reply[7..9], expected);
@@ -213,7 +225,9 @@ mod tests {
     fn configure_pressure_mode_then_poll_through_padded_dma() {
         let mut s = Sio2::default();
         let mut ram = [0; 128];
-        s.buttons = 1 << 14;
+        s.buttons = (1 << 14) | (1 << 1) | (1 << 2);
+        s.stick = [16384, -16384];
+        s.right_stick = [i16::MIN, i16::MAX];
         let mut send = |cmd: u8, args: [u8; 3]| {
             ram[..6].copy_from_slice(&[1, cmd, 0, args[0], args[1], args[2]]);
             s.write(0x68, 0x3bc, 4).unwrap();
@@ -231,10 +245,7 @@ mod tests {
         send(0x4f, [255, 255, 3]);
         send(0x43, [0; 3]);
         let reply = send(0x42, [0; 3]);
-        assert_eq!(
-            &reply[..9],
-            &[255, 0x79, 0x5a, 255, 0xbf, 128, 128, 128, 128]
-        );
+        assert_eq!(&reply[..9], &[255, 0x79, 0x5a, 0xf9, 0xbf, 0, 255, 192, 64]);
         assert_eq!(reply[15], 255);
         assert_eq!(reply[16], 0);
         assert_eq!(reply[21], 255);

@@ -22,6 +22,7 @@ pub struct Ps2Adapter {
     title: String,
     bios: PathBuf,
     stick: (i16, i16),
+    right_stick: (i16, i16),
     buttons: u16,
     taps: u16,
     field_start: bool,
@@ -91,6 +92,7 @@ impl Ps2Adapter {
             title: rom_stem(path),
             bios,
             stick: (0, 0),
+            right_stick: (0, 0),
             buttons: 0,
             taps: 0,
             field_start: true,
@@ -165,6 +167,8 @@ impl Ps2Adapter {
             let (keys, (x, y)) = self.sample_pad();
             self.machine.set_pad_buttons(keys);
             self.machine.set_pad_stick(x, y);
+            self.machine
+                .set_pad_right_stick(self.right_stick.0, self.right_stick.1);
         }
         let result = self.machine.run_slice(350_000).inspect_err(|error| {
             self.fault = Some(error.clone());
@@ -262,6 +266,10 @@ impl Ps2Adapter {
         }
     }
 
+    pub fn set_right_stick(&mut self, x: i16, y: i16) {
+        self.right_stick = (x, y);
+    }
+
     pub fn set_button(&mut self, player: u8, button: VirtualButton, pressed: bool) {
         if player != 1 {
             return;
@@ -270,6 +278,8 @@ impl Ps2Adapter {
         let mask = 1
             << match button {
                 Select => 0,
+                L3 => 1,
+                R3 => 2,
                 Start => 3,
                 Up => 4,
                 Right => 5,
@@ -297,6 +307,8 @@ impl Ps2Adapter {
         self.buttons = 0;
         self.taps = 0;
         self.stick = (0, 0);
+        self.right_stick = (0, 0);
+        self.machine.set_pad_right_stick(0, 0);
         self.machine.set_pad_stick(0, 0);
         self.machine.set_pad_buttons(0);
     }
@@ -460,6 +472,7 @@ mod tests {
             bios: PathBuf::new(),
             title: String::new(),
             stick: (0, 0),
+            right_stick: (0, 0),
             buttons: 0,
             taps: 0,
             field_start: true,
@@ -477,6 +490,8 @@ mod tests {
         assert_eq!(adapter.buttons, 0);
         for (button, bit) in [
             (Select, 0),
+            (L3, 1),
+            (R3, 2),
             (Start, 3),
             (Up, 4),
             (Right, 5),
@@ -495,8 +510,10 @@ mod tests {
             assert_eq!(adapter.buttons, 1 << bit);
             adapter.set_button(1, button, false);
         }
-        assert_eq!(adapter.taps, 0xfff9);
+        assert_eq!(adapter.taps, 0xffff);
+        adapter.set_right_stick(30000, -20000);
         adapter.release_input();
+        assert_eq!(adapter.right_stick, (0, 0));
         assert_eq!(adapter.taps, 0);
         adapter.set_button(1, Start, true);
         adapter.set_button(1, Down, true);

@@ -418,6 +418,8 @@ fn sg1000_button(button: VirtualButton) -> Option<SgButton> {
         | VirtualButton::Mode
         | VirtualButton::L2
         | VirtualButton::R2
+        | VirtualButton::L3
+        | VirtualButton::R3
         | VirtualButton::CUp
         | VirtualButton::CDown
         | VirtualButton::CLeft
@@ -444,6 +446,8 @@ fn mastersystem_button(button: VirtualButton) -> Option<SmsButton> {
         | VirtualButton::Mode
         | VirtualButton::L2
         | VirtualButton::R2
+        | VirtualButton::L3
+        | VirtualButton::R3
         | VirtualButton::CUp
         | VirtualButton::CDown
         | VirtualButton::CLeft

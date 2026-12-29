@@ -263,6 +263,8 @@ pub enum VirtualButton {
     CDown,
     CLeft,
     CRight,
+    L3,
+    R3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
