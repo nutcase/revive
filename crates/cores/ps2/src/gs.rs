@@ -1523,11 +1523,11 @@ impl Graphics {
                     if st.end > st.cursor && (size != 1 || width >= stride) {
                         // A larger upload may cover a former palette even
                         // when its destination base precedes the CLUT.
-                        for (_, layout) in st
+                        for (&block, layout) in st
                             .pitches
                             .range_mut((st.cursor / 256) as u16..st.end.div_ceil(256) as u16)
                         {
-                            if *layout == CLUT_8X2 {
+                            if *layout == CLUT_8X2 && st.cursor < usize::from(block) * 256 + 64 {
                                 *layout = 0;
                             }
                         }
@@ -1543,10 +1543,16 @@ impl Graphics {
                             }
                         }
                     }
+                    // The compact palette only occupies the first 64 bytes
+                    // of a block. An offset transfer can leave it intact.
+                    let keep_palette = st.cursor >= usize::from(base) * 256 + 64
+                        && st.pitches.get(&base) == Some(&CLUT_8X2);
                     if buffer >> 24 & 63 == 0 && skip == 0 && (width, height) == (8, 2) {
                         st.pitches.insert(base, CLUT_8X2);
                     } else if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
-                        st.pitches.insert(base, 0x8000);
+                        if !keep_palette {
+                            st.pitches.insert(base, 0x8000);
+                        }
                         // TEX0 can start on a later row of PSMCT32 pages.
                         // At each full-width row boundary the linear backing
                         // and GS block offsets coincide, so indexed_word can
@@ -1556,11 +1562,11 @@ impl Graphics {
                                 st.pitches.insert((at / 256) as u16, 0x8000);
                             }
                         }
-                    } else if size == 1 {
+                    } else if size == 1 && !keep_palette {
                         st.pitches.insert(base, stride.max(width) as u16);
                     } else if size == 0 && skip == 0 {
                         st.pitches.insert(base, width as u16);
-                    } else {
+                    } else if !keep_palette {
                         st.pitches.remove(&base);
                     }
                     for page in st.cursor.div_ceil(8192)..span.div_ceil(8192) {
@@ -2695,6 +2701,15 @@ mod tests {
             Raster::new(&gs.state, None).linear_entry(&gs.state.vram, 0),
             14
         );
+
+        // A write just beyond the 16 palette entries shares the same DBP.
+        gs.register(0x51, 16 << 32).unwrap();
+        gs.register(0x52, (1 << 32) | 1).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 1).unwrap();
+        gs.push(0).unwrap();
+        assert_eq!(gs.state.sample(0, 0), [128; 4]);
+        gs.register(0x51, 0).unwrap();
 
         // In a 16x16 CSM1 upload, index 14 is stored at word 22.
         gs.register(0x52, (16 << 32) | 16).unwrap();
