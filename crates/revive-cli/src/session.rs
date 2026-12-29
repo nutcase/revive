@@ -20,7 +20,9 @@ impl CheatPaths {
             },
             None => Self {
                 active: default_cheat_path(system, rom_path),
-                legacy_fallback: Some(legacy_cheat_path(rom_path)),
+                // PS2 never used legacy files. A same-name PS1 file can also target "ram".
+                legacy_fallback: (system != SystemKind::PlayStation2)
+                    .then(|| legacy_cheat_path(rom_path)),
             },
         }
     }
@@ -59,9 +61,7 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
     println!("Loaded      : {}", rom_path.display());
     println!("System      : {}", core.system().label());
     println!("Title       : {}", core.title());
-    if core.system() != SystemKind::PlayStation2 {
-        println!("Cheats      : {}", cheat_path.display());
-    }
+    println!("Cheats      : {}", cheat_path.display());
     for region in core.memory_regions() {
         println!(
             "Memory      : {} ({}, {} bytes)",

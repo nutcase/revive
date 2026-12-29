@@ -3,7 +3,7 @@
 use crate::{
     paths::rom_stem,
     slots::{atomic_write, Slots},
-    FrameView, PixelFormat, Result, SystemKind, VirtualButton,
+    FrameView, MemoryRegion, PixelFormat, Result, SystemKind, VirtualButton,
 };
 use ps2_core::{Machine, SliceResult, ROM_BYTES};
 use std::{
@@ -104,6 +104,23 @@ impl Ps2Adapter {
     }
     pub fn bios_path(&self) -> &Path {
         &self.bios
+    }
+    pub fn memory_regions(&self) -> Vec<MemoryRegion> {
+        vec![MemoryRegion {
+            id: "ram",
+            label: "PS2 EE Main RAM",
+            len: self.machine.ram().len(),
+            writable: true,
+        }]
+    }
+    pub fn read_memory(&self, region_id: &str) -> Option<&[u8]> {
+        (region_id == "ram").then(|| self.machine.ram())
+    }
+    pub fn write_memory_byte(&mut self, region_id: &str, offset: usize, value: u8) -> bool {
+        region_id == "ram" && self.machine.write_ram(offset, value)
+    }
+    pub fn at_field_start(&self) -> bool {
+        self.field_start
     }
     pub fn sectors_read(&self) -> u64 {
         self.machine.sectors_read()

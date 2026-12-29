@@ -113,6 +113,19 @@ impl Machine {
             .ok_or("No PS2 disc mounted")?
             .digest()
     }
+    /// Physical EE main RAM in guest byte order, excluding mirrors and MMIO.
+    pub fn ram(&self) -> &[u8] {
+        &self.mem.ram
+    }
+
+    pub fn write_ram(&mut self, offset: usize, value: u8) -> bool {
+        let Some(byte) = self.mem.ram.get_mut(offset) else {
+            return false;
+        };
+        *byte = value;
+        true
+    }
+
     pub fn sectors_read(&self) -> u64 {
         self.iop.as_ref().map_or(0, |i| i.drive.sectors_read)
     }

@@ -63,14 +63,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let core = CoreInstance::load_rom_with_audio(&rom_path, options.system, !options.no_audio)?;
     let cheat_paths = CheatPaths::resolve(options.cheat_path.as_deref(), core.system(), &rom_path);
-    let cheats = if core.system() == SystemKind::PlayStation2 {
-        if options.cheat_path.is_some() {
-            return Err("PS2 cheats are unavailable".into());
-        }
-        CheatManager::new()
-    } else {
-        cheat_paths.load(options.cheat_path.is_some())?
-    };
+    let cheats = cheat_paths.load(options.cheat_path.is_some())?;
 
     print_session_banner(&core, &rom_path, cheat_paths.active());
     run_session(core, |core| {
@@ -393,6 +386,8 @@ fn run_sdl_loop(
                 }
                 // Audio and input still advance every field. Only the
                 // completed 2x scanout is stable between GS redraws.
+                // A repeated 2x scanout can still have fresh EE memory.
+                cheat_panel.invalidate_memory();
                 let frame = ps2.enhanced_frame_id();
                 core_changed |= frame.is_none() || frame != uploaded_ps2_frame;
             } else {
@@ -537,15 +532,34 @@ fn run_sdl_loop(
 }
 
 fn apply_cheats(core: &mut CoreInstance, cheats: &CheatManager) -> bool {
+    // PS2 can pause between slices or fault during a field. Only freeze
+    // at a field boundary, both before and after running the guest.
+    if matches!(core, CoreInstance::PlayStation2(ps2) if !ps2.at_field_start() || ps2.fault().is_some())
+    {
+        return false;
+    }
     let mut changed = false;
     for entry in cheats.enabled_entries() {
         let offset = entry.offset as usize;
-        if core
-            .read_memory(&entry.region)
-            .and_then(|bytes| bytes.get(offset))
-            != Some(&entry.value)
+        if !entry.width.fits(entry.value)
+            || (entry.width != revive_cheat::Width::Byte
+                && core.system() != SystemKind::PlayStation2)
         {
-            changed |= core.write_memory_byte(&entry.region, offset, entry.value);
+            continue;
+        }
+        let bytes = entry.value.to_le_bytes();
+        let bytes = &bytes[..entry.width.len_bytes()];
+        // Reject a truncated range before writing even the first byte.
+        let Some(current) = core
+            .read_memory(&entry.region)
+            .and_then(|ram| ram.get(offset..)?.get(..bytes.len()))
+        else {
+            continue;
+        };
+        if current != bytes {
+            for (i, &byte) in bytes.iter().enumerate() {
+                changed |= core.write_memory_byte(&entry.region, offset + i, byte);
+            }
         }
     }
     changed
@@ -601,6 +615,110 @@ mod tests {
             }
             assert_eq!(std::fs::read(&save).unwrap()[0], value);
         }
+    }
+
+    fn check_ps2_cheats(core: &mut CoreInstance) {
+        use revive_cheat::Width;
+        crate::cheat_panel::tests::check_ps2_panel(core);
+        let len = 32 * 1024 * 1024;
+        let region = &core.memory_regions()[0];
+        assert!(region.writable && region.id == "ram" && region.len == len);
+        assert!(!core.write_memory_byte("ram", len, 0));
+        assert!(core.read_memory("bios").is_none());
+        assert!(!core.write_memory_byte("bios", 0, 0));
+        let offset = len - 8;
+        let original = core.read_memory("ram").unwrap()[offset..].to_vec();
+        let mut cheats = CheatManager::new();
+        cheats.add_value("ram", offset as u32, Width::Word, 0x89abcdef, "word".into());
+        cheats.add_value(
+            "ram",
+            (offset + 4) as u32,
+            Width::Half,
+            0x1234,
+            "half".into(),
+        );
+        cheats.add("ram", (offset + 6) as u32, 42, "byte".into());
+        cheats.add_value(
+            "ram",
+            (offset + 7) as u32,
+            Width::Half,
+            0xbeef,
+            "truncated".into(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cheats.json");
+        cheats.save_to_file(&path).unwrap();
+        let paths = CheatPaths::resolve(Some(&path), core.system(), Path::new("disc.iso"));
+        let mut cheats = paths.load(true).unwrap();
+        assert!(apply_cheats(core, &cheats));
+        assert_eq!(
+            &core.read_memory("ram").unwrap()[offset..],
+            &[0xef, 0xcd, 0xab, 0x89, 0x34, 0x12, 42, original[7]]
+        );
+        assert!(!apply_cheats(core, &cheats));
+        let mut search = revive_cheat::CheatSearch::new(len);
+        search.set_width(Width::Word);
+        search.apply_filter(
+            revive_cheat::SearchFilter::Equal(0x89abcdef),
+            core.read_memory("ram").unwrap(),
+        );
+        core.write_memory_byte("ram", offset, 0);
+        search.apply_filter(
+            revive_cheat::SearchFilter::Decreased,
+            core.read_memory("ram").unwrap(),
+        );
+        assert_eq!(search.candidate_count(), 1);
+        assert_eq!(search.candidate(0), Some(offset as u32));
+        assert!(apply_cheats(core, &cheats));
+        cheats.entries[0].enabled = false;
+        core.write_memory_byte("ram", offset, 0);
+        assert!(!apply_cheats(core, &cheats));
+        for (i, byte) in original.into_iter().enumerate() {
+            core.write_memory_byte("ram", offset + i, byte);
+        }
+    }
+
+    #[test]
+    fn ps2_cheats_roundtrip_freeze_and_reject_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let mut disc = vec![0; 17 * 2048];
+        let pvd = &mut disc[16 * 2048..];
+        pvd[..7].copy_from_slice(b"\x01CD001\x01");
+        pvd[80] = 17;
+        pvd[87] = 17;
+        pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+        std::fs::write(&iso, disc).unwrap();
+        std::fs::write(
+            dir.path().join("OpenPS2BIOS-0.8-revive-v2.bin"),
+            vec![0; 4 * 1024 * 1024],
+        )
+        .unwrap();
+        let mut core = CoreInstance::load_rom(&iso, None).unwrap();
+        check_ps2_cheats(&mut core);
+        let CoreInstance::PlayStation2(ps2) = &mut core else {
+            unreachable!()
+        };
+        assert!(!ps2.step_slice().unwrap());
+        let mut cheats = CheatManager::new();
+        let old = core.read_memory("ram").unwrap()[0];
+        cheats.add("ram", 0, !old, "mid-field".into());
+        assert!(!apply_cheats(&mut core, &cheats));
+        assert_eq!(core.read_memory("ram").unwrap()[0], old);
+    }
+
+    #[test]
+    #[ignore = "requires a local PS2 ISO and slot 1"]
+    fn local_ps2_cheats() {
+        let iso = std::env::var_os("REVIVE_PS2_TEST_ISO").unwrap();
+        let mut core = CoreInstance::load_rom(Path::new(&iso), None).unwrap();
+        // Cargo starts tests in the crate directory. Run this opt-in test alone.
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let loaded = core.load_state_from_slot(1);
+        std::env::set_current_dir(old).unwrap();
+        loaded.unwrap();
+        check_ps2_cheats(&mut core);
     }
 
     #[test]

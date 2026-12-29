@@ -409,8 +409,8 @@ cheats/snes/Super F1 Circus Gaiden (Japan)/cheats.json
 cheats/megadrive/Sonic The Hedgehog/cheats.json
 ```
 
-If `--cheats <path>` is specified, that path is used instead. If an old
-`cheats/<rom>.json` file exists, Revive uses it as a load fallback.
+If `--cheats <path>` is specified, that path is used instead. Systems other than PS2 also
+look for an old `cheats/<rom>.json` file as a fallback.
 
 ## Cheat JSON Format
 
@@ -439,6 +439,7 @@ Main region IDs:
 - Game Boy: `wram`, `vram`, `oam`, `hram`, `cart_ram`
 - Game Boy Color: `wram`, `vram`, `oam`, `hram`, `cart_ram`
 - Game Boy Advance: `ewram`, `iwram`, `pram`, `vram`, `oam`
+- PlayStation 2: `ram` (32 MiB EE main RAM, little-endian)
 - Nintendo 64: `rdram` (guest big-endian byte addresses)
 
 Game Boy / Game Boy Color `cart_ram` appears only when the cartridge exposes
@@ -727,12 +728,29 @@ to quit. Saving a slot while stopped by an error is disabled.
 | L1 / R1 | Q / W | Shoulders |
 | L2 / R2 | E / R | Triggers |
 
-Use F2 or Tab to pause and edit keypad and gamepad assignments. Save writes
+Use F2 to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
 Games using SIO2 can poll the left analog stick on the first pad.
 The D-pad and arrow keys also supply full stick deflection when the
 stick is centered. The right stick stays centered. Button pressure is
-either zero or full. Rumble and cheats are unavailable.
+either zero or full. Rumble is unavailable.
+
+Press `Tab` and open **Cheat Search**. Choose 8, 16 or 32 bits, enter a
+decimal value or a hexadecimal value prefixed with `0x`, and click **Apply**.
+Searches use unsigned values at naturally aligned offsets. Change the value
+in the game, then filter again to narrow the list. **Snapshot** sets a baseline
+for comparisons such as **Decreased**. Changing the size resets the search.
+Use **Add** to freeze a result. Active values are edited in hexadecimal.
+**Save** writes `cheats/ps2/<ISO stem>/cheats.json`, loaded on the next launch.
+PS2 JSON entries use `"region": "ram"` and an optional `"width": "16"` or
+`"width": "32"`. Omitting the width selects 8 bits. Offsets and values are
+decimal JSON numbers. Enabled entries apply before and after each field.
+
+**Hex Viewer** accepts hexadecimal byte offsets from `00000000` through
+`01FFFFFF`, optionally prefixed with `ram:`. Click **Refresh** for a new
+snapshot or enable **Auto** for continuous updates. **Set** edits one byte.
+Only physical EE RAM offsets are supported. Encrypted cheat device codes
+and PNACH scripts are not supported.
 
 - **Audio** mixes SPU2 ADPCM voices and streamed PCM at 48 kHz stereo.
   Playback starts with a 50 ms buffer. When emulation falls behind,

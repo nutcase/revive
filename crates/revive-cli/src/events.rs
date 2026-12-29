@@ -162,11 +162,7 @@ fn handle_key_down(
     }
     if key == Keycode::Tab {
         egui::Popup::close_all(egui_ctx);
-        if core.system() == revive_core::SystemKind::PlayStation2 {
-            cheat_panel.toggle_controls();
-        } else {
-            cheat_panel.toggle();
-        }
+        cheat_panel.toggle();
         return;
     }
     if cheat_panel.controls_open() {
