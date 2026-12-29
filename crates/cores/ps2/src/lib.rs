@@ -236,7 +236,11 @@ impl Machine {
         while left > 0 {
             if left >= 32 {
                 if self.pc & 0xc000_0000 == 0x8000_0000 {
-                    let skipped = self.skip_idle(left)?;
+                    let (skipped, stopped) = self.skip_idle(left)?;
+                    if stopped {
+                        self.gs.finish()?;
+                        return Ok(SliceResult::Break);
+                    }
                     if skipped != 0 {
                         left -= skipped;
                         continue;

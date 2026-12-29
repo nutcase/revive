@@ -829,6 +829,36 @@ fn idle_pair() -> Machine {
 }
 
 #[test]
+fn card_reply_replaces_cached_ee_code_and_idle_branches_before_fetch() {
+    for idle in [false, true] {
+        let setup = || {
+            let mut m = idle_pair();
+            // The third IOP tick (EE instruction 18) reads card information
+            // directly into EE RAM. The reply clears bytes 8..64.
+            let code = [0x3c08_1f81u32, 0x2409_0078, 0xad09_8408];
+            m.mem.rom[..12].copy_from_slice(code.map(u32::to_le_bytes).as_flattened());
+            let card = &mut m.iop.as_mut().unwrap().card;
+            card.addr = 0x200;
+            card.len = 32;
+            m.mem.iop_ram[0x21c..0x220].copy_from_slice(&0x13cu32.to_le_bytes());
+            m.phase = 6;
+            m.pc = if idle { 0x8000_0148 } else { 0x8000_0104 };
+            m.next_pc = m.pc + 4;
+            let op = if idle { 0x1000_ffffu32 } else { 13 }; // self-branch or BREAK
+            m.mem.write(0x148, &op.to_le_bytes()).unwrap();
+            m
+        };
+        let (mut fast, mut reference) = (setup(), setup());
+        for _ in 0..64 {
+            assert!(!reference.step().unwrap());
+        }
+        assert_eq!(fast.run_slice(64).unwrap(), SliceResult::Yield);
+        assert_eq!(fast.pc, reference.pc);
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    }
+}
+
+#[test]
 fn active_ee_batches_preserve_partial_iop_loops_and_device_ticks() {
     let setup = || {
         let mut m = idle_pair();
@@ -1129,7 +1159,7 @@ fn idle_batch_matches_single_steps_across_timers_audio_and_blanking() {
         m
     };
     let (mut fast, mut reference) = (setup(), setup());
-    assert_eq!(fast.skip_idle(400).unwrap(), 51);
+    assert_eq!(fast.skip_idle(400).unwrap(), (51, false));
     for _ in 0..51 {
         reference.step().unwrap();
     }

@@ -54,6 +54,8 @@ impl Machine {
             let regular = begin == until;
             if regular {
                 self.tick_iop()?;
+                // A card RPC can write directly into EE RAM without SIF DMA.
+                code = crate::cpu::InstructionCache::new();
                 active = self.io.links.iter().any(crate::sif::Link::active);
                 until = if active {
                     begin + 1
@@ -93,7 +95,7 @@ impl Machine {
         Ok((elapsed, false))
     }
 
-    pub(super) fn skip_idle(&mut self, budget: u32) -> Result<u32, String> {
+    pub(super) fn skip_idle(&mut self, budget: u32) -> Result<(u32, bool), String> {
         // Only inspect a direct kernel mapping of main RAM. A self-branch
         // followed by NOP has no state changes other than PC and delay.
         let p = kernel_alias(self.pc) as usize;
@@ -103,13 +105,14 @@ impl Machine {
             || p == self.pc as usize
             || self.mem.ram.get(p..p + 8) != Some(&0x1000_ffffu64.to_le_bytes())
         {
-            return Ok(0);
+            return Ok((0, false));
         }
         let limit = self.quiet_limit(budget);
         if limit == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut elapsed = limit;
+        let mut replaced = false;
         if let Some(iop) = &mut self.iop {
             let phase = u32::from(self.phase);
             let iop_ticks = (limit + phase) / 8;
@@ -124,21 +127,32 @@ impl Machine {
                 iop.step(&mut self.mem, &mut self.io)
                     .map_err(|e| format!("IOP at {pc:#010x}: {e}"))?;
                 left -= 1;
+                // The paired EE fetch happens after this tick. A direct
+                // card reply may have replaced either word of the loop.
+                replaced = self.mem.ram[p..p + 8] != 0x1000_ffffu64.to_le_bytes();
                 // The IOP can arm a new SIF transfer. Stop before its first
                 // tick could write EE memory or assert the DMA interrupt.
-                if self.io.links.iter().any(crate::sif::Link::active) {
+                if replaced || self.io.links.iter().any(crate::sif::Link::active) {
                     elapsed = (iop_ticks - left) * 8 - phase;
                     break;
                 }
             }
             self.phase = ((phase + elapsed) % 8) as u8;
         }
-        self.advance_clocks(elapsed);
-        if elapsed & 1 != 0 {
+        let skipped = elapsed - u32::from(replaced);
+        if skipped != 0 {
+            self.advance_clocks(skipped);
+        }
+        if skipped & 1 != 0 {
             self.next_pc = self.pc;
             self.pc += 4;
             self.delay = true;
         }
-        Ok(elapsed)
+        let pc = self.pc;
+        let stopped = replaced
+            && self
+                .execute()
+                .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+        Ok((elapsed, stopped))
     }
 }
