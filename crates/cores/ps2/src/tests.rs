@@ -987,6 +987,35 @@ fn vector_mac_masks_negative_zero_and_wait_preserves_flags() {
 }
 
 #[test]
+fn active_iop_batches_match_steps_across_timer_reads_and_delayed_loads() {
+    let setup = || {
+        let mut m = idle_pair();
+        let words = [
+            0x3c08_1f80u32, // lui t0,0x1f80
+            0x8d09_14a0,    // lw t1,Timer5(t0)
+            0x254a_0001,    // addiu t2,t2,1
+            0xac09_0100,    // sw t1,256(zero)
+            0x8c0b_0100,    // lw t3,256(zero)
+            0x256c_0001,    // addiu t4,t3,1 (previous t3)
+            0x0800_0001,    // j 4
+            0x256d_0001,    // addiu t5,t3,1 (new t3)
+        ];
+        m.mem.iop_ram[..32].copy_from_slice(words.map(u32::to_le_bytes).as_flattened());
+        m.iop.as_mut().unwrap().timer4 = [0, 0x2058, 51, 0];
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    for budget in [101, 6123, 35009] {
+        assert_eq!(fast.run_slice(budget).unwrap(), SliceResult::Yield);
+        for _ in 0..budget {
+            assert!(!reference.step().unwrap());
+        }
+    }
+    assert_ne!(fast.mem.iop_ram[256..260], [0; 4]);
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
 fn idle_batch_matches_single_steps_across_timers_audio_and_blanking() {
     let setup = || {
         let mut m = idle_pair();
@@ -1290,4 +1319,58 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
     enhanced.set_double_resolution(false);
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
+}
+
+#[test]
+fn threaded_gs_fences_finish_readback_and_partial_snapshots() {
+    let setup = |enhanced| {
+        let mut m = rom(&[]);
+        m.set_double_resolution(enhanced);
+        m.io.write(0x1000_e000, 1).unwrap();
+        m
+    };
+    let submit = |m: &mut Machine, words: &[u128]| {
+        m.mem
+            .write(
+                0,
+                &words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        m.io.write(0x1000_a010, 0).unwrap();
+        m.io.write(0x1000_a020, words.len() as u32).unwrap();
+        m.io.write(0x1000_a000, 0x101).unwrap();
+    };
+    let (mut fast, mut reference) = (setup(true), setup(false));
+    let ad = (14u128 << 64) | (1 << 60);
+    let value = 0x12345678_89abcdef_abcdef01_23456789;
+    for m in [&mut fast, &mut reference] {
+        // Leave an incomplete A+D packet at a public slice boundary.
+        submit(m, &[ad | 3, (0x50 << 64), (0x52 << 64) | (1 << 32) | 4]);
+        assert_eq!(m.run_slice(3).unwrap(), SliceResult::Yield);
+    }
+    let saved = fast.save_state().unwrap();
+    assert!(saved == reference.save_state().unwrap());
+    fast.load_state(&saved).unwrap();
+    for m in [&mut fast, &mut reference] {
+        m.gs.begin_slice();
+        for word in [0x53 << 64, (2 << 58) | 1, value, ad | 1, 0x61 << 64] {
+            m.gs.push(word).unwrap();
+        }
+        assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 2);
+        m.gs.write(0x12001000, 2, 4).unwrap();
+        m.gs.push(ad | 1).unwrap();
+        m.gs.push((0x53 << 64) | 1).unwrap();
+        assert_eq!(m.gs.read_image().unwrap(), value.to_le_bytes());
+        m.gs.end_slice().unwrap();
+        assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 0);
+    }
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    submit(&mut fast, &[ad | 1, 0x70 << 64]);
+    let error = fast.run_slice(2).unwrap_err();
+    assert!(error.contains("unsupported GS write 0x70"), "{error}");
+    fast.load_state(&saved).unwrap();
+    assert!(fast.save_state().unwrap() == saved);
 }

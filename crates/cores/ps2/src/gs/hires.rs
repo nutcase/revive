@@ -22,14 +22,72 @@ const BATCH_SIZE: usize = 2048;
 // primitive. The shared queue holds at most 2 MiB of command payload.
 const QUEUE_BATCHES: usize = 32;
 
-#[derive(Clone, Default)]
+// Each native job owns the complete GS while the EE continues. A barrier
+// returns ownership without copying VRAM or depth. No worker owns its sender.
+enum Job {
+    Start(Box<Graphics>),
+    Draw(Batch),
+    Sync(mpsc::Sender<(Box<Graphics>, Result<(), String>)>),
+}
+
+fn native_worker(input: Receiver<Job>) {
+    while let Ok(Job::Start(mut gs)) = input.recv() {
+        let mut result = Ok(());
+        for job in &input {
+            match job {
+                Job::Draw(batch) => {
+                    // Preserve the first error and return the actual GS even
+                    // on failure. Later commands cannot retire past the fault.
+                    if result.is_ok() {
+                        result = batch.iter().try_for_each(|&cmd| match cmd {
+                            Command::Gif(word) => gs.push(word),
+                            _ => unreachable!("only GIF data is asynchronous"),
+                        });
+                    }
+                }
+                Job::Sync(reply) => {
+                    if reply.send((gs, result)).is_err() {
+                        return;
+                    }
+                    break;
+                }
+                Job::Start(_) => unreachable!("GS is already owned by the worker"),
+            }
+        }
+    }
+}
+
+const DISCONNECTED: &str = "Native GS worker disconnected";
+
+#[derive(Clone)]
 pub(crate) struct Feed {
     senders: Vec<SyncSender<Batch>>,
     pending: Vec<Command>,
     pub(crate) stale: bool,
+    native: SyncSender<Job>,
+    pub(super) batching: bool,
+    busy: bool,
 }
 
 impl Feed {
+    fn flush(&mut self) -> Batch {
+        let batch = Arc::new(std::mem::replace(
+            &mut self.pending,
+            Vec::with_capacity(BATCH_SIZE),
+        ));
+        for sender in &self.senders {
+            let _ = sender.send(Arc::clone(&batch));
+        }
+        batch
+    }
+
+    fn submit_gif(&mut self) -> Result<(), String> {
+        let batch = self.flush();
+        self.native
+            .send(Job::Draw(batch))
+            .map_err(|_| DISCONNECTED.into())
+    }
+
     pub(super) fn record(&mut self, cmd: Command) {
         if let Command::Write(p, data, _) = cmd {
             self.stale |=
@@ -37,15 +95,69 @@ impl Feed {
         }
         self.pending.push(cmd);
         if self.pending.len() == BATCH_SIZE || matches!(cmd, Command::Present) {
-            let batch = Arc::new(std::mem::replace(
-                &mut self.pending,
-                Vec::with_capacity(BATCH_SIZE),
-            ));
-            for sender in &self.senders {
-                // A disconnected worker is handled at the next scanout.
-                let _ = sender.send(Arc::clone(&batch));
-            }
+            self.flush();
         }
+    }
+}
+
+impl Graphics {
+    pub(crate) fn begin_slice(&mut self) {
+        if let Some(feed) = &mut self.feed {
+            feed.batching = true;
+        }
+    }
+
+    pub(crate) fn end_slice(&mut self) -> Result<(), String> {
+        if let Some(feed) = &mut self.feed {
+            feed.batching = false;
+        }
+        self.sync_native()
+    }
+
+    pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
+        let feed = self.feed.as_mut().unwrap();
+        if !feed.busy {
+            // Flush earlier synchronous commands to the sample workers only.
+            if !feed.pending.is_empty() {
+                feed.flush();
+            }
+            // Only these registers are observed by the EE between fences.
+            // GIF commands cannot change them. MMIO stays synchronous.
+            feed.busy = true;
+            let mut shell = Self::empty();
+            shell.busdir = self.busdir;
+            shell.frames = self.frames;
+            shell.field_ticks = self.field_ticks;
+            shell.feed = self.feed.take();
+            let gs = Box::new(std::mem::replace(self, shell));
+            let feed = self.feed.as_ref().unwrap();
+            feed.native.send(Job::Start(gs)).map_err(|_| DISCONNECTED)?;
+        }
+        let feed = self.feed.as_mut().unwrap();
+        feed.pending.push(Command::Gif(word));
+        if feed.pending.len() == BATCH_SIZE {
+            feed.submit_gif()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_native(&mut self) -> Result<(), String> {
+        let Some(feed) = self.feed.as_mut().filter(|f| f.busy) else {
+            return Ok(());
+        };
+        if !feed.pending.is_empty() {
+            feed.submit_gif()?;
+        }
+        let (send, reply) = mpsc::channel();
+        feed.native
+            .send(Job::Sync(send))
+            .map_err(|_| DISCONNECTED)?;
+        let (mut gs, result) = reply.recv().map_err(|_| DISCONNECTED)?;
+        feed.busy = false;
+        gs.field_ticks = self.field_ticks;
+        gs.feed = self.feed.take();
+        *self = *gs;
+        result
     }
 }
 
@@ -62,7 +174,7 @@ fn render(
                 Command::ReadImage => {
                     gs.read_image()?;
                 }
-                Command::ResetFifo => gs.reset_fifo(),
+                Command::ResetFifo => gs.reset_fifo()?,
                 Command::Present => {
                     gs.present();
                     if output.send(gs.pixels.clone()).is_err() {
@@ -85,7 +197,18 @@ pub(crate) struct Display2x {
 impl Display2x {
     pub(crate) fn start(native: &mut Graphics) -> std::io::Result<Self> {
         let mut outputs = Vec::new();
-        let mut feed = Feed::default();
+        let (native_tx, input) = mpsc::sync_channel(QUEUE_BATCHES);
+        std::thread::Builder::new()
+            .name("ps2-gs-native".into())
+            .spawn(move || native_worker(input))?;
+        let mut feed = Feed {
+            senders: Vec::new(),
+            pending: Vec::with_capacity(BATCH_SIZE),
+            stale: false,
+            native: native_tx,
+            batching: false,
+            busy: false,
+        };
         // Offsets in GS 12.4 fixed point, relative to the native sample.
         for offset in [(-4, -4), (4, -4), (-4, 4), (4, 4)] {
             let mut gs = native.clone();
@@ -148,6 +271,27 @@ impl Display2x {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_gs_keeps_fifo_order_across_batches_and_reset() {
+        let mut gs = Graphics::new();
+        let _display = Display2x::start(&mut gs).unwrap();
+        gs.begin_slice();
+        for _ in 0..BATCH_SIZE - 1 {
+            gs.push(0).unwrap();
+        }
+        // Split a FINISH packet between a full batch and the final partial one.
+        let tag = (14u128 << 64) | (1 << 60) | 1;
+        gs.push(tag).unwrap();
+        gs.push(0x61 << 64).unwrap();
+        assert_eq!(gs.read(0x12001000, 4).unwrap() & 2, 2);
+        gs.write(0x12001000, 2, 4).unwrap();
+        gs.push(tag).unwrap();
+        gs.reset_fifo().unwrap();
+        gs.finish().unwrap();
+        gs.end_slice().unwrap();
+        assert_eq!(gs.read(0x12001000, 4).unwrap() & 2, 0);
+    }
 
     #[test]
     fn sprite_clears_cover_all_samples_and_filtered_textures_use_subpixels() {

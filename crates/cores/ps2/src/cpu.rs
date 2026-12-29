@@ -194,8 +194,7 @@ impl Machine {
             return self.gs.write(p, value, N);
         }
         if p == 0x10003000 && N == 4 && value == 1 {
-            self.gs.reset_fifo();
-            return Ok(());
+            return self.gs.reset_fifo();
         }
         if (N == 8 && (0x10002000..=0x10002038).contains(&p))
             || (N == 4 && p >> 16 == 0x1000)

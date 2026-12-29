@@ -234,18 +234,9 @@ impl Iop {
         Ok(())
     }
 
-    // A complete NOP / J back / NOP loop restores both PCs and delay flags.
-    // Check the actual RAM words each time. DMA and pending loads can change them
-    // or the CPU state, so leave those to the ordinary interpreter.
-    pub fn skip_idle(&mut self, mem: &Memory, limit: u32) -> u32 {
-        let p = kernel_alias(self.pc) as usize;
-        if limit < 3
-            || self.delay
-            || self.pending != (0, 0)
-            || self.pc & 3 != 0
-            || self.next != self.pc.wrapping_add(4)
-            || p > mem.iop_ram.len() - 12
-            || self.control[0] & self.control[1] != 0
+    // The EE scheduler only enters this path with both SIF links idle.
+    fn quiet_ticks(&self, limit: u32) -> u32 {
+        if self.control[0] & self.control[1] != 0
             || self.cop[13] & 0x400 != 0
             || self.drive.transferring()
             || self.drive.interrupt()
@@ -255,35 +246,92 @@ impl Iop {
         {
             return 0;
         }
-        let code = &mem.iop_ram[p..p + 12];
-        let jump = 0x0800_0000 | ((self.pc >> 2) & 0x03ff_ffff);
-        if code[..4] != [0; 4] || code[4..8] != jump.to_le_bytes() || code[8..] != [0; 4] {
-            return 0;
-        }
-        let [count, mode, target, phase] = &mut self.timer4;
-        let divisor = Self::timer4_divisor(*mode);
-        let until = |v: u32| v.wrapping_sub(*count).wrapping_sub(1);
-        let increments = until(*target).min(until(0));
+        let [count, mode, target, phase] = self.timer4;
+        let divisor = Self::timer4_divisor(mode);
+        let until = |v: u32| v.wrapping_sub(count).wrapping_sub(1);
+        let increments = until(target).min(until(0));
         let timer4 = increments
             .saturating_mul(divisor)
             .saturating_add(divisor - 1)
-            .saturating_sub(*phase);
+            .saturating_sub(phase);
         let timer5 = self.timer[2].wrapping_sub(self.timer[0]).wrapping_sub(1);
-        let bound = limit
+        limit
             .min(timer4)
             .min(timer5)
             .min(self.sound.quiet_ticks())
-            .min(self.usb.quiet_ticks());
-        let ticks = bound - bound % 3;
-        if ticks != 0 {
-            let elapsed = *phase + ticks;
-            *phase = elapsed % divisor;
-            *count += elapsed / divisor;
-            self.timer[0] = self.timer[0].wrapping_add(ticks);
-            self.usb.advance_idle(ticks);
-            self.sound.advance_idle(ticks);
+            .min(self.usb.quiet_ticks())
+    }
+
+    fn advance_devices(&mut self, ticks: u32) {
+        let [count, mode, _, phase] = &mut self.timer4;
+        let divisor = Self::timer4_divisor(*mode);
+        let elapsed = *phase + ticks;
+        *phase = elapsed % divisor;
+        *count += elapsed / divisor;
+        self.timer[0] = self.timer[0].wrapping_add(ticks);
+        self.usb.advance_idle(ticks);
+        self.sound.advance_idle(ticks);
+    }
+
+    // A complete NOP / J back / NOP loop restores both PCs and delay flags.
+    fn idle_loop(&self, mem: &Memory) -> bool {
+        let p = kernel_alias(self.pc) as usize;
+        if self.delay
+            || self.pending != (0, 0)
+            || self.pc & 3 != 0
+            || self.next != self.pc.wrapping_add(4)
+            || p > mem.iop_ram.len() - 12
+        {
+            return false;
         }
-        ticks
+        let code = &mem.iop_ram[p..p + 12];
+        let jump = 0x0800_0000 | ((self.pc >> 2) & 0x03ff_ffff);
+        code[..4] == [0; 4] && code[4..8] == jump.to_le_bytes() && code[8..] == [0; 4]
+    }
+
+    // While the EE waits, execute RAM instructions up to the next device
+    // event. Leave MMIO, COP0 and event cycles to step() with clocks current.
+    pub fn run_quiet(&mut self, mem: &mut Memory, io: &mut Io, limit: u32) -> Result<u32, String> {
+        let bound = self.quiet_ticks(limit);
+        if bound < 3 {
+            return Ok(0);
+        }
+        if self.idle_loop(mem) {
+            let ticks = bound - bound % 3;
+            self.advance_devices(ticks);
+            return Ok(ticks);
+        }
+        let mut ticks = 0;
+        while ticks < bound {
+            let pc = self.pc;
+            let p = kernel_alias(pc);
+            if p >= 0x20_0000 || p & 3 != 0 {
+                break;
+            }
+            let op = u32::from_le_bytes(mem.iop_ram.as_chunks::<4>().0[p as usize / 4]);
+            match op >> 26 {
+                0..=15 => {}
+                0x20..=0x2e => {
+                    // Use the pre-load-delay base register, as in instruction().
+                    let base = self.regs[(op >> 21 & 31) as usize];
+                    if kernel_alias(base.wrapping_add(op as i16 as u32)) >= 0x20_0000 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            ticks += 1;
+            let delay = std::mem::take(&mut self.delay);
+            if let Err(e) = self.instruction(mem, io, pc, delay, op) {
+                self.advance_devices(ticks);
+                return Err(format!("IOP at {pc:#010x}: {e}"));
+            }
+            if delay && self.pc == pc.wrapping_sub(8) {
+                break; // Recheck for an idle loop after its delay slot.
+            }
+        }
+        self.advance_devices(ticks);
+        Ok(ticks)
     }
 
     pub fn step(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
@@ -355,6 +403,17 @@ impl Iop {
         } else {
             self.read(mem, io, p, 4)?
         };
+        self.instruction(mem, io, pc, delay, op)
+    }
+
+    fn instruction(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut Io,
+        pc: u32,
+        delay: bool,
+        op: u32,
+    ) -> Result<(), String> {
         let k = op >> 26;
         let rs = ((op >> 21) & 31) as usize;
         let rt = ((op >> 16) & 31) as usize;

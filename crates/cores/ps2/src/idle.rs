@@ -82,9 +82,9 @@ impl Machine {
             let iop_ticks = (limit + phase) / 8;
             let mut left = iop_ticks;
             while left > 0 {
-                let skipped = iop.skip_idle(&self.mem, left);
-                if skipped > 0 {
-                    left -= skipped;
+                let executed = iop.run_quiet(&mut self.mem, &mut self.io, left)?;
+                if executed > 0 {
+                    left -= executed;
                     continue;
                 }
                 let pc = iop.pc;

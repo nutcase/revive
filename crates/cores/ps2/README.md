@@ -183,7 +183,10 @@ delay slot in directly mapped RAM. During this wait, the IOP keeps running
 and can also batch a NOP, jump back and NOP delay slot in RAM. Each batch
 ends before a relevant timer, video, USB or audio event. Active transfers
 fall back to individual steps. Both loops are checked against memory each
-time. `Machine::step` remains the single-instruction reference for probes.
+time. While the EE waits, the IOP can also execute ordinary instructions
+from RAM and advance the device clocks together. MMIO, COP0 and event
+cycles use individual steps. `Machine::step` remains the single-instruction
+reference for probes.
 
 While running user code between events, the interpreter executes each
 instruction and keeps the IOP at its usual cadence. It advances the EE
@@ -196,11 +199,20 @@ fetch instructions from live RAM so DMA writes are visible immediately.
 On little-endian AArch64 builds with NEON, VU0 and VU1 share a four-lane
 path for add, subtract, multiply and multiply-add/subtract. It preserves
 masked lanes and rounds products separately. Other targets use the scalar
-interpreter. The GS resolves texture layout per primitive, clips wide
-triangles by scanline and specializes common additive indexed and
-alpha-blended RGBA triangles. Gouraud color interpolation uses an exact
-integer reciprocal where the area permits it. Eligible sprites use row
+interpreter. The GS resolves texture layout per primitive and clips wide
+triangles by scanline. It has specialized paths for opaque and additive
+indexed triangles and for alpha-blended RGBA triangles. Gouraud color
+interpolation uses an exact integer reciprocal where the area permits it.
+Eligible sprites use row
 copies or row blending. Overlapping rows preserve pixel read/write order.
+
+At 2× resolution, `run_slice` sends ordered GIF batches to four subpixel
+workers and a native-resolution worker. The native worker owns the guest
+GS state during drawing. The EE waits for it before GS register access,
+image readback, FIFO reset, field completion, BREAK and every return from
+`run_slice`. This keeps FINISH and partially received GIF packets visible
+to the guest and to save states. Drawing errors return at the next such
+boundary. Single stepping and 1× rendering keep native drawing synchronous.
 
 Run `cargo test --release -p ps2-core batch` to compare batched execution
 with single steps and check timer reads, interrupts and DMA replacing code.

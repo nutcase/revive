@@ -683,7 +683,7 @@ impl Machine {
     pub(super) fn tick_devices(&mut self) -> Result<(), String> {
         self.cop0.tick();
         let frames = self.gs.frames;
-        if self.gs.tick() {
+        if self.gs.tick()? {
             if self.gs.frames != frames
                 && let Some(display) = &mut self.display_2x
                 && display.finish(&mut self.gs).is_none()

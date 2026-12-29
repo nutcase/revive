@@ -206,6 +206,15 @@ impl Machine {
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
+        // Native state must be local whenever the caller can inspect RGB,
+        // change resolution, or take a snapshot, even on a mid-field yield.
+        self.gs.begin_slice();
+        let result = self.execute_slice(budget);
+        self.gs.end_slice()?;
+        result
+    }
+
+    fn execute_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
         let steps = budget.min(gs::FIELD_TICKS - self.gs.field_ticks);
         let mut left = steps;
         while left > 0 {

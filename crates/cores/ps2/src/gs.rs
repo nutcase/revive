@@ -252,7 +252,7 @@ impl GsState {
     }
 
     #[inline(always)]
-    fn blend_fragment<const MODE: u8>(
+    fn textured_fragment<const MODE: u8>(
         &mut self,
         raster: &Raster,
         at: usize,
@@ -264,7 +264,9 @@ impl GsState {
         let vram = &mut self.vram;
         let mut dst = vram.as_chunks::<4>().0[at];
         let tex = if MODE != RGBA_OVER {
-            let offset = if MODE == INDEXED_ADD {
+            let offset = if MODE == INDEXED_OPAQUE {
+                raster.coord(v, 1) * raster.stride + raster.coord(u, 0)
+            } else if MODE == INDEXED_ADD {
                 let u = u as usize & ((1 << (raster.tex >> 26 & 15)) - 1);
                 let v = v as usize & ((1 << (raster.tex >> 30 & 15)) - 1);
                 v * raster.stride + u
@@ -302,13 +304,20 @@ impl GsState {
         } else {
             u32::from(tex[3])
         };
-        if alpha != 0 {
+        let pass = if MODE == INDEXED_OPAQUE {
+            alpha > (raster.test >> 4 & 255)
+        } else {
+            alpha != 0
+        };
+        if pass {
             if MODE != RGBA_OVER {
                 let mut src = std::array::from_fn(|k| {
                     ((tex[k] as u32 * color[k] as u32) >> 7).min(255) as u8
                 });
                 src[3] = alpha as u8;
-                if MODE == INDEXED_ADD {
+                if MODE == INDEXED_OPAQUE {
+                    dst = src;
+                } else if MODE == INDEXED_ADD {
                     for k in 0..3 {
                         dst[k] =
                             (u32::from(dst[k]) + ((u32::from(src[k]) * alpha) >> 7)).min(255) as u8;
@@ -712,6 +721,7 @@ const RGBA_OVER: u8 = 2;
 const INDEXED_OVER: u8 = 3;
 const INDEXED_CLAMP: u8 = 4;
 const INDEXED_REPEAT: u8 = 5;
+const INDEXED_OPAQUE: u8 = 6;
 
 struct Triangle {
     a: Vertex,
@@ -802,6 +812,12 @@ impl Graphics {
     }
 
     pub fn new() -> Self {
+        let mut gs = Self::empty();
+        gs.pixels.resize(WIDTH * HEIGHT * 3, 0);
+        gs
+    }
+
+    fn empty() -> Self {
         Self {
             feed: None,
             sample_offset: (0, 0),
@@ -813,7 +829,7 @@ impl Graphics {
             scan: false,
             trxpos: 0,
             stq: [0, 0, 1f32.to_bits()],
-            pixels: vec![0; WIDTH * HEIGHT * 3],
+            pixels: Vec::new(),
             field_ticks: 0,
             csr: 0,
             dirty: false,
@@ -830,18 +846,19 @@ impl Graphics {
     }
 
     // Approximate NTSC fields using one EE clock per interpreted step.
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self) -> Result<bool, String> {
         self.field_ticks += 1;
         if self.field_ticks < FIELD_TICKS {
-            return false;
+            return Ok(false);
         }
+        self.sync_native()?;
         self.field_ticks = 0;
         self.csr ^= 1 << 13;
         self.csr |= 8;
         if self.dirty && self.remaining == 0 && self.display[0] & 3 != 0 {
             self.present();
         }
-        true
+        Ok(true)
     }
 
     fn present(&mut self) {
@@ -921,11 +938,14 @@ impl Graphics {
         }
     }
 
-    pub fn reset_fifo(&mut self) {
+    pub fn reset_fifo(&mut self) -> Result<(), String> {
+        self.sync_native()?;
         self.record(Command::ResetFifo);
         self.remaining = 0;
+        Ok(())
     }
-    pub fn read(&self, p: u32, size: usize) -> Result<u64, String> {
+    pub fn read(&mut self, p: u32, size: usize) -> Result<u64, String> {
+        self.sync_native()?;
         match p {
             0x12001010 => Ok(self.state.imr),
             0x12001000 => Ok((0x551b4000 | self.csr) as u64),
@@ -934,6 +954,7 @@ impl Graphics {
         }
     }
     pub fn write(&mut self, p: u32, data: u64, size: usize) -> Result<(), String> {
+        self.sync_native()?;
         self.record(Command::Write(p, data, size));
         match p {
             0x12001040 => self.busdir = data & 1 != 0,
@@ -966,6 +987,7 @@ impl Graphics {
         Ok(())
     }
     pub fn read_image(&mut self) -> Result<[u8; 16], String> {
+        self.sync_native()?;
         self.record(Command::ReadImage);
         let st = &mut self.state;
         let n = (st.end - st.cursor).min(16);
@@ -992,6 +1014,9 @@ impl Graphics {
     }
 
     pub fn push(&mut self, word: u128) -> Result<(), String> {
+        if self.feed.as_ref().is_some_and(|f| f.batching) {
+            return self.queue_gif(word);
+        }
         self.record(Command::Gif(word));
         if self.remaining == 0 {
             let loops = word as u16 & 0x7fff;
@@ -1383,6 +1408,14 @@ impl Graphics {
             flat,
         };
         if let Some((_, _, 0)) = target
+            && raster.prim & 0x150 == 0x10
+            && raster.test & 0x300f == 0xd
+            && raster.tex >> 20 & 63 == 0x13
+            && raster.layout & 0x8000 == 0
+        {
+            return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
+        }
+        if let Some((_, _, 0)) = target
             && raster.prim & 0x150 == 0x50
             && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0)
         {
@@ -1532,7 +1565,7 @@ impl Graphics {
                     );
                 } else {
                     self.state
-                        .blend_fragment::<MODE>(raster, at, write, pixel, color, (u, v));
+                        .textured_fragment::<MODE>(raster, at, write, pixel, color, (u, v));
                 }
                 self.dirty = true;
             }
@@ -1688,7 +1721,8 @@ impl Graphics {
         }
     }
 
-    pub fn finish(&self) -> Result<(), String> {
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.sync_native()?;
         if self.remaining != 0 {
             return Err("incomplete GIF packet at BREAK".into());
         }
@@ -1769,9 +1803,10 @@ mod tests {
     }
 
     #[test]
-    fn blended_triangles_match_general_shader_and_depth() {
+    fn textured_triangles_match_general_shader_and_depth() {
         for mode in [
             INDEXED_ADD,
+            INDEXED_OPAQUE,
             RGBA_OVER,
             INDEXED_OVER,
             INDEXED_CLAMP,
@@ -1784,7 +1819,7 @@ mod tests {
                 gs.frame[0] = 1 | (1 << 16);
                 gs.scissor = [1, 63, 2, 31];
                 let st = &mut gs.state;
-                st.prim = 0x5b;
+                st.prim = if mode == INDEXED_OPAQUE { 0x1b } else { 0x5b };
                 st.tex0 = (3 << 26) | (3 << 30) | (1 << 34);
                 if indexed {
                     st.tex0 |= (0x13 << 20) | (1 << 37);
@@ -1796,13 +1831,22 @@ mod tests {
                             INDEXED_REPEAT => 15 | (7 << 4) | (8 << 14) | (3 << 24) | (4 << 34),
                             _ => 14 | (7 << 14) | (63 << 24),
                         };
+                    } else if mode == INDEXED_OPAQUE {
+                        st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                     } else {
                         st.blend[0] = 0x48;
                     }
                 } else {
                     st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                 }
-                st.depth.test[0] = (7 << 16) | if tiled { 0x1001 } else { 0xd };
+                st.depth.test[0] = (7 << 16)
+                    | if tiled {
+                        0x1001
+                    } else if mode == INDEXED_OPAQUE {
+                        0x40d
+                    } else {
+                        0xd
+                    };
                 st.vram = (0..16384).map(|i| (i * 37 + i / 4) as u8).collect();
                 gs
             };
@@ -2197,14 +2241,14 @@ mod tests {
         gs.rectangle(639 * 16, 447 * 16, 641 * 16, 449 * 16, 0);
         assert_eq!(&gs.pixels[gs.pixels.len() - 3..], &[9, 8, 7]);
         gs.field_ticks = 4_920_114;
-        assert!(gs.tick());
+        assert!(gs.tick().unwrap());
         assert_eq!(gs.frames, 0);
         assert_eq!(gs.read(0x12001000, 4).unwrap() & 8, 8);
         gs.write(0x12001000, 8, 4).unwrap();
         assert_eq!(gs.read(0x12001000, 4).unwrap() & 8, 0);
         gs.write(0x12000000, 1, 8).unwrap();
         gs.field_ticks = 4_920_114;
-        assert!(gs.tick());
+        assert!(gs.tick().unwrap());
         assert_eq!(gs.frames, 1);
     }
 
