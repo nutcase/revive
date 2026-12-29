@@ -136,8 +136,9 @@ impl FrameInput {
         } else {
             if system == SystemKind::PlayStation2 {
                 self.stick = ps2_stick(x, y);
+            } else {
+                self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             }
-            self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             if matches!(system, SystemKind::PlayStation | SystemKind::PlayStation2) {
                 if assignments.trigger(Axis::TriggerLeft, pad) {
                     self.press(V::L2);
@@ -297,10 +298,24 @@ mod tests {
             if system == SystemKind::Nintendo64 {
                 assert!(frame.stick.0 > 0 && frame.stick.1 < 0);
                 assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
+            } else if system == SystemKind::PlayStation2 {
+                assert_eq!((frame.stick.0 >> 8, frame.stick.1 >> 8), (127, -128));
+                assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
+
+                // A physical D-pad press stays independent of analog movement.
+                joystick
+                    .set_virtual_button(B::DPadDown as u32, true)
+                    .unwrap();
+                let combined = sample(system);
+                assert_eq!(combined.stick, frame.stick);
+                let mut expected = [false; INPUT_BUTTONS.len()];
+                expected[button_index(V::Down)] = true;
+                assert_eq!(combined.buttons, expected);
+                joystick
+                    .set_virtual_button(B::DPadDown as u32, false)
+                    .unwrap();
+                assert_eq!(sample(system).buttons, frame.buttons);
             } else {
-                if system == SystemKind::PlayStation2 {
-                    assert_eq!((frame.stick.0 >> 8, frame.stick.1 >> 8), (127, -128));
-                }
                 assert!(
                     frame.buttons[button_index(V::Right)] && frame.buttons[button_index(V::Up)]
                 );

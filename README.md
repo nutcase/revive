@@ -731,6 +731,7 @@ to quit. Saving a slot while stopped by an error is disabled.
 Use F2 to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
 Games using SIO2 can poll the left analog stick on the first pad.
+Moving the stick does not generate D-pad presses.
 The D-pad and arrow keys also supply full stick deflection when the
 stick is centered. The right stick stays centered. Button pressure is
 either zero or full. Rumble is unavailable.

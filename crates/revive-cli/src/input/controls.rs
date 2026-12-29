@@ -353,6 +353,8 @@ impl Controls {
             ui.label(self.connected.as_deref().unwrap_or("No gamepad connected"));
             ui.small(if self.system == SystemKind::Nintendo64 {
                 "Left stick moves. Right stick controls C buttons."
+            } else if self.system == SystemKind::PlayStation2 {
+                "Moving the left stick does not press the D-pad."
             } else {
                 "The left stick also moves the D-pad."
             });
