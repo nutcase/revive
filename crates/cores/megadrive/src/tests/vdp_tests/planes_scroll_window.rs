@@ -442,12 +442,17 @@ fn window_horizontal_split_selects_region() {
 
     // x<16: Plane A, x>=16: Window (bit7 set => right side active).
     vdp.write_control_port(0x9181);
-    // Full-height window (bit7 set + split 0).
-    vdp.write_control_port(0x9280);
+    // No full-width window rows. Only the horizontal split is active.
+    vdp.write_control_port(0x9200);
 
     vdp.step(Vdp::CYCLES_PER_FRAME as u32);
     assert_eq!(&vdp.frame_buffer()[0..3], &[252, 0, 0]);
     assert_eq!(&vdp.frame_buffer()[16 * 3..16 * 3 + 3], &[0, 252, 0]);
+
+    // A bottom window starting at row zero covers both sides of the split.
+    vdp.write_control_port(0x9280);
+    vdp.step(Vdp::CYCLES_PER_FRAME as u32);
+    assert_eq!(&vdp.frame_buffer()[0..3], &[0, 252, 0]);
 }
 
 #[test]
@@ -483,8 +488,8 @@ fn window_vertical_split_bit7_set_uses_bottom_region() {
         vdp.write_vram_u8(64 + i, 0x22);
     }
 
-    // Full-width window, vertical split at y=8, bit7=1 => window on/below split.
-    vdp.write_control_port(0x9180);
+    // No horizontal window, vertical split at y=8, bit7=1 => window on/below split.
+    vdp.write_control_port(0x9100);
     vdp.write_control_port(0x9281);
 
     vdp.step(Vdp::CYCLES_PER_FRAME as u32);
@@ -528,8 +533,8 @@ fn window_vertical_split_bit7_clear_uses_top_region() {
         vdp.write_vram_u8(64 + i, 0x22);
     }
 
-    // Full-width window, vertical split at y=8, bit7=0 => window above split.
-    vdp.write_control_port(0x9180);
+    // No horizontal window, vertical split at y=8, bit7=0 => window above split.
+    vdp.write_control_port(0x9100);
     vdp.write_control_port(0x9201);
 
     vdp.step(Vdp::CYCLES_PER_FRAME as u32);
@@ -573,6 +578,7 @@ fn window_vertical_region_takes_priority_over_horizontal_split() {
         vdp.write_vram_u8(64 + i, 0x22);
     }
 
+    vdp.write_vram_u8(window_base + 5, 0x02); // x=16, y=0
     // Horizontal split alone would enable the window only for x >= 16.
     vdp.write_control_port(0x9181);
     // Vertical split at y=8 with bit7=1 should force the entire line to window.
@@ -581,6 +587,8 @@ fn window_vertical_region_takes_priority_over_horizontal_split() {
     vdp.step(Vdp::CYCLES_PER_FRAME as u32);
     // Above the split: x=0 remains plane A.
     assert_eq!(&vdp.frame_buffer()[0..3], &[252, 0, 0]);
+    // Above the split, the right-hand window is still visible.
+    assert_eq!(&vdp.frame_buffer()[16 * 3..16 * 3 + 3], &[0, 252, 0]);
     // On/below the split: x=0 must still be window because vertical takes priority.
     let y8 = 8 * FRAME_WIDTH * 3;
     assert_eq!(&vdp.frame_buffer()[y8..y8 + 3], &[0, 252, 0]);

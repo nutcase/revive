@@ -231,20 +231,14 @@ impl Vdp {
         } else {
             y < vsplit
         };
-        // When an explicit vertical split is defined (vsplit > 0) and
-        // the line falls inside the vertical window region, the ENTIRE
-        // line uses the window plane (horizontal split is ignored).
-        // This matches real hardware behavior where vertical window
-        // takes priority over horizontal window.
-        if vsplit > 0 && vactive {
-            return true;
-        }
         let hactive = if (hreg & 0x80) != 0 {
             x >= hsplit
         } else {
             x < hsplit
         };
-        hactive && vactive
+        // The vertical region selects entire rows. Outside those rows the
+        // horizontal split still selects window columns in place of plane A.
+        vactive || hactive
     }
 
     fn comix_pretitle_vscroll_swap_active(regs: &[u8; REG_COUNT]) -> bool {

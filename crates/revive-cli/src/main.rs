@@ -17,7 +17,7 @@ mod state;
 mod wgpu_game;
 mod window;
 
-use audio::{feed_audio, open_audio_output};
+use audio::AudioPlayback;
 use cheat_panel::CheatPanel;
 use egui_input::EguiInput;
 use events::{process_sdl_events, EventLoopAction};
@@ -204,6 +204,8 @@ fn run_sdl_loop(
     sdl3::hint::set("SDL_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK", "0");
 
     let sdl = sdl3::init().map_err(sdl_error)?;
+    // Drop the window before waiting for any pending audio open on shutdown.
+    let mut audio = AudioPlayback::new(core, !options.no_audio);
     let mut video = sdl.video().map_err(sdl_error)?;
 
     let (frame_width, frame_height) = {
@@ -248,13 +250,6 @@ fn run_sdl_loop(
     }
     render_state.resize_window_for_panel(&mut window, false);
 
-    let audio_output = if options.no_audio {
-        None
-    } else {
-        Some(open_audio_output(&sdl, core)?)
-    };
-    let mut audio_output = audio_output;
-    let mut audio_scratch = Vec::new();
     let mut event_pump = sdl.event_pump().map_err(sdl_error)?;
     let mut frame_clock = FrameClock::with_rate(core.frame_rate_hz());
     let mut input_state = InputState::default();
@@ -330,16 +325,8 @@ fn run_sdl_loop(
 
         profiler.end(Stage::Core, core_started);
         let audio_started = profiler.start();
-        if !paused {
-            if let Some(output) = audio_output.as_mut() {
-                feed_audio(output, core, &mut audio_scratch);
-            } else {
-                core.drain_audio_i16(&mut audio_scratch);
-            }
-        } else if !was_paused {
-            if let Some(output) = audio_output.as_mut() {
-                output.clear();
-            }
+        if !paused || !was_paused {
+            audio.update(&sdl, core, paused);
         }
         was_paused = paused;
         profiler.end(Stage::Audio, audio_started);
