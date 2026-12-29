@@ -972,3 +972,54 @@ fn vector_division_saturates_without_propagating_nan() {
     assert_eq!(vu0::divide(1., -0.), (-f32::MAX).to_bits());
     assert_eq!(vu0::finite(1), 0);
 }
+
+#[test]
+fn spu2_core_zero_adpcm_routes_to_right_channel_and_resumes_mid_block() {
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    let s = &mut m.iop.as_mut().unwrap().sound;
+    // A single synthetic ADPCM block, right-channel only, no loop.
+    for (off, value) in [
+        (0x1aa, 0x3000),
+        (0x1ac, 0x0100),
+        (0x002, 0x3fff),
+        (0x004, 0x1000),
+        (0x006, 0x00ff),
+        (0x190, 1),
+        (0x198, 0xc00),
+        (0x598, 0x0c),
+        (0x762, 0x3fff),
+        (0x78a, 0x3fff),
+        (0x792, 0x7fff),
+        (0x1c2, 0x3000),
+    ] {
+        s.write(0x1f900000 + off, value).unwrap();
+    }
+    for _ in 0..7 {
+        s.write(0x1f9001ac, 0x3aba).unwrap();
+    }
+    s.write(0x1f9001a0, 1).unwrap();
+    let run = |m: &mut Machine, count: usize| {
+        let s = &mut m.iop.as_mut().unwrap().sound;
+        for _ in 0..count * 768 {
+            s.tick(&m.mem).unwrap();
+        }
+        let mut out = Vec::new();
+        m.drain_audio(&mut out);
+        out
+    };
+    run(&mut m, 11);
+    let saved = m.save_state().unwrap();
+    let expected = run(&mut m, 25);
+    assert!(expected.as_chunks::<2>().0.iter().all(|p| p[0] == 0));
+    assert!(expected.iter().any(|&v| v > 1000));
+    assert!(expected.iter().any(|&v| v < -1000));
+    assert_eq!(&expected[34..], &[0; 16]);
+    assert_eq!(m.iop.as_mut().unwrap().sound.read(0x1f900340), 1);
+    m.load_state(&saved).unwrap();
+    assert_eq!(run(&mut m, 25), expected);
+    m.load_state(&saved).unwrap();
+    m.set_audio_output_enabled(false);
+    assert!(run(&mut m, 4).is_empty());
+    m.set_audio_output_enabled(true);
+    assert_eq!(run(&mut m, 21), expected[8..]);
+}

@@ -12,7 +12,8 @@ const CARD: &[u8; 8] = b"RVPS2MC1";
 const STATE_V1: &[u8; 8] = b"RVPS2ST1";
 const STATE_V2: &[u8; 8] = b"RVPS2ST2";
 const STATE_V3: &[u8; 8] = b"RVPS2ST3";
-const STATE: &[u8; 8] = b"RVPS2ST4";
+const STATE_V4: &[u8; 8] = b"RVPS2ST4";
+const STATE: &[u8; 8] = b"RVPS2ST5";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -101,6 +102,7 @@ impl Machine {
                         ),
                         self.iop.as_ref().map(|i| i.sio2.stick).unwrap_or_default(),
                     ),
+                    self.iop.as_ref().map(|i| &i.sound.voices),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -110,6 +112,7 @@ impl Machine {
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 40
             || !(data.starts_with(STATE)
+                || data.starts_with(STATE_V4)
                 || data.starts_with(STATE_V3)
                 || data.starts_with(STATE_V2)
                 || data.starts_with(STATE_V1))
@@ -133,6 +136,7 @@ impl Machine {
             // Version 3 extends the v2 body without changing any embedded
             // layouts, so older snapshots restore with reset peripheral state.
             let mut extra: Option<DevicesV4> = None;
+            let mut voices = None;
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
                     let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
@@ -149,6 +153,11 @@ impl Machine {
                         None,
                     )
                 } else if data.starts_with(STATE) {
+                    let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    extra = Some(ext);
+                    voices = audio;
+                    body
+                } else if data.starts_with(STATE_V4) {
                     let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
                     extra = Some(ext);
                     body
@@ -164,6 +173,13 @@ impl Machine {
                 _,
                 Option<_>,
             ) = body;
+            if data.starts_with(STATE) {
+                match (&mut machine.iop, voices) {
+                    (Some(iop), Some(state)) => iop.sound.voices = state,
+                    (None, None) => (),
+                    _ => return Err("Invalid SPU2 voices".into()),
+                }
+            }
             machine.fpu_acc = acc;
             (machine.io.setup, machine.io.vif0) = setup;
             machine.cop0.counters = counters;
@@ -216,7 +232,7 @@ impl Machine {
                     _ => return Err("Invalid SPU2 stream state".into()),
                 }
             }
-            if data.starts_with(STATE) || data.starts_with(STATE_V3) {
+            if data.starts_with(STATE) || data.starts_with(STATE_V4) || data.starts_with(STATE_V3) {
                 match (&mut machine.iop, devices) {
                     (Some(iop), Some((spu, timer, pad, dma))) => {
                         iop.sound.spu = spu;
@@ -239,7 +255,7 @@ impl Machine {
             }
             machine
         };
-        if !data.starts_with(STATE) {
+        if !data.starts_with(STATE) && !data.starts_with(STATE_V4) {
             next.gs.stq[2] = 1.0f32.to_bits();
         }
         if next.mem.ram.len() != RAM_BYTES

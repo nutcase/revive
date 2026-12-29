@@ -205,7 +205,9 @@ REVIVE_AUDIO_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
 
 `REVIVE_AUDIO_TEST_FRAMES` overrides the default 900 frames. Set
 `REVIVE_AUDIO_TEST_MUTE=1` to run the diagnostic silently through the default
-audio device. Avoid concurrent builds during the measurement.
+audio device. For PS2, set `REVIVE_AUDIO_TEST_PS2_SLOT` to a slot number
+to start from an existing snapshot under the workspace root. Use an
+absolute `REVIVE_PS2_BIOS` path. Avoid concurrent builds during the measurement.
 
 ## ROM Detection
 
@@ -724,9 +726,11 @@ The D-pad and arrow keys also supply full stick deflection when the
 stick is centered. The right stick stays centered. Button pressure is
 either zero or full. Rumble and cheats are unavailable.
 
-- **Audio** streams 48 kHz stereo PCM to SDL. The slow interpreter can
-  cause audible gaps. Use `--no-audio` to mute playback. SPU2 voices,
-  effects and disc audio are unsupported.
+- **Audio** mixes SPU2 ADPCM voices and streamed PCM at 48 kHz stereo.
+  The frontend buffers 100 ms at startup. When emulation falls behind,
+  it extends short segments at their original pitch. Slow scenes can
+  still produce repeated sounds or gaps. Reverb and CD audio are
+  unavailable. Use `--no-audio` to mute playback.
 - **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
   is empty. Revive creates `memory-card.ps2mc` on the first flush after a
   write. It uses Revive's own file-level format without raw card import.

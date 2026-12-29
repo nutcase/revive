@@ -136,7 +136,11 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   RetroRegen's SOUND TEST exercises this path. CPU-heavy sections can
   fall below real time and cause gaps in host playback.
 - Non-streaming DMA4 and DMA7 share 2 MiB of SPU2 RAM. These transfers
-  complete on the next IOP tick. Sample voice playback is unavailable.
+  complete on the next IOP tick. Each core has 24 ADPCM voices with
+  pitch, linear interpolation, ADSR envelopes, key on/off, loop and
+  end flags. The dry stereo mix routes core 0 through core 1. Voice
+  timing is approximate. Noise, modulation, volume sweeps, reverb and
+  sample RAM interrupts are unsupported.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
   implements file operations on a private 8 MiB volume in slot 1.
   Names stay inside the volume. Capacity is approximate, with one KiB
@@ -148,6 +152,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 5 saves ADPCM playback positions, decoded blocks and envelopes.
+  Earlier versions resume voices on the next guest key-on command.
   Version 4 adds VU execution state, partial GIF transfers, the IPU FIFO
   and decoded output, GS depth and texture state, the left stick and
   SPU2 core 0 streaming. Older versions default these fields on load.
@@ -276,6 +282,8 @@ Hardware references used for this experiment include
 [SIO2 registers](https://israpps.github.io/ps2tek/#sio2registers),
 [PS2SDK pad RPC layout](https://github.com/ps2dev/ps2sdk/blob/master/ee/rpc/pad/src/libpad.c),
 [PS2SDK memory card RPC](https://github.com/ps2dev/ps2sdk/blob/master/ee/rpc/memorycard/src/libmc.c),
+[PS2SDK SPU2 registers](https://israpps.github.io/ps2sdk/spu2__mmio__hwport_8h_source.html),
+[SPU sample and envelope formats](https://psx-spx.consoledev.net/soundprocessingunitspu/),
 [PS2SDK audio streaming](https://github.com/ps2dev/ps2sdk/blob/master/iop/sound/audsrv/src/audsrv.c),
 [IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),

@@ -1,6 +1,8 @@
-//! SPU2 core 1 AutoDMA input. Each 1 KiB block holds 256 left samples
+//! SPU2 voices and stereo AutoDMA inputs. Each 1 KiB block holds 256 left samples
 //! followed by 256 right samples. DMA7 completion drives LIBSD's refill IRQ.
 use crate::memory::Memory;
+mod voice;
+use voice::Voices;
 
 const START: u32 = 1 << 24;
 const RAM_BYTES: usize = 2 * 1024 * 1024;
@@ -55,6 +57,8 @@ pub(super) struct Sound {
     #[serde(skip)]
     pub spu: Spu,
     #[serde(skip)]
+    pub voices: Voices,
+    #[serde(skip)]
     pub stream0: [u32; 2],
     dma: [u32; 3],
     volumes: [u16; 8],
@@ -70,7 +74,8 @@ pub(super) struct Sound {
 
 impl Sound {
     pub fn valid(&self) -> bool {
-        (self.spu.regs.is_empty() || self.spu.regs.len() == 2048)
+        self.voices.valid()
+            && (self.spu.regs.is_empty() || self.spu.regs.len() == 2048)
             && (self.spu.ram.is_empty() || self.spu.ram.len() == RAM_BYTES)
             && self.stream0[0] <= self.stream0[1]
             && self.stream0[1] <= 0x80000
@@ -165,6 +170,13 @@ impl Sound {
                 &mut (value as u16).to_le_bytes(),
                 true,
             ),
+            0x1f9001a0..=0x1f9001a7 | 0x1f9005a0..=0x1f9005a7 => {
+                self.voices
+                    .key(&mut self.spu, (p & 2046) as usize, value as u16);
+            }
+            0x1f900340..=0x1f900343 | 0x1f900740..=0x1f900743 => {
+                self.spu.set((p & 2046) as usize, 0)
+            }
             0x1f900000..=0x1f9007ff => self.spu.set((p & 2046) as usize, value as u16),
             _ => (),
         }
@@ -229,6 +241,7 @@ impl Sound {
             return Ok(false);
         }
         self.phase = 0;
+        let voices = self.voices.mix(&mut self.spu, &self.volumes);
         let mut pair = [0i16; 2];
         if self.stream0[0] < self.stream0[1] && self.spu.get(0x1b0) & 1 != 0 {
             let pos = self.stream0[0];
@@ -256,7 +269,10 @@ impl Sound {
             self.position += 1;
         }
         if !self.muted && self.samples.len() < 96000 {
-            self.samples.extend(pair);
+            for (pcm, sample) in pair.into_iter().zip(voices) {
+                self.samples
+                    .push((i32::from(pcm) + sample).clamp(-32768, 32767) as i16);
+            }
         }
         if active && self.position == self.length {
             self.dma[0] += self.length * 4;

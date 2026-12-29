@@ -6,7 +6,10 @@ use revive_core::CoreInstance;
 use sdl3::audio::{AudioDevice, AudioDeviceID, AudioFormat, AudioSpec, AudioStreamOwner};
 use sdl3::sys::audio::{SDL_OpenAudioDevice, SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK};
 
+mod stretch;
+
 struct AudioOutput {
+    stretch: Option<stretch::Stretch>,
     stream: AudioStreamOwner,
     // The bound device must outlive the stream.
     _device: AudioDevice,
@@ -37,6 +40,7 @@ enum PlaybackState {
 pub(crate) struct AudioPlayback {
     state: PlaybackState,
     scratch: Vec<i16>,
+    ps2: bool,
 }
 
 impl AudioPlayback {
@@ -50,6 +54,7 @@ impl AudioPlayback {
         Self {
             state,
             scratch: Vec::new(),
+            ps2: matches!(core, CoreInstance::PlayStation2(_)),
         }
     }
 
@@ -79,7 +84,11 @@ impl AudioPlayback {
                 self.state = PlaybackState::Opening(AudioStartup::start(sdl, source)?);
             }
             PlaybackState::Opening(startup) if startup.is_finished() => {
-                self.state = PlaybackState::Ready(startup.finish()?);
+                let mut output = startup.finish()?;
+                if self.ps2 {
+                    output.enable_ps2_buffering();
+                }
+                self.state = PlaybackState::Ready(output);
             }
             _ => {}
         }
@@ -166,6 +175,7 @@ impl AudioStartup {
             device.name().unwrap_or_default()
         );
         Ok(AudioOutput {
+            stretch: None,
             stream,
             _device: device,
             source,
@@ -189,7 +199,16 @@ impl Drop for AudioStartup {
 }
 
 impl AudioOutput {
+    fn enable_ps2_buffering(&mut self) {
+        // 3D drawing can alternate a short field with one over 60 ms.
+        self.refill_ms = 100;
+        self.stretch = Some(stretch::Stretch::default());
+    }
+
     fn clear(&mut self) -> Result<(), sdl3::Error> {
+        if let Some(s) = &mut self.stretch {
+            s.reset();
+        }
         self.stream.pause()?;
         self.stream.clear()?;
         self.playing = false;
@@ -227,6 +246,11 @@ impl AudioOutput {
             self.clear()?;
         }
         if !samples.is_empty() {
+            let samples = if let Some(s) = &mut self.stretch {
+                s.block(samples, queued / (2 * size_of::<i16>()), Instant::now())
+            } else {
+                samples
+            };
             self.stream.put_data_i16(samples)?;
         }
         // Start with 50 ms for DMA bursts; increase to at most 100 ms after
@@ -359,6 +383,18 @@ mod tests {
         let source = core.audio_spec();
         core.configure_audio_output(source.sample_rate_hz);
         let mut output = AudioStartup::start(&sdl, source).unwrap().finish().unwrap();
+        if matches!(core, CoreInstance::PlayStation2(_)) {
+            output.enable_ps2_buffering();
+            if let Some(slot) = std::env::var_os("REVIVE_AUDIO_TEST_PS2_SLOT") {
+                let slot = slot.to_str().unwrap().parse::<u8>().unwrap();
+                std::env::set_current_dir(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                )
+                .unwrap();
+                core.load_state_from_slot(slot).unwrap();
+                std::env::set_current_dir(&save_dir).unwrap();
+            }
+        }
         if std::env::var_os("REVIVE_AUDIO_TEST_MUTE").is_some() {
             output.stream.set_gain(0.0).unwrap();
         }
