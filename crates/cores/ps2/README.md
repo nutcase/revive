@@ -182,9 +182,14 @@ and can also batch a NOP, jump back and NOP delay slot in RAM. Each batch
 ends before a relevant timer, video, USB or audio event. Active transfers
 fall back to individual steps. Both loops are checked against memory each
 time. `Machine::step` remains the single-instruction reference for probes.
-The EE translation cache separates reads and writes, tracks ASID and is
-discarded on TLB writes and state loads. The IOP reads instructions from
-live RAM so DMA writes are visible on the next fetch.
+
+While running user code between events, the interpreter executes each
+instruction and keeps the IOP at its usual cadence. It advances the EE
+clocks together, synchronizing before COP0 and device register accesses.
+An IOP write that arms a SIF transfer ends the batch before the next IOP
+tick. The EE translation cache separates fetches, data reads and writes,
+tracks ASID and is discarded on TLB writes and state loads. Both CPUs
+fetch instructions from live RAM so DMA writes are visible immediately.
 
 On little-endian AArch64 builds with NEON, VU0 and VU1 share a four-lane
 path for add, subtract, multiply and multiply-add/subtract. It preserves
@@ -193,8 +198,8 @@ interpreter. The GS resolves texture layout per primitive, clips wide
 triangles by scanline and copies eligible sprite rows in bulk. Overlapping
 rows use ordered pixel reads and writes.
 
-Run `cargo test --release -p ps2-core idle_batch` to compare batched
-execution with single steps and check interrupts and DMA replacing code.
+Run `cargo test --release -p ps2-core batch` to compare batched execution
+with single steps and check timer reads, interrupts and DMA replacing code.
 
 ## Synthetic probes on macOS
 

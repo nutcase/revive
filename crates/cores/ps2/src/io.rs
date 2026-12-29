@@ -248,9 +248,7 @@ impl VifDma {
         setup: &mut VifSetup,
         vif: &mut [u32; 2],
     ) -> Result<bool, String> {
-        if self.ctrl & DMA_START == 0 {
-            return Ok(false);
-        }
+        debug_assert_ne!(self.ctrl & DMA_START, 0);
         if self.count == 0 && self.ctrl & 4 != 0 && !setup.end {
             let tag = Io::dma_word(mem, setup.tag)?;
             let kind = (tag >> 28) & 7;
@@ -305,9 +303,7 @@ pub(super) struct ScratchDma {
 }
 impl ScratchDma {
     fn tick(&mut self, mem: &mut crate::memory::Memory, to_spr: bool) -> Result<bool, String> {
-        if self.ctrl & DMA_START == 0 {
-            return Ok(false);
-        }
+        debug_assert_ne!(self.ctrl & DMA_START, 0);
         if self.count != 0 {
             let scratch = 0x7000_0000 | self.scratch;
             let (src, dst) = if to_spr {
@@ -714,26 +710,30 @@ impl Machine {
         if io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 || !io.dma_active() {
             return Ok(());
         }
-        if io.vif0.tick(
-            &mut self.mem,
-            &mut self.gs,
-            0,
-            &mut io.setup[0],
-            &mut io.vif[0],
-        )? {
+        if io.vif0.ctrl & DMA_START != 0
+            && io.vif0.tick(
+                &mut self.mem,
+                &mut self.gs,
+                0,
+                &mut io.setup[0],
+                &mut io.vif[0],
+            )?
+        {
             io.dma_stat |= 1;
         }
-        if io.vif1.tick(
-            &mut self.mem,
-            &mut self.gs,
-            1,
-            &mut io.setup[1],
-            &mut io.vif[1],
-        )? {
+        if io.vif1.ctrl & DMA_START != 0
+            && io.vif1.tick(
+                &mut self.mem,
+                &mut self.gs,
+                1,
+                &mut io.setup[1],
+                &mut io.vif[1],
+            )?
+        {
             io.dma_stat |= 2;
         }
         for (i, channel) in io.spr.iter_mut().enumerate() {
-            if channel.tick(&mut self.mem, i == 1)? {
+            if channel.ctrl & DMA_START != 0 && channel.tick(&mut self.mem, i == 1)? {
                 io.dma_stat |= 1 << (8 + i);
             }
         }

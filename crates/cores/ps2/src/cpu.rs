@@ -143,11 +143,14 @@ impl Machine {
         }
     }
 
-    fn load<const N: usize>(&mut self, addr: u32) -> Result<u64, String> {
+    fn load<const N: usize>(&mut self, addr: u32, ticks: &mut u32) -> Result<u64, String> {
         if !(addr as usize).is_multiple_of(N) {
             return Err(format!("unaligned {N}-byte load at {addr:#010x}"));
         }
         let p = self.cop0.translate(addr, false)?;
+        if matches!(p >> 16, 0x1000 | 0x1200) {
+            self.sync_clocks(ticks);
+        }
         if N == 8 && (0x10002000..0x10002038).contains(&p) {
             return Ok(u64::from(self.io.read(p)?) | (u64::from(self.io.read(p + 4)?) << 32));
         }
@@ -162,11 +165,14 @@ impl Machine {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn store(&mut self, addr: u32, value: u64, size: usize) -> Result<(), String> {
+    fn store(&mut self, addr: u32, value: u64, size: usize, ticks: &mut u32) -> Result<(), String> {
         if !(addr as usize).is_multiple_of(size) {
             return Err(format!("unaligned {size}-byte store at {addr:#010x}"));
         }
         let p = self.cop0.translate(addr, true)?;
+        if matches!(p >> 16, 0x1000 | 0x1200) {
+            self.sync_clocks(ticks);
+        }
         if matches!(size, 4 | 8) && p >> 16 == 0x1200 {
             return self.gs.write(p, value, size);
         }
@@ -289,10 +295,25 @@ impl Machine {
             self.redirect(handler);
             return Ok(false);
         }
+        self.instruction(&mut 0)
+    }
+
+    pub(super) fn instruction(&mut self, ticks: &mut u32) -> Result<bool, String> {
+        let pc = self.pc;
+        let delay = self.delay;
         if pc & 3 != 0 {
             return Err("unaligned instruction fetch".into());
         }
-        let op = u32::from_le_bytes(self.mem.read(self.cop0.translate(pc, false)?)?);
+        let p = self.cop0.fetch_address(pc)?;
+        let op = u32::from_le_bytes(if (p as usize) < crate::RAM_BYTES {
+            self.mem.ram.as_chunks::<4>().0[p as usize / 4]
+        } else {
+            self.mem.read(p)?
+        });
+        if op == 0 {
+            self.redirect(self.next_pc);
+            return Ok(false);
+        }
         let kind = op >> 26;
         let rs = ((op >> 21) & 31) as usize;
         let rt = ((op >> 16) & 31) as usize;
@@ -354,6 +375,7 @@ impl Machine {
             14 => a ^ bits,
             15 if rs == 0 => sx(op << 16),
             16 => {
+                self.sync_clocks(ticks);
                 match op {
                     0x42000001 | 0x42000002 | 0x42000006 | 0x42000008 => {
                         self.cop0.tlb_op(op & 63)?
@@ -533,15 +555,15 @@ impl Machine {
                 return Ok(false);
             }
             0x31 => {
-                self.fpu[rt] = self.load::<4>(addr)? as u32;
+                self.fpu[rt] = self.load::<4>(addr, ticks)? as u32;
                 return Ok(false);
             }
             0x39 => {
-                self.store(addr, self.fpu[rt] as u64, 4)?;
+                self.store(addr, self.fpu[rt] as u64, 4, ticks)?;
                 return Ok(false);
             }
             0x1a | 0x1b => {
-                let word = self.load::<8>(addr & !7)?;
+                let word = self.load::<8>(addr & !7, ticks)?;
                 let shift = (addr & 7) * 8;
                 if kind == 0x1a {
                     (word << (56 - shift)) | (b & !(u64::MAX << (56 - shift)))
@@ -615,6 +637,9 @@ impl Machine {
             }
             0x1f => {
                 let base = self.cop0.translate(addr & !15, true)?;
+                if base >> 16 == 0x1000 {
+                    self.sync_clocks(ticks);
+                }
                 if matches!(base, 0x10004000 | 0x10005000) {
                     self.io.vif_fifo(base, self.regs[rt])?;
                 } else if base == 0x10007010 {
@@ -626,10 +651,10 @@ impl Machine {
                 }
                 return Ok(false);
             }
-            0x20 => self.load::<1>(addr)? as i8 as u64,
-            0x21 => self.load::<2>(addr)? as i16 as u64,
+            0x20 => self.load::<1>(addr, ticks)? as i8 as u64,
+            0x21 => self.load::<2>(addr, ticks)? as i16 as u64,
             0x22 | 0x26 => sx(merge_load(
-                self.load::<4>(addr & !3)? as u32,
+                self.load::<4>(addr & !3, ticks)? as u32,
                 b as u32,
                 addr,
                 kind == 0x22,
@@ -646,11 +671,11 @@ impl Machine {
                 self.mem.write(self.cop0.translate(start, true)?, bytes)?;
                 return Ok(false);
             }
-            0x23 => sx(self.load::<4>(addr)? as u32),
-            0x24 => self.load::<1>(addr)?,
-            0x25 => self.load::<2>(addr)?,
-            0x27 => self.load::<4>(addr)?,
-            0x37 => self.load::<8>(addr)?,
+            0x23 => sx(self.load::<4>(addr, ticks)? as u32),
+            0x24 => self.load::<1>(addr, ticks)?,
+            0x25 => self.load::<2>(addr, ticks)?,
+            0x27 => self.load::<4>(addr, ticks)?,
+            0x37 => self.load::<8>(addr, ticks)?,
             0x28 | 0x29 | 0x2b | 0x3f => {
                 let size = match kind {
                     0x28 => 1,
@@ -658,7 +683,7 @@ impl Machine {
                     0x2b => 4,
                     _ => 8,
                 };
-                self.store(addr, b, size)?;
+                self.store(addr, b, size, ticks)?;
                 return Ok(false);
             }
             0x2f | 0x33 => return Ok(false), // CACHE/PREF: no separate caches

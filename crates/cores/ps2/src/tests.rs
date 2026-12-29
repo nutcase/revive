@@ -771,18 +771,23 @@ fn page_cache_tracks_asid_store_permission_and_tlb_rewrites() {
     let addr = 0x4000_0123;
     cp.write(10, 0x4000_0007);
     assert_eq!(cp.translate(addr, false).unwrap(), addr);
+    assert_eq!(cp.fetch_address(addr).unwrap(), addr);
     cp.write(2, 0x82);
     cp.tlb_op(2).unwrap();
     assert_eq!(cp.translate(addr, false).unwrap(), 0x2123);
+    assert_eq!(cp.fetch_address(addr).unwrap(), 0x2123);
     assert_eq!(cp.translate(addr + 8, false).unwrap(), 0x212b);
     assert!(cp.translate(addr, true).is_err());
     cp.write(10, 0x4000_0008);
     assert_eq!(cp.translate(addr, false).unwrap(), addr);
+    assert_eq!(cp.fetch_address(addr).unwrap(), addr);
     cp.write(10, 0x4000_0007);
     assert_eq!(cp.translate(addr, false).unwrap(), 0x2123);
+    assert_eq!(cp.fetch_address(addr).unwrap(), 0x2123);
     cp.write(2, 0xc6);
     cp.tlb_op(2).unwrap();
     assert_eq!(cp.translate(addr, false).unwrap(), 0x3123);
+    assert_eq!(cp.fetch_address(addr).unwrap(), 0x3123);
     assert_eq!(cp.translate(addr, true).unwrap(), 0x3123);
 }
 
@@ -795,6 +800,126 @@ fn idle_pair() -> Machine {
     m.next_pc = m.pc + 4;
     m.mem.ram[..4].copy_from_slice(&0x1000_ffffu32.to_le_bytes());
     m
+}
+
+#[test]
+fn running_batch_matches_single_steps_on_clock_reads_writes_and_break() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.pc = 0;
+        m.next_pc = 4;
+        m.phase = 5;
+        m.gs.field_ticks = gs::BLANK_END - 96;
+        m.io.write(0x1000_0010, 0x80).unwrap();
+        m.cop0.write(25, 0x8000_0022);
+        let mut code = [0u32; 129];
+        code[0] = 0x3c08_1000; // lui t0,0x1000
+        code[9] = 0x8d09_0000; // lw t1,Timer0(t0)
+        code[17] = 0x400a_4800; // mfc0 t2,Count
+        code[18] = 0xad0a_0000; // sw t2,Timer0(t0)
+        code[26] = 0x8d0b_0000; // lw t3,Timer0(t0)
+        code[28] = 0x4089_4800; // mtc0 t1,Count
+        code[43] = 0x400c_4800; // mfc0 t4,Count
+        code[128] = 13;
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    assert_eq!(fast.run_slice(500).unwrap(), SliceResult::Break);
+    assert_eq!(reference.run_until_break(500).unwrap(), 129);
+    assert_eq!(&fast.regs[9..13], &[5, 18, 22, 20]);
+    assert_eq!(fast.cop0.counters, reference.cop0.counters);
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
+fn running_batch_stops_before_dma_replaces_the_next_instruction() {
+    let mut m = rom(&[]);
+    m.pc = 0;
+    m.next_pc = 4;
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_d010, 16).unwrap();
+    m.io.write(0x1000_d020, 1).unwrap();
+    m.mem.scratch[..4].copy_from_slice(&13u32.to_le_bytes());
+    let code = [
+        0x3c08_1000u32, // lui t0,0x1000
+        0x3508_d000,    // ori t0,t0,0xd000
+        0x2409_0100,    // addiu t1,zero,0x100
+        0xad09_0000,    // sw t1,CHCR(t0)
+        0x240a_0001,    // replaced by BREAK
+    ];
+    m.mem
+        .write(0, code.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    assert_eq!(m.run_slice(128).unwrap(), SliceResult::Break);
+    assert_eq!(m.cop0.read(9), 5);
+    assert_eq!(m.regs[10], 0);
+}
+
+#[test]
+fn running_batch_delivers_compare_interrupt_in_branch_delay_slot() {
+    let mut m = rom(&[]);
+    m.pc = 0;
+    m.next_pc = 4;
+    m.cop0.write(12, 0x1041_8001);
+    m.cop0.write(11, 100);
+    m.mem.write(392, &0x1000_0004u32.to_le_bytes()).unwrap();
+    assert_eq!(m.run_slice(100).unwrap(), SliceResult::Yield);
+    assert_eq!(m.pc(), 0xbfc0_0400);
+    assert_eq!(m.cop0.read(14), 392);
+    assert_ne!(m.cop0.read(13) & (1 << 31), 0);
+}
+
+#[test]
+fn running_batch_stops_when_iop_arms_sif_dma() {
+    let mut m = idle_pair();
+    m.pc = 0;
+    m.next_pc = 4;
+    m.mem.ram[..4].fill(0);
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_e010, 32 << 16).unwrap();
+    m.io.write(0x1000_c000, 0x104).unwrap();
+    m.cop0.write(12, 0x1041_0801);
+    // The IOP arms SIF0 on its eighth instruction. DMA completes on
+    // its next tick, just before the EE would execute instruction 72.
+    let code = [
+        0x3c08_1f80u32, // lui t0,0x1f80
+        0x2409_0001,
+        0xad09_1578, // enable DMA
+        0x2409_0800,
+        0xad09_1570, // enable SIF0
+        0x3c09_0100,
+        0x3529_0701,
+        0xad09_1528, // start SIF0
+    ];
+    m.mem.rom[..32].copy_from_slice(code.map(u32::to_le_bytes).as_flattened());
+    let tag = 0x00000400_70000001_00000004_80000040u128;
+    m.mem.write(0x1c000000, &tag.to_le_bytes()).unwrap();
+    m.mem.write(0x1c000040, &[42; 16]).unwrap();
+    assert_eq!(m.run_slice(72).unwrap(), SliceResult::Yield);
+    assert_eq!(m.mem.read::<16>(0x400).unwrap(), [42; 16]);
+    assert_eq!(m.pc(), 0xbfc0_0400);
+    assert_eq!(m.cop0.read(14), 71 * 4);
+}
+
+#[test]
+fn vector_mac_masks_negative_zero_and_wait_preserves_flags() {
+    let mut vu = vu0::Vu0::default();
+    vu.write(1, 0xbf800000_00000000_3f800000_80000000);
+    for mask in 0..16 {
+        // VMULw vf2,vf1,vf0 multiplies each selected lane by 1.
+        vu.execute((mask << 21) | (1 << 11) | (2 << 6) | 0x1b)
+            .unwrap();
+        let expected = 0x9a & (mask as u16 * 0x11);
+        assert_eq!(vu.mac, expected);
+        let state = (vu.control(), vu.status, vu.read(2));
+        for op in [0x2ff, 0x3bf] {
+            vu.execute(op).unwrap();
+            assert_eq!((vu.control(), vu.status, vu.read(2)), state);
+        }
+    }
 }
 
 #[test]

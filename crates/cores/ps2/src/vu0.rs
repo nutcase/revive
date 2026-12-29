@@ -67,7 +67,12 @@ impl Vu0 {
         }
     }
 
+    #[inline]
     pub fn execute(&mut self, op: u32) -> Result<(), String> {
+        // VNOP and VWAITQ (Q is evaluated synchronously) need no operands.
+        if matches!(op & 0x7ff, 0x2ff | 0x3bf) {
+            return Ok(());
+        }
         self.execute_lanes::<true>(op)
     }
 
@@ -86,9 +91,6 @@ impl Vu0 {
             }
             return Ok(());
         }
-        if function >= 0x3c && extended == 0x2f {
-            return Ok(());
-        } // VNOP
         if function >= 0x3c && matches!(extended, 0x42 | 0x43) {
             // VRINIT / VRXOR use the mantissa of FS[fsf].
             let mantissa = ((fs >> (((op >> 21) & 3) * 32)) as u32) & 0x7fffff;
@@ -99,14 +101,13 @@ impl Vu0 {
             }
             return Ok(());
         }
-        if function >= 0x3c && matches!(extended, 0x38..=0x3b) {
+        if function >= 0x3c && matches!(extended, 0x38..=0x3a) {
             let s = number((fs >> (((op >> 21) & 3) * 32)) as u32);
             let t = number((ft >> (((op >> 23) & 3) * 32)) as u32);
             self.q = match extended {
                 0x38 => divide(s, t),
                 0x39 => t.abs().sqrt().to_bits(),
-                0x3a => divide(s, t.abs().sqrt()),
-                _ => self.q, // VWAITQ, results are synchronous.
+                _ => divide(s, t.abs().sqrt()),
             };
             return Ok(());
         }
@@ -210,19 +211,16 @@ impl Vu0 {
     #[inline]
     fn commit_result(&mut self, op: u32, function: u32, to_acc: bool, dest: usize, result: u128) {
         if function <= 0x2e && !matches!(function, 0x10..=0x17 | 0x1d | 0x1f | 0x2b) {
-            self.mac = 0;
+            // One nibble each for zero and sign. Mask once for all lanes;
+            // negative zero sets both bits.
+            let mut mac = 0;
             for n in 0..4 {
                 let val = (result >> (32 * n)) as u32;
-                let mask = 8 >> n;
-                if op & (1 << (24 - n)) != 0 {
-                    if val & 0x7fffffff == 0 {
-                        self.mac |= mask
-                    }
-                    if val >> 31 != 0 {
-                        self.mac |= mask << 4
-                    }
-                }
+                let zero = u16::from(val << 1 == 0);
+                let sign = (val >> 31) as u16;
+                mac |= (zero | (sign << 4)) << (3 - n);
             }
+            self.mac = mac & (((op >> 21) as u16 & 15) * 0x11);
             let flags = u16::from(self.mac & 15 != 0) | (u16::from(self.mac & 240 != 0) << 1);
             self.status = self.status & !15 | flags | flags << 6;
         }

@@ -205,11 +205,14 @@ impl Iop {
             {
                 self.dma[5] |= 1 << 28;
             }
-            let done = io.tick_sif(mem, self.dma[4])?;
-            self.dma[5] |= (done & (self.dma[5] >> 16)) << 24;
+            if io.links.iter().any(crate::sif::Link::active) {
+                let done = io.tick_sif(mem, self.dma[4])?;
+                self.dma[5] |= (done & (self.dma[5] >> 16)) << 24;
+            }
         }
         if self.dma[0] & 0x8000 != 0
             && self.dma[6] & 1 != 0
+            && self.drive.transferring()
             && self.drive.tick(mem)?
             && self.dma[1] & (1 << 19) != 0
         {
@@ -287,13 +290,17 @@ impl Iop {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
         self.tick_dma(mem, io)?;
-        let done = self.sound.transfer_dma(mem)?;
-        let stream1_done = self.sound.tick(mem)?;
-        if (self.sound.finish_stream0() || done & 1 != 0) && self.dma[1] & (1 << 20) != 0 {
-            self.dma[1] |= 1 << 28;
-        }
-        if (stream1_done || done & 2 != 0) && self.dma[5] & 0x10000 != 0 {
-            self.dma[5] |= 1 << 24;
+        if self.sound.quiet_ticks() != 0 {
+            self.sound.advance_idle(1);
+        } else {
+            let done = self.sound.transfer_dma(mem)?;
+            let stream1_done = self.sound.tick(mem)?;
+            if (self.sound.finish_stream0() || done & 1 != 0) && self.dma[1] & (1 << 20) != 0 {
+                self.dma[1] |= 1 << 28;
+            }
+            if (stream1_done || done & 2 != 0) && self.dma[5] & 0x10000 != 0 {
+                self.dma[5] |= 1 << 24;
+            }
         }
         if self.usb.tick(mem)? {
             self.control[0] |= 1 << 22;
@@ -363,6 +370,9 @@ impl Iop {
         let (reg, val) = std::mem::take(&mut self.pending);
         if reg != 0 {
             self.regs[reg] = val
+        }
+        if op == 0 {
+            return Ok(());
         }
         let bad = || format!("unsupported instruction {op:#010x}");
         let mut dest = rt;

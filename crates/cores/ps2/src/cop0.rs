@@ -23,13 +23,20 @@ const BEV: u32 = 1 << 22;
 const TIMER: u32 = 1 << 15;
 const BD: u32 = 1 << 31;
 
+#[derive(Clone, Copy)]
+enum Access {
+    Load,
+    Store,
+    Fetch,
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Cop0 {
     regs: [u32; 32],
     tlb: Tlb,
     // Derived translations only. Never cache instruction bytes or MMIO data.
     #[serde(skip)]
-    pages: [[(u32, u32); 32]; 2],
+    pages: [[(u32, u32); 32]; 3],
     #[serde(skip)]
     pub counters: [u32; 2],
 }
@@ -138,19 +145,31 @@ impl Cop0 {
 
     #[inline]
     pub fn translate(&mut self, addr: u32, store: bool) -> Result<u32, String> {
+        self.translate_page(addr, if store { Access::Store } else { Access::Load })
+    }
+
+    #[inline]
+    pub fn fetch_address(&mut self, addr: u32) -> Result<u32, String> {
+        self.translate_page(addr, Access::Fetch)
+    }
+
+    #[inline(always)]
+    fn translate_page(&mut self, addr: u32, access: Access) -> Result<u32, String> {
         if (0x8000_0000..0xc000_0000).contains(&addr) {
             return Ok(addr & 0x1fff_ffff);
         }
-        // Separate reads and writes so a store to a page being read
-        // does not evict its read translation. Bit 8 marks a valid tag,
+        // Separate data reads, writes and fetches so a data access
+        // does not evict the code page. Bit 8 marks a valid tag,
         // since virtual page zero and ASID zero are both legitimate.
         let asid = self.regs[ENTRY_HI] as u8;
         let tag = (addr & !4095) | 0x100 | u32::from(asid);
-        let slot = &mut self.pages[store as usize][((addr >> 12) & 31) as usize];
+        let slot = &mut self.pages[access as usize][((addr >> 12) & 31) as usize];
         if slot.0 == tag {
             return Ok(slot.1 | (addr & 4095));
         }
-        let p = self.tlb.translate(addr, asid, store)?;
+        let p = self
+            .tlb
+            .translate(addr, asid, matches!(access, Access::Store))?;
         *slot = (tag, p & !4095);
         Ok(p)
     }

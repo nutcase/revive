@@ -181,9 +181,28 @@ impl Machine {
                     continue;
                 }
             }
-            left -= 1;
-            if self.step()? {
-                return Ok(SliceResult::Break);
+            if left >= 32 && self.pc < 0x8000_0000 {
+                let limit = self.quiet_limit(left);
+                if limit != 0 {
+                    let (elapsed, stopped) = self.run_quiet(limit)?;
+                    if stopped {
+                        self.gs.finish()?;
+                        return Ok(SliceResult::Break);
+                    }
+                    left -= elapsed;
+                    continue;
+                }
+            }
+            // Amortize event checks during active transfers.
+            for _ in 0..left.min(16) {
+                left -= 1;
+                if self.step()? {
+                    return Ok(SliceResult::Break);
+                }
+                // Probe the kernel idle loop on either instruction boundary.
+                if self.pc >= 0x8000_0000 {
+                    break;
+                }
             }
         }
         if steps > 0 && self.gs.field_ticks == 0 {
@@ -206,9 +225,8 @@ impl Machine {
         &self.io.console
     }
 
-    /// One instruction or interrupt dispatch. BREAK stops this debugger.
-    /// Discard the machine after an error, which may occur mid-instruction.
-    pub fn step(&mut self) -> Result<bool, String> {
+    #[inline]
+    fn tick_iop(&mut self) -> Result<(), String> {
         if let Some(iop) = &mut self.iop {
             self.phase = (self.phase + 1) % 8;
             if self.phase == 0 {
@@ -217,6 +235,13 @@ impl Machine {
                     .map_err(|e| format!("IOP at {pc:#010x}: {e}"))?;
             }
         }
+        Ok(())
+    }
+
+    /// One instruction or interrupt dispatch. BREAK stops this debugger.
+    /// Discard the machine after an error, which may occur mid-instruction.
+    pub fn step(&mut self) -> Result<bool, String> {
+        self.tick_iop()?;
         let pc = self.pc;
         let stopped = self
             .execute()
