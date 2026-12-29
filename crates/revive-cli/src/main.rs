@@ -346,6 +346,7 @@ fn run_sdl_loop(
             if ps2.take_audio_reset() {
                 // Flush pre-load PCM like a pause, before the first slice can yield.
                 audio.update(&sdl, core, true);
+                frame_clock.reset();
             }
         }
         let core_started = profiler.start();
@@ -516,6 +517,11 @@ fn run_sdl_loop(
                 repaint.wait_timeout(minimized)
             };
             pending_event = event_pump.wait_event_timeout(timeout);
+            if matches!(core, CoreInstance::PlayStation2(_)) {
+                frame_clock.reset();
+            }
+        } else if matches!(core, CoreInstance::PlayStation2(ps2) if !ps2.halted()) {
+            frame_clock.wait_ps2_field();
         } else {
             frame_clock.wait();
         }

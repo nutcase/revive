@@ -255,19 +255,13 @@ impl GsState {
     fn blend_fragment<const MODE: u8>(
         &mut self,
         raster: &Raster,
-        (x, y, z): (usize, usize, u32),
+        at: usize,
+        write: Option<(usize, u32)>,
         pixel: &mut [u8],
         color: [u8; 4],
-        u: i32,
-        v: i32,
+        (u, v): (i32, i32),
     ) {
-        let (base, stride, _) = raster.target.unwrap();
-        let offset = y * stride + x;
-        let Some(write) = self.depth.check(raster.ctx, offset, z) else {
-            return;
-        };
         let vram = &mut self.vram;
-        let at = base / 4 + offset;
         let mut dst = vram.as_chunks::<4>().0[at];
         let tex = if MODE != RGBA_OVER {
             let offset = if MODE == INDEXED_OVER {
@@ -1430,6 +1424,7 @@ impl Graphics {
         // sum is exactly representable even for large, off-screen triangles.
         let constant_z = a.z == b.z && b.z == c.z && area <= (1 << 21);
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
+        let perspective = MODE != GENERAL || raster.prim & 0x110 == 16;
         let sizes = [26, 30].map(|shift: u32| (1u32 << ((raster.tex >> shift) & 15)) as f32);
         for y in y0..=y1 {
             let px = x0 * 16 + 8 + self.sample_offset.0;
@@ -1451,6 +1446,35 @@ impl Graphics {
                 if MODE == GENERAL && (w0 - bias[0]) | (w1 - bias[1]) | (w2 - bias[2]) < 0 {
                     continue;
                 }
+                let mix = |lane: usize| {
+                    w0 as f32 * f32::from_bits(a.stq[lane])
+                        + w1 as f32 * f32::from_bits(b.stq[lane])
+                        + w2 as f32 * f32::from_bits(c.stq[lane])
+                };
+                let q = mix(2);
+                if perspective && q == 0.0 {
+                    continue;
+                }
+                let z = if constant_z {
+                    a.z
+                } else {
+                    ((w0 as f64 * a.z as f64 + w1 as f64 * b.z as f64 + w2 as f64 * c.z as f64)
+                        / area as f64) as u32
+                };
+                // Reject occluded fragments before interpolating color and
+                // dividing S/T by Q. Even rejected samples mark the field
+                // dirty, except for Q=0 which was discarded above.
+                let (at, write) = if MODE == GENERAL {
+                    (0, None)
+                } else {
+                    let (base, stride, _) = raster.target.unwrap();
+                    let offset = y as usize * stride + x as usize;
+                    let Some(write) = self.state.depth.check(raster.ctx, offset, z) else {
+                        self.dirty = true;
+                        continue;
+                    };
+                    (base / 4 + offset, write)
+                };
                 let interp = |s: i32, t: i32, u: i32| {
                     ((w0 * s as i64 + w1 * t as i64 + w2 * u as i64) / area) as i32
                 };
@@ -1464,16 +1488,7 @@ impl Graphics {
                         color_quotient(sum, area, reciprocal)
                     })
                 };
-                let (u, v) = if MODE != GENERAL || raster.prim & 0x110 == 16 {
-                    let mix = |lane: usize| {
-                        w0 as f32 * f32::from_bits(a.stq[lane])
-                            + w1 as f32 * f32::from_bits(b.stq[lane])
-                            + w2 as f32 * f32::from_bits(c.stq[lane])
-                    };
-                    let q = mix(2);
-                    if q == 0.0 {
-                        continue;
-                    }
+                let (u, v) = if perspective {
                     let coord = |idx: usize| ((mix(idx) / q) * sizes[idx]).floor() as i32;
                     (coord(0), coord(1))
                 } else {
@@ -1481,12 +1496,6 @@ impl Graphics {
                         interp(a.uv.0, b.uv.0, c.uv.0) >> 4,
                         interp(a.uv.1, b.uv.1, c.uv.1) >> 4,
                     )
-                };
-                let z = if constant_z {
-                    a.z
-                } else {
-                    ((w0 as f64 * a.z as f64 + w1 as f64 * b.z as f64 + w2 as f64 * c.z as f64)
-                        / area as f64) as u32
                 };
                 let pos = 3 * (y as usize * self.width + x as usize);
                 let pixel = &mut self.pixels[pos..pos + 3];
@@ -1500,14 +1509,8 @@ impl Graphics {
                         v,
                     );
                 } else {
-                    self.state.blend_fragment::<MODE>(
-                        raster,
-                        (x as usize, y as usize, z),
-                        pixel,
-                        color,
-                        u,
-                        v,
-                    );
+                    self.state
+                        .blend_fragment::<MODE>(raster, at, write, pixel, color, (u, v));
                 }
                 self.dirty = true;
             }
@@ -1787,7 +1790,9 @@ mod tests {
             let raster = Raster::new(&reference.state, target);
             // Repeating the draw exercises rejection at equal depth.
             for _ in 0..2 {
+                fast.dirty = false;
                 fast.triangle(a, b, c);
+                assert!(fast.dirty);
                 reference.rasterize::<GENERAL>(
                     Triangle {
                         a,
@@ -1804,6 +1809,22 @@ mod tests {
                 assert_eq!(fast.state.vram, reference.state.vram);
                 assert_eq!(fast.state.depth.data, reference.state.depth.data);
             }
+
+            // A fully rejected draw still schedules scanout unless Q is zero.
+            fast.state.depth.test[0] = 1 << 16; // ZTST = NEVER
+            fast.dirty = false;
+            fast.triangle(a, b, c);
+            assert!(fast.dirty);
+            fast.dirty = false;
+            let [a, b, c] = [a, b, c].map(|mut v| {
+                v.stq[2] = 0;
+                v
+            });
+            fast.triangle(a, b, c);
+            assert!(!fast.dirty);
+            assert_eq!(fast.pixels, reference.pixels);
+            assert_eq!(fast.state.vram, reference.state.vram);
+            assert_eq!(fast.state.depth.data, reference.state.depth.data);
         }
     }
 

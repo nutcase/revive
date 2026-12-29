@@ -13,28 +13,71 @@ impl FrameClock {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.last_frame = Instant::now();
+    }
+
     pub(crate) fn wait(&mut self) {
-        let target = self.last_frame + self.frame_duration;
-        let now = Instant::now();
-        if now < target {
-            std::thread::sleep(target - now);
-            self.last_frame = target;
-        } else {
-            // Keep the cadence after a short overrun. Resetting on every late
-            // frame permanently loses emulated time and starves the audio stream.
-            // A long stall (pause/debugger) must not trigger an unbounded catch-up.
-            self.last_frame = if now.duration_since(target) < self.frame_duration {
-                target
-            } else {
-                now
-            };
+        self.wait_until_next(false);
+    }
+
+    pub(crate) fn wait_ps2_field(&mut self) {
+        self.wait_until_next(true);
+    }
+
+    fn wait_until_next(&mut self, ps2_field: bool) {
+        let delay = self.schedule(Instant::now(), ps2_field);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
+    }
+
+    fn schedule(&mut self, now: Instant, ps2_field: bool) -> Duration {
+        let target = self.last_frame + self.frame_duration;
+        let late = now.saturating_duration_since(target);
+        self.last_frame = if late < self.frame_duration {
+            // Preserve cadence across small overruns to avoid starving audio.
+            target
+        } else if ps2_field && late < self.frame_duration * 6 {
+            // A redraw can cost more than two fields. Keep one field of debt
+            // so the following cheap field doesn't add a full period of sleep.
+            now - self.frame_duration
+        } else {
+            // Discard elapsed time across long stalls (e.g. debugger stops).
+            now
+        };
+        target.saturating_duration_since(now)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expensive_ps2_field_skips_only_one_wait() {
+        let mut clock = FrameClock::with_rate(60.0);
+        let period = clock.frame_duration;
+        let heavy = clock.last_frame + period * 3;
+        assert_eq!(clock.schedule(heavy, true), Duration::ZERO);
+        assert_eq!(clock.schedule(heavy + period / 4, true), Duration::ZERO);
+        assert_eq!(
+            clock.schedule(heavy + period / 2, true),
+            period - period / 2
+        );
+        assert_eq!(clock.schedule(heavy + period, true), period);
+    }
+
+    #[test]
+    fn ordinary_frames_and_long_ps2_stalls_rebase() {
+        for (fields, ps2) in [(3, false), (60, true)] {
+            let mut clock = FrameClock::with_rate(60.0);
+            let period = clock.frame_duration;
+            let now = clock.last_frame + period * fields;
+            assert_eq!(clock.schedule(now, ps2), Duration::ZERO);
+            assert_eq!(clock.schedule(now, ps2), period);
+        }
+    }
 
     #[test]
     fn brief_overrun_preserves_cadence() {
