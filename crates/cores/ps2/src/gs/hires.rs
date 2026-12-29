@@ -202,6 +202,34 @@ fn render(
     Ok(())
 }
 
+fn interleave_row(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    let (dst, a, b) = {
+        let (out, tail) = dst.as_chunks_mut::<96>();
+        let (left, l) = a.as_chunks::<48>();
+        let (right, r) = b.as_chunks::<48>();
+        for ((pixels, x), y) in out.iter_mut().zip(left).zip(right) {
+            // SAFETY: Only compiled on targets with NEON enabled.
+            unsafe { super::neon::interleave(pixels, x, y) };
+        }
+        (tail, l, r)
+    };
+    for ((pixel, l), r) in dst
+        .as_chunks_mut::<6>()
+        .0
+        .iter_mut()
+        .zip(a.as_chunks::<3>().0)
+        .zip(b.as_chunks::<3>().0)
+    {
+        pixel[..3].copy_from_slice(l);
+        pixel[3..].copy_from_slice(r);
+    }
+}
+
 pub(crate) struct Display2x {
     outputs: Vec<Receiver<Vec<u8>>>,
     pub rgb: Vec<u8>,
@@ -255,16 +283,7 @@ impl Display2x {
                 .zip(left.chunks_exact(w * 3))
                 .zip(right.chunks_exact(w * 3))
             {
-                for ((pixel, l), r) in dst
-                    .as_chunks_mut::<6>()
-                    .0
-                    .iter_mut()
-                    .zip(a.as_chunks::<3>().0)
-                    .zip(b.as_chunks::<3>().0)
-                {
-                    pixel[..3].copy_from_slice(l);
-                    pixel[3..].copy_from_slice(r);
-                }
+                interleave_row(dst, a, b);
             }
         }
         self.generation = self.generation.wrapping_add(1);
@@ -275,6 +294,20 @@ impl Display2x {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaving_preserves_rgb_order_and_short_rows() {
+        for width in [1, 15, 16, 17, 31, 32, 513] {
+            let a: Vec<_> = (0..width * 3).map(|i| i as u8).collect();
+            let b: Vec<_> = a.iter().map(|c| !c).collect();
+            let mut pixels = vec![0; width * 6];
+            interleave_row(&mut pixels, &a, &b);
+            for (x, rgb) in pixels.as_chunks::<6>().0.iter().enumerate() {
+                assert_eq!(&rgb[..3], &a[x * 3..x * 3 + 3]);
+                assert_eq!(&rgb[3..], &b[x * 3..x * 3 + 3]);
+            }
+        }
+    }
 
     #[test]
     fn native_gs_keeps_fifo_order_across_batches_and_reset() {

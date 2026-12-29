@@ -1,5 +1,11 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod hires;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod neon;
 use hires::Command;
 pub(super) use hires::{Display2x, Feed};
 
@@ -1570,6 +1576,31 @@ impl Graphics {
                 span = covered_span(weights, dx, bias, span.end);
                 for k in 0..3 {
                     weights[k] += i64::from(span.start) * dx[k];
+                }
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            if MODE != GENERAL && span.len() >= 4 && (2..1 << 24).contains(&area) {
+                // covered_span guarantees all four weights per edge are
+                // nonnegative and bounded by area. Leave the tail scalar.
+                let groups = span.len() / 4;
+                // SAFETY: Compiled only on little-endian AArch64 with NEON.
+                unsafe {
+                    self.draw_quads::<MODE>(
+                        &tri,
+                        raster,
+                        ((x0 + span.start) as usize, y as usize),
+                        groups,
+                        weights,
+                        dx,
+                    );
+                }
+                span.start += (groups * 4) as i32;
+                for k in 0..3 {
+                    weights[k] += (groups * 4) as i64 * dx[k];
                 }
             }
             for offset in span {
