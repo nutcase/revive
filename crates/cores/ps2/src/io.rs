@@ -682,18 +682,26 @@ impl Io {
 impl Machine {
     pub(super) fn tick_devices(&mut self) -> Result<(), String> {
         self.cop0.tick();
-        let io = &mut self.io;
+        let frames = self.gs.frames;
         if self.gs.tick() {
+            if self.gs.frames != frames
+                && let Some(display) = &mut self.display_2x
+                && display.finish(&mut self.gs).is_none()
+            {
+                self.set_double_resolution(false);
+            }
+            let io = &mut self.io;
             io.status |= 1 << 2;
             if let Some(iop) = &mut self.iop {
                 iop.vblank(true);
             }
         } else if self.gs.blank_ended() {
-            io.status |= 1 << 3;
+            self.io.status |= 1 << 3;
             if let Some(iop) = &mut self.iop {
                 iop.vblank(false);
             }
         }
+        let io = &mut self.io;
         for (i, t) in io.timers.iter_mut().enumerate() {
             if t.tick() {
                 io.status |= 1 << (9 + i);

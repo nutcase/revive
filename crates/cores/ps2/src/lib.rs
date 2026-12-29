@@ -60,6 +60,8 @@ pub struct Machine {
     phase: u8,
     io: io::Io,
     gs: gs::Graphics,
+    #[serde(skip)]
+    display_2x: Option<gs::Display2x>,
 }
 
 impl Machine {
@@ -150,10 +152,37 @@ impl Machine {
             phase: 0,
             io: io::Io::new(),
             gs: gs::Graphics::new(),
+            display_2x: None,
         }
     }
 
+    /// Enable independent 2x2 GS samples for host display. The native
+    /// scanout remains available until the first complete enhanced frame.
+    pub fn set_double_resolution(&mut self, enabled: bool) {
+        if enabled == self.display_2x.is_some() {
+            return;
+        }
+        self.gs.feed = None;
+        self.display_2x = if enabled {
+            gs::Display2x::start(&mut self.gs)
+                .map_err(|e| eprintln!("PS2 2x unavailable: {e}"))
+                .ok()
+        } else {
+            None
+        };
+    }
+
+    fn enhanced(&self) -> Option<&gs::Display2x> {
+        if self.gs.feed.as_ref()?.stale {
+            return None;
+        }
+        self.display_2x.as_ref().filter(|d| d.width != 0)
+    }
+
     pub fn dimensions(&self) -> (usize, usize) {
+        if let Some(d) = self.enhanced() {
+            return (d.width, d.rgb.len() / 3 / d.width);
+        }
         (self.gs.width, self.gs.pixels.len() / 3 / self.gs.width)
     }
     /// Digital port 0 buttons in PS2 wire order, active high (START is bit 3).
@@ -216,7 +245,7 @@ impl Machine {
         self.gs.frames
     }
     pub fn rgb(&self) -> &[u8] {
-        &self.gs.pixels
+        self.enhanced().map_or(&self.gs.pixels, |d| &d.rgb)
     }
     pub fn pc(&self) -> u32 {
         self.pc

@@ -303,7 +303,9 @@ impl Machine {
             new.card.volume = std::mem::take(&mut old.card.volume);
             new.card.check_write_targets(write_targets);
         }
+        let enhanced = self.display_2x.is_some();
         *self = next;
+        self.set_double_resolution(enhanced);
         Ok(())
     }
     pub fn card_dirty(&self) -> bool {

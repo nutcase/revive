@@ -108,6 +108,9 @@ impl Ps2Adapter {
     pub fn sectors_read(&self) -> u64 {
         self.machine.sectors_read()
     }
+    pub fn set_double_resolution(&mut self, enabled: bool) {
+        self.machine.set_double_resolution(enabled);
+    }
     pub fn waiting_for_video(&self) -> bool {
         self.machine.drawn_fields() < 2
     }

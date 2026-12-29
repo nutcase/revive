@@ -1,12 +1,23 @@
 //! GIF paths, linear GS memory and RGB scanout.
+mod hires;
+use hires::Command;
+pub(super) use hires::Display2x;
+
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
 pub(super) const BLANK_END: u32 = 22 * 18743;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Graphics {
+    #[serde(skip)]
+    pub(super) feed: Option<hires::Feed>,
+    #[serde(skip)]
+    sample_offset: (i32, i32),
+    #[serde(skip)]
+    // One bit per 8 KiB FRAME base in the 4 MiB GS address space.
+    rendered: [u64; 8],
     pub state: GsState,
     #[serde(skip)]
     pub busdir: bool,
@@ -36,7 +47,7 @@ pub(super) struct Graphics {
     first: Option<(i32, i32)>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct GsState {
     #[serde(skip)]
     blend: [u64; 2],
@@ -82,7 +93,7 @@ pub(super) struct Vertex {
 
 // Z storage has a different page layout from color. Keep a separate
 // linear address space until all GS formats share a tiled memory model.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Depth {
     test: [u32; 2],
     buffer: [u64; 2],
@@ -730,6 +741,9 @@ impl Graphics {
 
     pub fn new() -> Self {
         Self {
+            feed: None,
+            sample_offset: (0, 0),
+            rendered: [0; 8],
             state: GsState::default(),
             busdir: false,
             frame: [0; 2],
@@ -763,14 +777,18 @@ impl Graphics {
         self.csr ^= 1 << 13;
         self.csr |= 8;
         if self.dirty && self.remaining == 0 && self.display[0] & 3 != 0 {
-            if self.scan {
-                self.scanout();
-            }
-            self.scan = false;
-            self.frames += 1;
-            self.dirty = false;
+            self.present();
         }
         true
+    }
+
+    fn present(&mut self) {
+        if self.scan {
+            self.scanout();
+        }
+        self.scan = false;
+        self.frames += 1;
+        self.dirty = false;
     }
 
     fn scanout(&mut self) {
@@ -814,6 +832,8 @@ impl Graphics {
         if end > 4194304 {
             return None;
         }
+        let page = base / 8192;
+        self.rendered[page / 64] |= 1 << (page % 64);
         if end > self.state.vram.len() {
             self.state.vram.resize(end, 0);
         }
@@ -832,7 +852,15 @@ impl Graphics {
         self.field_ticks == BLANK_END
     }
 
+    #[inline]
+    fn record(&mut self, cmd: Command) {
+        if let Some(feed) = &mut self.feed {
+            feed.record(cmd);
+        }
+    }
+
     pub fn reset_fifo(&mut self) {
+        self.record(Command::ResetFifo);
         self.remaining = 0;
     }
     pub fn read(&self, p: u32, size: usize) -> Result<u64, String> {
@@ -844,6 +872,7 @@ impl Graphics {
         }
     }
     pub fn write(&mut self, p: u32, data: u64, size: usize) -> Result<(), String> {
+        self.record(Command::Write(p, data, size));
         match p {
             0x12001040 => self.busdir = data & 1 != 0,
             0x12001004 if size == 4 => (),
@@ -851,7 +880,11 @@ impl Graphics {
             0x12001000 => {
                 self.csr &= !(data as u32 & 31);
                 if data & 512 != 0 {
-                    *self = Self::new();
+                    *self = Self {
+                        feed: self.feed.take(),
+                        sample_offset: self.sample_offset,
+                        ..Self::new()
+                    };
                 }
             }
             0x12000000..=0x120000e0 if p & 15 == 0 && size == 8 => {
@@ -871,6 +904,7 @@ impl Graphics {
         Ok(())
     }
     pub fn read_image(&mut self) -> Result<[u8; 16], String> {
+        self.record(Command::ReadImage);
         let st = &mut self.state;
         let n = (st.end - st.cursor).min(16);
         if n == 0 {
@@ -896,6 +930,7 @@ impl Graphics {
     }
 
     pub fn push(&mut self, word: u128) -> Result<(), String> {
+        self.record(Command::Gif(word));
         if self.remaining == 0 {
             let loops = word as u16 & 0x7fff;
             if loops == 0 {
@@ -1128,6 +1163,12 @@ impl Graphics {
                 }
                 st.vram.resize(st.vram.len().max(src.max(dst) + n), 0);
                 st.vram.copy_within(src..src + n, dst);
+                if n > 0 && src.is_multiple_of(8192) && dst.is_multiple_of(8192) {
+                    let (a, b) = (src / 8192, dst / 8192);
+                    let rendered = self.rendered[a / 64] >> (a % 64) & 1;
+                    self.rendered[b / 64] =
+                        (self.rendered[b / 64] & !(1 << (b % 64))) | (rendered << (b % 64));
+                }
             }
             0x53 if data <= 1 => {
                 let st = &mut self.state;
@@ -1185,6 +1226,11 @@ impl Graphics {
                     };
                 if span > 4 * 1024 * 1024 {
                     return Err("GS upload exceeds VRAM".into());
+                }
+                if data == 0 {
+                    for page in st.cursor.div_ceil(8192)..span.div_ceil(8192) {
+                        self.rendered[page / 64] &= !(1 << (page % 64));
+                    }
                 }
                 if span > st.vram.len() {
                     st.vram.resize(span, 0);
@@ -1331,8 +1377,8 @@ impl Graphics {
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
         let sizes = [26, 30].map(|shift: u32| (1u32 << ((raster.tex >> shift) & 15)) as f32);
         for y in y0..=y1 {
-            let px = x0 * 16 + 8;
-            let py = y * 16 + 8;
+            let px = x0 * 16 + 8 + self.sample_offset.0;
+            let py = y * 16 + 8 + self.sample_offset.1;
             let mut weights = [edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)];
             let mut span = 0..x1 - x0 + 1;
             if MODE != GENERAL || span.end >= 32 {
@@ -1424,7 +1470,8 @@ impl Graphics {
             } else {
                 tex1 & 32 != 0
             };
-        // GS pixel centers lie at integer XY. Exclude right/bottom edges.
+        // Keep native coverage for sprite spans. Adjacent copies and
+        // clears must update every sample, including on scissor edges.
         let ceil = |v: i32| (v + 15) >> 4;
         let [left, right, top, bottom] = self.scissor;
         let x0_px = ceil(x0.min(x1)).max(left);
@@ -1443,6 +1490,16 @@ impl Graphics {
         if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
             return;
         }
+        // When blitting a rendered surface, its texels already belong
+        // to this sample plane. Keep a 1:1 copy exactly aligned.
+        let page = raster.base / 8192;
+        let rendered =
+            raster.tex >> 20 & 63 <= 1 && self.rendered[page / 64] & (1 << (page % 64)) != 0;
+        let (dx, dy) = if rendered || !linear {
+            (0, 0)
+        } else {
+            self.sample_offset
+        };
         let unit_u = self.color == [128; 3]
             && self.state.alpha == 128
             && self.state.uv.0 - self.state.uv0.0 == x1 - x0;
@@ -1524,14 +1581,14 @@ impl Graphics {
                 continue;
             }
             let st = &mut self.state;
-            let interp = |p: i32, a: i32, b: i32, u: i32, v: i32| {
+            let interp = |p: i32, a: i32, b: i32, u: i32, v: i32, d: i32| {
                 // Keep the four fractional bits until sampling. The center
                 // of texel n lies at n + 0.5 in GS texture coordinates.
-                u + (p * 16 - a) * (v - u) / (b - a) - if linear { 8 } else { 0 }
+                u + (p * 16 + d - a) * (v - u) / (b - a) - if linear { 8 } else { 0 }
             };
-            let v = interp(y, y0, y1, st.uv0.1, st.uv.1);
+            let v = interp(y, y0, y1, st.uv0.1, st.uv.1, dy);
             let (u0, u1) = (st.uv0.0, st.uv.0);
-            let u_at = |x| interp(x, x0, x1, u0, u1);
+            let u_at = |x| interp(x, x0, x1, u0, u1, dx);
             if unit_u {
                 let u = u_at(x0_px);
                 let xy = (x0_px as usize, y as usize);

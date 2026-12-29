@@ -1208,3 +1208,41 @@ fn spu2_core_zero_adpcm_routes_to_right_channel_and_resumes_mid_block() {
     m.set_audio_output_enabled(true);
     assert_eq!(run(&mut m, 21), expected[8..]);
 }
+
+#[test]
+fn double_resolution_uses_independent_samples_and_keeps_native_state() {
+    fn draw(m: &mut Machine) {
+        m.gs.write(0x12001000, 512, 4).unwrap(); // GS reset
+        m.gs.write(0x12000000, 1, 8).unwrap();
+        m.gs.write(0x12000080, 1 << 32 | 1 << 44, 8).unwrap();
+        m.gs.push((0x51 << 64) | (2 << 60) | (3 << 47) | (1 << 46) | 3)
+            .unwrap();
+        for (x, y) in [(0, 0), (20, 0), (0, 20)] {
+            m.gs.push((128 << 96) | 255).unwrap();
+            m.gs.push(x | (y << 32)).unwrap();
+        }
+        m.gs.field_ticks = gs::FIELD_TICKS - 1;
+        m.tick_devices().unwrap();
+    }
+    let mut m = rom(&[13]);
+    draw(&mut m);
+    let native = m.save_state().unwrap();
+    let mut enhanced = rom(&[13]);
+    enhanced.set_double_resolution(true);
+    draw(&mut enhanced);
+    assert_eq!(enhanced.dimensions(), (4, 4));
+    let pixels = enhanced.rgb().as_chunks::<3>().0;
+    assert_eq!(pixels[0], [255, 0, 0]);
+    assert_eq!(pixels[1], [255, 0, 0]);
+    assert_eq!(pixels[4], [255, 0, 0]);
+    assert_eq!(pixels[5], [0; 3]); // sample (12,12) outside the triangle
+    assert!(enhanced.save_state().unwrap() == native);
+    enhanced.load_state(&native).unwrap();
+    assert_eq!(enhanced.dimensions(), (2, 2));
+    assert_eq!(enhanced.rgb(), m.rgb());
+    draw(&mut enhanced);
+    assert_eq!(enhanced.dimensions(), (4, 4));
+    enhanced.set_double_resolution(false);
+    assert_eq!(enhanced.dimensions(), (2, 2));
+    assert_eq!(enhanced.rgb(), m.rgb());
+}
