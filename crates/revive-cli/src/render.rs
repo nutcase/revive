@@ -45,7 +45,7 @@ impl RenderState {
         frame_width: usize,
         frame_height: usize,
         panel_width_window_units: u32,
-        rgb_filter: wgpu::FilterMode,
+        rgb_filter: crate::wgpu_game::RgbFilter,
     ) -> Result<Self, Box<dyn Error>> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());

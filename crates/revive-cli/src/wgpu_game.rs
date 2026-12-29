@@ -52,18 +52,34 @@ fn fs_rgb(in: VertexOut) -> @location(0) vec4<f32> {
     return decode_rgb(load_rgb(pixel));
 }
 
+// Catmull-Rom interpolation keeps small strokes distinct when the GS
+// has already filtered a sprite and resampled the display buffer.
+fn cubic_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return 0.5 * vec4<f32>(-t + 2.0*t2 - t3, 2.0 - 5.0*t2 + 3.0*t3,
+                           t + 4.0*t2 - 3.0*t3, -t2 + t3);
+}
+
+fn rgb_row(x: vec4<i32>, y: i32, w: vec4<f32>) -> vec3<f32> {
+    return load_rgb(vec2<i32>(x.x,y)) * w.x + load_rgb(vec2<i32>(x.y,y)) * w.y
+         + load_rgb(vec2<i32>(x.z,y)) * w.z + load_rgb(vec2<i32>(x.w,y)) * w.w;
+}
+
 @fragment
-fn fs_rgb_linear(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_rgb_cubic(in: VertexOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(game_texture)) / vec2<i32>(3, 1);
-    let pos = in.uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let pos = clamp(in.uv * vec2<f32>(size) - vec2<f32>(0.5),
+                    vec2<f32>(0.0), vec2<f32>(size) - vec2<f32>(1.0));
     let base = vec2<i32>(floor(pos));
-    let lo = clamp(base, vec2<i32>(0), size - vec2<i32>(1));
-    let hi = clamp(base + vec2<i32>(1), vec2<i32>(0), size - vec2<i32>(1));
-    let t = fract(pos);
-    // Interpolate video levels before sRGB decoding to preserve thin dark strokes.
-    let top = mix(load_rgb(lo), load_rgb(vec2<i32>(hi.x, lo.y)), t.x);
-    let bottom = mix(load_rgb(vec2<i32>(lo.x, hi.y)), load_rgb(hi), t.x);
-    return decode_rgb(mix(top, bottom, t.y));
+    let offsets = vec4<i32>(-1,0,1,2);
+    let x = clamp(vec4<i32>(base.x) + offsets, vec4<i32>(0), vec4<i32>(size.x-1));
+    let y = clamp(vec4<i32>(base.y) + offsets, vec4<i32>(0), vec4<i32>(size.y-1));
+    let wx = cubic_weights(fract(pos.x));
+    let wy = cubic_weights(fract(pos.y));
+    let c = rgb_row(x,y.x,wx) * wy.x + rgb_row(x,y.y,wx) * wy.y
+          + rgb_row(x,y.z,wx) * wy.z + rgb_row(x,y.w,wx) * wy.w;
+    return decode_rgb(saturate(c));
 }
 "#;
 
@@ -76,6 +92,12 @@ struct Vertex {
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RgbFilter {
+    Nearest,
+    Cubic,
+}
 
 pub(crate) struct WgpuGameRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -94,7 +116,7 @@ impl WgpuGameRenderer {
     pub(crate) fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
-        rgb_filter: wgpu::FilterMode,
+        rgb_filter: RgbFilter,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("game_frame_shader"),
@@ -167,8 +189,8 @@ impl WgpuGameRenderer {
         };
         let pipeline = create_pipeline("fs_main");
         let rgb_pipeline = create_pipeline(match rgb_filter {
-            wgpu::FilterMode::Nearest => "fs_rgb",
-            wgpu::FilterMode::Linear => "fs_rgb_linear",
+            RgbFilter::Nearest => "fs_rgb",
+            RgbFilter::Cubic => "fs_rgb_cubic",
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("game_frame_sampler"),

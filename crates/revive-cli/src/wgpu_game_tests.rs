@@ -12,7 +12,7 @@ fn gpu_upload_preserves_rgb_rgba_bgra_colors_and_format_changes() {
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = WgpuGameRenderer::new(&device, target_format, wgpu::FilterMode::Nearest);
+    let mut renderer = WgpuGameRenderer::new(&device, target_format, RgbFilter::Nearest);
     let expected: Vec<u8> = (0..514)
         .flat_map(|i| [i as u8, (i * 37) as u8, (i * 13 + 10) as u8, 255])
         .collect();
@@ -63,7 +63,7 @@ fn gpu_upload_preserves_rgb_rgba_bgra_colors_and_format_changes() {
 
 #[test]
 #[ignore = "requires a GPU adapter; run explicitly with --ignored"]
-fn gpu_linear_rgb_interpolates_channels_and_clamps_edges() {
+fn gpu_cubic_rgb_interpolates_channels_and_clamps_edges() {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter =
@@ -72,7 +72,7 @@ fn gpu_linear_rgb_interpolates_channels_and_clamps_edges() {
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let target_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = WgpuGameRenderer::new(&device, target_format, wgpu::FilterMode::Linear);
+    let mut renderer = WgpuGameRenderer::new(&device, target_format, RgbFilter::Cubic);
     let corners = [255, 0, 30, 0, 255, 70, 255, 0, 90, 0, 255, 130];
     renderer.upload_frame(&device, &queue, &corners, 2, 2, PixelFormat::Rgb24);
     let pixels = read_pixels(&device, &queue, &mut renderer, 3, 3);
@@ -85,6 +85,26 @@ fn gpu_linear_rgb_interpolates_channels_and_clamps_edges() {
     ] {
         for (&a, b) in pixels[i * 4..][..4].iter().zip(color) {
             assert!(a.abs_diff(b) <= 1, "pixel {i}: {a} != {b}");
+        }
+    }
+    // A one-texel white stroke at 3x scale. The inner taps at a third
+    // of a texel from its center retain 7/9 of the peak intensity.
+    let mut line = [0; 5 * 3];
+    line[6..9].fill(255);
+    renderer.upload_frame(&device, &queue, &line, 5, 1, PixelFormat::Rgb24);
+    let enlarged = read_pixels(&device, &queue, &mut renderer, 15, 3);
+    for (x, expected) in [
+        (0, 0),
+        (5, 85),
+        (6, 198),
+        (7, 255),
+        (8, 198),
+        (9, 85),
+        (14, 0),
+    ] {
+        let at = (15 + x) * 4;
+        for c in &enlarged[at..at + 3] {
+            assert!(c.abs_diff(expected) <= 1, "stroke x={x}: {c} != {expected}");
         }
     }
 }
@@ -212,12 +232,13 @@ fn benchmark_rgb_upload_and_render() {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        for packed in [false, true] {
-            let mut renderer = WgpuGameRenderer::new(
-                &device,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                wgpu::FilterMode::Nearest,
-            );
+        for (packed, filter) in [
+            (false, RgbFilter::Nearest),
+            (true, RgbFilter::Nearest),
+            (true, RgbFilter::Cubic),
+        ] {
+            let mut renderer =
+                WgpuGameRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, filter);
             let mut upload_time = Duration::ZERO;
             let mut total_time = Duration::ZERO;
             for frame in 0..120 {
@@ -272,7 +293,7 @@ fn benchmark_rgb_upload_and_render() {
                     total_time += start.elapsed();
                 }
             }
-            eprintln!("RGB target={width}x{height} packed={packed}: upload={:?}/frame synchronized_total={:?}/frame", upload_time/100, total_time/100);
+            eprintln!("RGB target={width}x{height} packed={packed} filter={filter:?}: upload={:?}/frame synchronized_total={:?}/frame", upload_time/100, total_time/100);
         }
     }
 }

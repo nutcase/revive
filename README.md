@@ -700,7 +700,7 @@ Some surfaces still have incorrect shading or textures. Later areas and full
 audio have not been verified. Boot, movies and 3D scenes can run below real
 time on Apple Silicon. The title bar shows elapsed time and sectors read
 during startup. The GUI polls input between instruction batches and scales
-PS2 video to 4:3 with bilinear filtering on the GPU. This leaves the GS
+PS2 video to 4:3 with bicubic filtering on the GPU. This leaves the GS
 render resolution and the other systems' scaling unchanged.
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
