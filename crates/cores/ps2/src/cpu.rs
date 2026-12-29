@@ -60,6 +60,11 @@ fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
             };
             compact(y) | (compact(x) << 64)
         }
+        (0x09, 30) if (op >> 21) & 31 == 0 => {
+            // PEXEW exchanges words 0 and 2, preserving both odd words.
+            const EVEN: u128 = 0x0000_0000_ffff_ffff_0000_0000_ffff_ffff;
+            (y & !EVEN) | (y.rotate_left(64) & EVEN)
+        }
         (0x09, 31) => {
             (y & (!0u128 << 96)) | ((y >> 32) & u64::MAX as u128) | ((y & 0xffffffff) << 64)
         } // PROT3W
@@ -714,6 +719,28 @@ impl Machine {
                         *hi = sx((sum >> 32) as u32);
                         *lo = sx(sum as u32);
                         self.write64(rd, sx(sum as u32));
+                    }
+                    0x09 | 0x29 if op & 0xffc0 == 13 << 6 => {
+                        // PDIVW / PDIVUW divide the low word of each doubleword
+                        // with the same sign extension and exceptions as DIV / DIVU.
+                        let div = if op & 0x20 == 0 { 0x1a } else { 0x1b };
+                        (self.hi, self.lo) = mul_div(div, a as u32, b as u32);
+                        (self.hi1, self.lo1) = mul_div(
+                            div,
+                            (self.regs[rs] >> 64) as u32,
+                            (self.regs[rt] >> 64) as u32,
+                        );
+                    }
+                    0x09 if rs == 0 && rt == 0 && matches!((op >> 6) & 31, 8 | 9) => {
+                        // PMFHI / PMFLO read both integer pipelines.
+                        let (low, high) = if op & 0x40 == 0 {
+                            (self.hi, self.hi1)
+                        } else {
+                            (self.lo, self.lo1)
+                        };
+                        if rd != 0 {
+                            self.regs[rd] = u128::from(low) | (u128::from(high) << 64);
+                        }
                     }
                     0x08 | 0x09 | 0x28 | 0x29 | 0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f => {
                         let value = packed(op, self.regs[rs], self.regs[rt], self.sa)?;

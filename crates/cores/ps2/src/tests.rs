@@ -748,6 +748,46 @@ fn parallel_pack_rotate_and_signed_shifts_stay_inside_lanes() {
 }
 
 #[test]
+fn exchange_even_words_and_divide_both_integer_pipelines() {
+    let mut m = rom(&[
+        0x70021789, // PEXEW r2,r2
+        0x70430349, // PDIVW r2,r3
+        0x70001249, // PMFLO r2
+        0x70002209, // PMFHI r4
+        0x70000249, // PMFLO r0
+        13,
+    ]);
+    m.regs[2] = 0xaabbccdd_00000011_55667788_fffffff3;
+    m.regs[3] = 0x12345678_00000005_abcdef01_fffffffd;
+    m.step().unwrap();
+    assert_eq!(m.regs[2], 0xaabbccdd_fffffff3_55667788_00000011);
+    m.run_until_break(5).unwrap();
+    assert_eq!(m.regs[2], 0xffffffff_fffffffe_ffffffff_fffffffb);
+    assert_eq!(m.regs[4], 0xffffffff_fffffffd_00000000_00000002);
+    assert_eq!(m.regs[0], 0);
+}
+
+#[test]
+fn parallel_division_handles_overflow_and_zero_divisors_per_lane() {
+    let mut m = rom(&[
+        0x70430349, // PDIVW r2,r3
+        0x70002249, // PMFLO r4
+        0x70002a09, // PMFHI r5
+        0x70430369, // PDIVUW r2,r3
+        0x70003249, // PMFLO r6
+        0x70003a09, // PMFHI r7
+        13,
+    ]);
+    m.regs[2] = 0x00000000_fffffff9_00000000_80000000;
+    m.regs[3] = 0xffffffff;
+    m.run_until_break(7).unwrap();
+    assert_eq!(m.regs[4], 0x00000000_00000001_ffffffff_80000000);
+    assert_eq!(m.regs[5], 0xffffffff_fffffff9_00000000_00000000);
+    assert_eq!(m.regs[6], 0xffffffff_ffffffff_00000000_00000000);
+    assert_eq!(m.regs[7], 0xffffffff_fffffff9_ffffffff_80000000);
+}
+
+#[test]
 fn coprocessor_accumulators_and_pending_mask_survive_restore() {
     let mut m = rom(&[0x4602081a, 0x460208dc, 13]); // MULA.S, MADD.S
     m.fpu[1] = 2f32.to_bits();
