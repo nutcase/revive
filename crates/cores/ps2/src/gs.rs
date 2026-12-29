@@ -44,6 +44,9 @@ pub(super) struct GsState {
     pub pitches: std::collections::BTreeMap<u16, u16>,
     #[serde(skip)]
     pub tex1: u64,
+    // TEX1_1 and TEX1_2 filter fields. tex0/tex1 above are TEX0_1/2.
+    #[serde(skip)]
+    pub filter: [u64; 2],
     #[serde(skip)]
     pub depth: Depth,
     #[serde(skip)]
@@ -156,7 +159,7 @@ impl GsState {
         }
     }
     #[inline(always)]
-    fn draw(
+    fn draw<const LINEAR: bool>(
         &mut self,
         raster: &Raster,
         (x, y, z): (usize, usize, u32),
@@ -173,14 +176,14 @@ impl GsState {
             let at = base + (y * stride + x) * 4;
             let old = u32::from_le_bytes(self.vram[at..at + 4].try_into().unwrap());
             dst.copy_from_slice(&old.to_le_bytes()[..3]);
-            if let Some(alpha) = raster.shade(&self.vram, dst, color, u, v) {
+            if let Some(alpha) = raster.shade::<LINEAR>(&self.vram, dst, color, u, v) {
                 self.depth.store(write);
                 let rgba = u32::from_le_bytes([dst[0], dst[1], dst[2], alpha]);
                 let masked = (old & mask) | (rgba & !mask);
                 self.vram[at..at + 4].copy_from_slice(&masked.to_le_bytes());
             }
         } else {
-            raster.shade(&self.vram, dst, color, u, v);
+            raster.shade::<LINEAR>(&self.vram, dst, color, u, v);
         }
     }
 
@@ -299,8 +302,17 @@ impl Raster {
         }
     }
     #[inline(always)]
-    fn shade(&self, vram: &[u8], dst: &mut [u8], color: [u8; 4], u: i32, v: i32) -> Option<u8> {
-        let tex = if self.prim & 16 != 0 {
+    fn shade<const LINEAR: bool>(
+        &self,
+        vram: &[u8],
+        dst: &mut [u8],
+        color: [u8; 4],
+        u: i32,
+        v: i32,
+    ) -> Option<u8> {
+        let tex = if LINEAR {
+            self.sample_linear(vram, u, v)
+        } else if self.prim & 16 != 0 {
             self.sample(vram, u, v)
         } else {
             [128; 4]
@@ -383,16 +395,32 @@ impl Raster {
         {
             return false;
         }
+        // U is an integer texel. V retains its four fractional bits.
         let (u, v) = uv;
         // Stay inside the texture even when the sampler normally wraps.
         if self.clamp & 2 != 0 || u < 0 || u as usize + pixels.len() > 1 << (self.tex >> 26 & 15) {
             return false;
         }
-        let pos = self.coord(v, 1) * self.stride + u as usize;
+        let pos = self.coord(v >> 4, 1) * self.stride + u as usize;
         let dst = base + 4 * (xy.1 * stride + xy.0);
         let bytes = pixels.len() * 4;
         let format = (self.tex >> 20) & 63;
         let blend = self.prim & 0x40 != 0;
+        if v & 15 != 0 {
+            if blend || format > 1 {
+                return false;
+            }
+            // Vertical resampling of a horizontal 1:1 RGB strip.
+            let next = self.coord((v >> 4) + 1, 1) * self.stride + u as usize;
+            return self.filter_row(
+                &mut st.vram,
+                pixels,
+                [pos, next],
+                dst,
+                mask,
+                (v & 15) as u16,
+            );
+        }
         if matches!(format, 0x13 | 0x14) && self.layout & 0x8000 == 0 && blend && mask == 0 {
             // Read each index and palette entry live, even when they
             // alias the render target. PSMT4 can start on either nibble.
@@ -455,6 +483,60 @@ impl Raster {
             *d = [s[0], s[1], s[2]];
         }
         true
+    }
+
+    fn filter_row(
+        &self,
+        vram: &mut [u8],
+        pixels: &mut [[u8; 3]],
+        [top, bottom]: [usize; 2],
+        dst: usize,
+        mask: u32,
+        f: u16,
+    ) -> bool {
+        let (a, b) = (self.base / 4 + top, self.base / 4 + bottom);
+        let dst = dst / 4;
+        let vram = vram.as_chunks_mut::<4>().0;
+        let n = pixels.len();
+        if a.max(b) + n > vram.len() {
+            return false;
+        }
+        let keep = (mask >> 24) as u8;
+        let implicit_alpha = self.tex & (1 << 20) != 0 || self.tex & (1 << 34) == 0;
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let top = vram[a + i];
+            let bottom = vram[b + i];
+            let mut color: [u8; 4] = std::array::from_fn(|k| {
+                ((u16::from(top[k]) * (16 - f) + u16::from(bottom[k]) * f) >> 4) as u8
+            });
+            if implicit_alpha {
+                color[3] = 128;
+            }
+            let d = &mut vram[dst + i];
+            color[3] = (color[3] & !keep) | (d[3] & keep);
+            *d = color;
+            pixel.copy_from_slice(&color[..3]);
+        }
+        true
+    }
+
+    // The sprite DDA supplies 12.4 coordinates relative to texel centers.
+    // Expand indexed texels through the CLUT before interpolating RGBA.
+    fn sample_linear(&self, vram: &[u8], u: i32, v: i32) -> [u8; 4] {
+        let (x, y) = (u >> 4, v >> 4);
+        let (fx, fy) = ((u & 15) as u16, (v & 15) as u16);
+        let a = self.sample(vram, x, y);
+        if fx == 0 && fy == 0 {
+            return a;
+        }
+        let b = self.sample(vram, x + 1, y);
+        let c = self.sample(vram, x, y + 1);
+        let d = self.sample(vram, x + 1, y + 1);
+        std::array::from_fn(|k| {
+            let top = u16::from(a[k]) * (16 - fx) + u16::from(b[k]) * fx;
+            let bottom = u16::from(c[k]) * (16 - fx) + u16::from(d[k]) * fx;
+            ((top * (16 - fy) + bottom * fy) >> 8) as u8
+        })
     }
 
     // Linear RGB and indexed 4/8-bit textures with CSM1 palettes.
@@ -1005,7 +1087,8 @@ impl Graphics {
             }
             // Scissor and XY offset currently use context 1 for both contexts.
             8 | 9 => self.state.clamp[(reg - 8) as usize] = data,
-            0x34..=0x37 | 0x19 | 0x41 | 0x44 | 0x46 | 0x3b | 0x3f | 0x14 | 0x15 => {}
+            0x34..=0x37 | 0x19 | 0x41 | 0x44 | 0x46 | 0x3b | 0x3f => {}
+            0x14 | 0x15 => self.state.filter[(reg & 1) as usize] = data,
             0x3d | 0x22 | 0x45 | 0x49..=0x4b if data == 0 => (),
             0x42 | 0x43 => self.state.blend[(reg & 1) as usize] = data,
             0x4c | 0x4d if (data >> 24) & 63 <= 1 => self.frame[(reg & 1) as usize] = data,
@@ -1296,8 +1379,14 @@ impl Graphics {
                 let pos = 3 * (y as usize * self.width + x as usize);
                 let pixel = &mut self.pixels[pos..pos + 3];
                 if MODE == GENERAL {
-                    self.state
-                        .draw(raster, (x as usize, y as usize, z), pixel, color, u, v);
+                    self.state.draw::<false>(
+                        raster,
+                        (x as usize, y as usize, z),
+                        pixel,
+                        color,
+                        u,
+                        v,
+                    );
                 } else {
                     self.state.blend_fragment::<MODE>(
                         raster,
@@ -1314,8 +1403,18 @@ impl Graphics {
     }
 
     fn rectangle(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, z: u32) {
-        // 12.4 fixed point. Exclude the right/bottom edges; SCISSOR is inclusive.
-        let ceil = |v: i32| (v + 7) >> 4;
+        // FST uses fixed LOD K (signed 7.4). We sample the base level
+        // even for mipmapped modes, honoring their within-level filter.
+        let tex1 = self.state.filter[(self.state.prim >> 9 & 1) as usize];
+        let k = (tex1 << 20) as i64 >> 52;
+        let linear = self.state.prim & 0x110 == 0x110
+            && if k > 0 {
+                matches!(tex1 >> 6 & 7, 1 | 4 | 5)
+            } else {
+                tex1 & 32 != 0
+            };
+        // GS pixel centers lie at integer XY. Exclude right/bottom edges.
+        let ceil = |v: i32| (v + 15) >> 4;
         let [left, right, top, bottom] = self.scissor;
         let x0_px = ceil(x0.min(x1)).max(left);
         let x1_px = ceil(x0.max(x1)).min(right + 1).min(self.width as i32);
@@ -1353,8 +1452,14 @@ impl Graphics {
                         self.state.alpha,
                     ];
                     for (x, dst) in (x0_px..x1_px).zip(pixels) {
-                        self.state
-                            .draw(&raster, (x as usize, y as usize, z), dst, color, 0, 0);
+                        self.state.draw::<false>(
+                            &raster,
+                            (x as usize, y as usize, z),
+                            dst,
+                            color,
+                            0,
+                            0,
+                        );
                     }
                     continue;
                 }
@@ -1409,25 +1514,31 @@ impl Graphics {
             }
             let st = &mut self.state;
             let interp = |p: i32, a: i32, b: i32, u: i32, v: i32| {
-                (u + (p * 16 + 8 - a) * (v - u) / (b - a)) >> 4
+                // Keep the four fractional bits until sampling. The center
+                // of texel n lies at n + 0.5 in GS texture coordinates.
+                u + (p * 16 - a) * (v - u) / (b - a) - if linear { 8 } else { 0 }
             };
             let v = interp(y, y0, y1, st.uv0.1, st.uv.1);
+            let (u0, u1) = (st.uv0.0, st.uv.0);
+            let u_at = |x| interp(x, x0, x1, u0, u1);
             if unit_u {
-                let u = interp(x0_px, x0, x1, st.uv0.0, st.uv.0);
-                if raster.copy_row(st, pixels, (x0_px as usize, y as usize), (u, v)) {
+                let u = u_at(x0_px);
+                let xy = (x0_px as usize, y as usize);
+                if (!linear || u & 15 == 0)
+                    && raster.copy_row(st, pixels, xy, (u >> 4, if linear { v } else { v & !15 }))
+                {
                     continue;
                 }
             }
+            let color = [self.color[0], self.color[1], self.color[2], st.alpha];
             for (x, dst) in (x0_px..x1_px).zip(pixels) {
-                let u = interp(x, x0, x1, st.uv0.0, st.uv.0);
-                st.draw(
-                    &raster,
-                    (x as usize, y as usize, z),
-                    dst,
-                    [self.color[0], self.color[1], self.color[2], st.alpha],
-                    u,
-                    v,
-                );
+                let u = u_at(x);
+                let xyz = (x as usize, y as usize, z);
+                if linear {
+                    st.draw::<true>(&raster, xyz, dst, color, u, v);
+                } else {
+                    st.draw::<false>(&raster, xyz, dst, color, u >> 4, v >> 4);
+                }
             }
         }
     }
@@ -1539,6 +1650,95 @@ mod tests {
     }
 
     #[test]
+    fn tex1_filters_indexed_sprite_after_palette_lookup_per_context() {
+        let mut gs = Graphics::new();
+        gs.color = [128; 3];
+        gs.state.alpha = 128;
+        gs.state.vram = vec![0; 512];
+        // Two 4-bit indices select opaque white and transparent white.
+        gs.state.vram[0] = 0x31;
+        gs.state.vram[260..264].copy_from_slice(&[255, 255, 255, 128]);
+        gs.state.vram[268..272].copy_from_slice(&[255, 255, 255, 0]);
+        for ctx in 0..=1 {
+            gs.register(6 + ctx, (1 << 37) | (0x14 << 20) | (1 << 26) | (1 << 34))
+                .unwrap();
+            gs.register(8 + ctx, 5).unwrap();
+        }
+        gs.register(0x14, 1 << 5).unwrap();
+        gs.register(0x15, 1 << 6).unwrap();
+        // Sample halfway across a glyph edge. Nearest picks index 3.
+        for (ctx, k, expected) in [
+            (0, 0, 127),
+            (1, 0, 0),
+            (1, 16, 127),
+            (0, 16, 0),
+            (0, -16, 127),
+        ] {
+            let filter = gs.state.filter[ctx] & 0xff;
+            gs.register(0x14 + ctx as u8, filter | 1 | (((k as u64) & 4095) << 32))
+                .unwrap();
+            gs.prim(0x156 | (ctx as u64) << 9).unwrap();
+            gs.state.uv0 = (16, 8);
+            gs.state.uv = (40, 24);
+            gs.pixels[..3].fill(0);
+            gs.rectangle(0, 0, 16, 16, 0);
+            assert_eq!(gs.pixels[..3], [expected; 3]);
+        }
+    }
+
+    #[test]
+    fn filtered_sprite_preserves_centers_and_interpolates_both_axes() {
+        let mut gs = Graphics::new();
+        gs.color = [128; 3];
+        gs.state.alpha = 128;
+        gs.prim(0x116).unwrap();
+        gs.register(6, (1 << 26) | (1 << 30)).unwrap();
+        gs.register(8, 5).unwrap();
+        gs.register(0x14, 0x60).unwrap();
+        gs.state.vram = vec![0, 0, 0, 0, 200, 0, 0, 0, 0, 160, 0, 0, 200, 160, 240, 0];
+        gs.state.uv0 = (8, 8);
+        gs.state.uv = (40, 40);
+        gs.rectangle(0, 0, 64, 64, 0);
+        assert_eq!(gs.pixels[..9], [0, 0, 0, 100, 0, 0, 200, 0, 0]);
+        let at = (gs.width + 1) * 3;
+        assert_eq!(gs.pixels[at..at + 3], [100, 80, 60]);
+        let at = (gs.width * 3 + 3) * 3;
+        assert_eq!(gs.pixels[at..at + 3], [200, 160, 240]);
+    }
+
+    #[test]
+    fn vertically_filtered_rows_match_ordered_pixel_reads() {
+        for (format, dst, mask) in [(0, 512, 0xff000000), (1, 0, 0), (0, 0, 0x5a000000)] {
+            for v in [-8, 5, 24] {
+                let make = || GsState {
+                    prim: 0x116,
+                    tex0: (format << 20) | (6 << 26) | (1 << 30) | (1 << 34),
+                    vram: (0..1024).map(|i| (i * 37 + i / 256) as u8).collect(),
+                    ..Default::default()
+                };
+                let mut fast = make();
+                let mut reference = make();
+                let raster = Raster::new(&fast, Some((dst, 64, mask)));
+                let mut pixels = [[0; 3]; 31];
+                assert!(raster.copy_row(&mut fast, &mut pixels, (2, 0), (0, v)));
+                for (i, pixel) in pixels.iter().enumerate() {
+                    let mut expected = [0; 3];
+                    reference.draw::<true>(
+                        &raster,
+                        (i + 2, 0, 0),
+                        &mut expected,
+                        [128; 4],
+                        i as i32 * 16,
+                        v,
+                    );
+                    assert_eq!(*pixel, expected);
+                }
+                assert_eq!(fast.vram, reference.vram);
+            }
+        }
+    }
+
+    #[test]
     fn indexed_sprite_rows_read_live_indices_and_palette() {
         for (format, cld) in [(0x13, 1), (0x14, 0), (0x14, 1)] {
             for dst in [0, 256, 1536] {
@@ -1555,7 +1755,14 @@ mod tests {
                 assert!(raster.copy_row(&mut fast, &mut pixels, (0, 0), (1, 0)));
                 for (i, pixel) in pixels.iter().enumerate() {
                     let mut expected = [0; 3];
-                    reference.draw(&raster, (i, 0, 0), &mut expected, [128; 4], i as i32 + 1, 0);
+                    reference.draw::<false>(
+                        &raster,
+                        (i, 0, 0),
+                        &mut expected,
+                        [128; 4],
+                        i as i32 + 1,
+                        0,
+                    );
                     assert_eq!(*pixel, expected);
                 }
                 assert_eq!(fast.vram, reference.vram);
@@ -1591,7 +1798,7 @@ mod tests {
                 assert!(raster.copy_row(&mut fast, &mut pixels, (2, 0), (4, 0)));
                 for (i, pixel) in pixels.iter().enumerate() {
                     let mut expected = [0; 3];
-                    reference.draw(
+                    reference.draw::<false>(
                         &raster,
                         (i + 2, 0, 0),
                         &mut expected,

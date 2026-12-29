@@ -153,6 +153,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 7 saves TEX1 for both rendering contexts. Older snapshots
+  default to nearest sampling until the guest sets the filters again.
   Version 6 checks the contents of each file open for writing. Restored
   handles lose write access if the file changed or the snapshot predates
   these checks. The guest can still close and reopen the file.
@@ -276,11 +278,12 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
   a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
   triangles, strips and fans with affine UV or perspective STQ,
-  nearest sampling, partial alpha and depth testing, and approximate
-  blending. Linear VRAM and a separate depth buffer approximate the
-  page layout. Indexed texture reads handle some 32-bit uploads viewed
-  as PSMT4 or PSMT8. Palette lookup, clipping, contexts and scanout
-  are incomplete. Missing or incorrectly shaded surfaces are expected.
+  partial alpha and depth testing, and approximate blending. UV sprites
+  use TEX1 to select nearest or bilinear filtering at the base level.
+  Triangles still use nearest sampling. Linear VRAM and a separate
+  depth buffer approximate the page layout. Indexed texture reads handle
+  some 32-bit uploads viewed as PSMT4 or PSMT8. Palette lookup, clipping,
+  contexts and scanout are incomplete. Missing or incorrectly shaded surfaces are expected.
 - The IPU handles chained input on DMA4 and RGB32 output on DMA3.
   IDEC decodes a subset of MPEG-2 intra-coded 4:2:0 slices, including
   variable-length coefficients, inverse quantization, IDCT and color
@@ -308,5 +311,7 @@ Hardware references used for this experiment include
 [IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),
 [GIF tags](https://israpps.github.io/ps2tek/PS2/GIF/GIFtags.html),
-[GS primitives](https://israpps.github.io/ps2tek/PS2/GS/Primitives.html)
-and [vertex attributes](https://israpps.github.io/ps2tek/PS2/GS/Vertex_Attributes.html).
+[GS primitives](https://israpps.github.io/ps2tek/PS2/GS/Primitives.html),
+[vertex attributes](https://israpps.github.io/ps2tek/PS2/GS/Vertex_Attributes.html),
+[texture registers](https://israpps.github.io/ps2tek/PS2/GS/Textures.html)
+and [sprite coordinates](https://jbit.net/Pixel_Perfect_Sprites_on_the_PS2/).

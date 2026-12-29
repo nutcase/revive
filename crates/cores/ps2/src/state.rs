@@ -14,7 +14,8 @@ const STATE_V2: &[u8; 8] = b"RVPS2ST2";
 const STATE_V3: &[u8; 8] = b"RVPS2ST3";
 const STATE_V4: &[u8; 8] = b"RVPS2ST4";
 const STATE_V5: &[u8; 8] = b"RVPS2ST5";
-const STATE: &[u8; 8] = b"RVPS2ST6";
+const STATE_V6: &[u8; 8] = b"RVPS2ST6";
+const STATE: &[u8; 8] = b"RVPS2ST7";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -108,6 +109,7 @@ impl Machine {
                         .as_ref()
                         .map(|i| i.card.write_targets())
                         .unwrap_or_default(),
+                    self.gs.state.filter,
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -115,7 +117,8 @@ impl Machine {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        let has_voices = data.starts_with(STATE) || data.starts_with(STATE_V5);
+        let has_targets = data.starts_with(STATE) || data.starts_with(STATE_V6);
+        let has_voices = has_targets || data.starts_with(STATE_V5);
         if data.len() < 40
             || !(has_voices
                 || data.starts_with(STATE_V4)
@@ -143,6 +146,7 @@ impl Machine {
             // Version 3 extends the v2 body without changing any embedded
             // layouts, so older snapshots restore with reset peripheral state.
             let mut extra: Option<DevicesV4> = None;
+            let mut filter = [0; 2];
             let mut voices = None;
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
@@ -159,9 +163,15 @@ impl Machine {
                         [0; 2],
                         None,
                     )
-                } else if data.starts_with(STATE) {
-                    let (body, ext, audio, targets) =
-                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                } else if has_targets {
+                    let (body, ext, audio, targets) = if data.starts_with(STATE) {
+                        let (body, ext, audio, targets, tex1) =
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        filter = tex1;
+                        (body, ext, audio, targets)
+                    } else {
+                        codec.deserialize(&raw).map_err(|e| e.to_string())?
+                    };
                     extra = Some(ext);
                     voices = audio;
                     write_targets = targets;
@@ -203,6 +213,7 @@ impl Machine {
             machine.vu0.q = q;
             machine.gs.strip = strip;
             machine.gs.set_blend(blend);
+            machine.gs.state.filter = filter;
             if let Some(DevicesV4 {
                 ipu,
                 units,

@@ -407,6 +407,32 @@ fn slices_yield_without_skipping_idle_fields_or_break() {
 }
 
 #[test]
+fn gs_filters_survive_state_load_and_default_to_nearest_for_v6() {
+    use std::io::{Read, Write};
+    let mut m = rom(&[13]);
+    let filters = [0x60, (16 << 32) | 0x41];
+    m.gs.state.filter = filters;
+    let saved = m.save_state().unwrap();
+    m.gs.state.filter = [0; 2];
+    m.load_state(&saved).unwrap();
+    assert_eq!(m.gs.state.filter, filters);
+
+    // Version 7 appends the two TEX1 registers to the v6 payload.
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&saved[40..])
+        .read_to_end(&mut raw)
+        .unwrap();
+    let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
+    let body = raw.strip_suffix(suffix.as_slice()).unwrap();
+    let mut header = saved[..40].to_vec();
+    header[..8].copy_from_slice(b"RVPS2ST6");
+    let mut stream = flate2::write::ZlibEncoder::new(header, flate2::Compression::fast());
+    stream.write_all(body).unwrap();
+    m.load_state(&stream.finish().unwrap()).unwrap();
+    assert_eq!(m.gs.state.filter, [0; 2]);
+}
+
+#[test]
 fn pcm_auto_dma_snapshot_keeps_channels_and_timing() {
     let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
     let io = m.iop.as_mut().unwrap();
