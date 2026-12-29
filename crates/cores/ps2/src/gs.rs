@@ -12,6 +12,7 @@ pub(super) use hires::{Display2x, Feed};
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
+const FGE: u64 = 1 << 5;
 pub(super) const BLANK_END: u32 = 22 * 18743;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
@@ -65,6 +66,10 @@ pub(super) struct GsState {
     #[serde(skip)]
     pub filter: [u64; 2],
     #[serde(skip)]
+    pub fog_color: [u8; 3],
+    #[serde(skip)]
+    pub fog: u8,
+    #[serde(skip)]
     pub depth: Depth,
     #[serde(skip)]
     pub clamp: [u64; 2],
@@ -94,6 +99,8 @@ pub(super) struct Vertex {
     pub stq: [u32; 3],
     #[serde(skip)]
     pub z: u32,
+    #[serde(skip)]
+    pub fog: u8,
     color: [u8; 4],
 }
 
@@ -271,7 +278,7 @@ impl GsState {
     fn draw<const LINEAR: bool>(
         &mut self,
         raster: &Raster,
-        (x, y, z): (usize, usize, u32),
+        (x, y, z, fog): (usize, usize, u32, u8),
         dst: &mut [u8],
         color: [u8; 4],
         u: i32,
@@ -285,14 +292,14 @@ impl GsState {
             let at = base + (y * stride + x) * 4;
             let old = u32::from_le_bytes(self.vram[at..at + 4].try_into().unwrap());
             dst.copy_from_slice(&old.to_le_bytes()[..3]);
-            if let Some(alpha) = raster.shade::<LINEAR>(&self.vram, dst, color, u, v) {
+            if let Some(alpha) = raster.shade::<LINEAR>(&self.vram, dst, color, u, v, fog) {
                 self.depth.store(write);
                 let rgba = u32::from_le_bytes([dst[0], dst[1], dst[2], alpha]);
                 let masked = (old & mask) | (rgba & !mask);
                 self.vram[at..at + 4].copy_from_slice(&masked.to_le_bytes());
             }
         } else {
-            raster.shade::<LINEAR>(&self.vram, dst, color, u, v);
+            raster.shade::<LINEAR>(&self.vram, dst, color, u, v, fog);
         }
     }
 
@@ -309,27 +316,7 @@ impl GsState {
         let vram = &mut self.vram;
         let mut dst = vram.as_chunks::<4>().0[at];
         let tex = if MODE != RGBA_OVER {
-            let offset = if MODE == INDEXED_OPAQUE {
-                raster.coord(v, 1) * raster.stride + raster.coord(u, 0)
-            } else if MODE == INDEXED_ADD {
-                let u = u as usize & ((1 << (raster.tex >> 26 & 15)) - 1);
-                let v = v as usize & ((1 << (raster.tex >> 30 & 15)) - 1);
-                v * raster.stride + u
-            } else {
-                indexed8_offset(
-                    raster.texture_coord::<MODE>(u, 0),
-                    raster.texture_coord::<MODE>(v, 1),
-                    raster.stride,
-                )
-            };
-            let index = vram.get(raster.base + offset).copied().unwrap_or(0);
-            let addr =
-                ((raster.tex >> 37) & 0x3fff) as usize * 64 + palette_entry(index as usize, true);
-            vram.as_chunks::<4>()
-                .0
-                .get(addr)
-                .copied()
-                .unwrap_or_default()
+            raster.indexed_texel::<MODE>(vram, u, v)
         } else {
             let u = u
                 .max((raster.clamp >> 4 & 1023) as i32)
@@ -389,6 +376,7 @@ impl GsState {
 // Capture registers once per primitive. Pixel and palette data stay live
 // because a draw may sample from its own render target.
 struct Raster {
+    fog_color: [u8; 3],
     target: Option<(usize, usize, u32)>,
     ctx: usize,
     prim: u64,
@@ -419,6 +407,7 @@ impl Raster {
             target,
             ctx,
             prim: st.prim,
+            fog_color: st.fog_color,
             test: st.depth.test[ctx],
             blend: st.blend[ctx] & 255,
             tex,
@@ -429,6 +418,30 @@ impl Raster {
         }
     }
     #[inline(always)]
+    fn indexed_texel<const MODE: u8>(&self, vram: &[u8], u: i32, v: i32) -> [u8; 4] {
+        let offset = if MODE == INDEXED_OPAQUE {
+            self.coord(v, 1) * self.stride + self.coord(u, 0)
+        } else if MODE == INDEXED_ADD {
+            let u = u as usize & ((1 << (self.tex >> 26 & 15)) - 1);
+            let v = v as usize & ((1 << (self.tex >> 30 & 15)) - 1);
+            v * self.stride + u
+        } else {
+            indexed8_offset(
+                self.texture_coord::<MODE>(u, 0),
+                self.texture_coord::<MODE>(v, 1),
+                self.stride,
+            )
+        };
+        let index = vram.get(self.base + offset).copied().unwrap_or(0);
+        let addr = ((self.tex >> 37) & 0x3fff) as usize * 64 + palette_entry(index as usize, true);
+        vram.as_chunks::<4>()
+            .0
+            .get(addr)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[inline(always)]
     fn shade<const LINEAR: bool>(
         &self,
         vram: &[u8],
@@ -436,6 +449,7 @@ impl Raster {
         color: [u8; 4],
         u: i32,
         v: i32,
+        fog: u8,
     ) -> Option<u8> {
         let tex = if LINEAR {
             self.sample_linear(vram, u, v)
@@ -471,12 +485,25 @@ impl Raster {
             return None;
         }
         let blend = self.blend;
-        if color[..3] == [128; 3] && (self.prim & 0x40 == 0 || (alpha == 128 && blend != 0x48)) {
+        if self.prim & FGE == 0
+            && color[..3] == [128; 3]
+            && (self.prim & 0x40 == 0 || (alpha == 128 && blend != 0x48))
+        {
             dst.copy_from_slice(&tex[..3]);
             return Some(out_alpha as u8);
         }
         for c in 0..3 {
-            let src = (tex[c] as i32 * color[c] as i32 / 128).min(255);
+            let mut src = (tex[c] as i32 * color[c] as i32 / 128).min(255);
+            if self.prim & FGE != 0 && fog != 255 {
+                // Preserve the endpoints and apply fog to RGB before alpha blending.
+                let f = i32::from(fog);
+                let distant = i32::from(self.fog_color[c]);
+                src = if f == 0 {
+                    distant
+                } else {
+                    ((src * f) >> 8) + ((distant * (255 - f)) >> 8)
+                };
+            }
             let old = dst[c] as i32;
             dst[c] = if self.prim & 0x40 == 0 {
                 src as u8
@@ -796,6 +823,24 @@ fn color_quotient(sum: i64, area: i64, reciprocal: u64) -> u8 {
     } else {
         (sum / area) as u8
     }
+}
+
+fn packed_stq(word: u128) -> [u32; 3] {
+    [word as u32, (word >> 32) as u32, (word >> 64) as u32]
+}
+
+fn packed_rgba(word: u128) -> [u8; 4] {
+    std::array::from_fn(|i| (word >> (32 * i)) as u8)
+}
+
+fn packed_xyz(word: u128, reg: u8) -> (u64, bool) {
+    let z = if reg & 1 == 0 {
+        (word >> 68 & 0xffffff) | ((word >> 100 & 0xff) << 24)
+    } else {
+        word >> 64 & 0xffffffff
+    };
+    let xyz = word as u64 & 65535 | ((word >> 16) as u64 & 0xffff0000) | ((z as u64) << 32);
+    (xyz, reg < 12 && word & (1 << 111) == 0)
 }
 
 fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
@@ -1196,32 +1241,16 @@ impl Graphics {
                 let reg = (self.state.registers >> (self.state.index * 4)) as u8 & 15;
                 match reg {
                     0 => self.prim(word as u64 & 0x7ff)?,
-                    1 => self.register(
-                        1,
-                        (0..4).fold(0, |v, i| v | (((word >> (32 * i)) as u64 & 255) << (8 * i))),
-                    )?,
-                    2 => self.stq = [word as u32, (word >> 32) as u32, (word >> 64) as u32],
+                    1 => self.register(1, u32::from_le_bytes(packed_rgba(word)) as u64)?,
+                    2 => self.stq = packed_stq(word),
                     6..=9 => self.register(reg, word as u64)?,
+                    10 => self.state.fog = (word >> 100) as u8,
                     3 => {
                         self.register(3, word as u64 & 0x3fff | ((word >> 16) as u64 & 0x3fff0000))?
                     }
                     4 | 5 | 12 | 13 => {
-                        let z = if reg & 1 == 0 {
-                            word >> 68 & 0xffffff
-                        } else {
-                            word >> 64 & 0xffffffff
-                        };
-                        let xyz = word as u64 & 65535
-                            | ((word >> 16) as u64 & 0xffff0000)
-                            | ((z as u64) << 32);
-                        self.register(
-                            if reg >= 12 || word & (1 << 111) != 0 {
-                                13
-                            } else {
-                                5
-                            },
-                            xyz,
-                        )?;
+                        let (xyz, kick) = packed_xyz(word, reg);
+                        self.register(if kick { reg } else { reg | 8 }, xyz)?;
                     }
                     14 => self.register((word >> 64) as u8, word as u64)?,
                     15 => (),
@@ -1236,7 +1265,13 @@ impl Graphics {
         }
         Ok(())
     }
-    fn register(&mut self, reg: u8, data: u64) -> Result<(), String> {
+    fn register(&mut self, reg: u8, mut data: u64) -> Result<(), String> {
+        // XYZF updates the fog latch even when ADC suppresses the draw.
+        // XYZ uses all 32 depth bits and retains the previous coefficient.
+        if matches!(reg, 4 | 12) {
+            self.state.fog = (data >> 56) as u8;
+            data &= 0x00ff_ffff_ffff_ffff;
+        }
         match reg {
             0 => self.prim(data & 0x7ff)?,
             1 => {
@@ -1285,7 +1320,9 @@ impl Graphics {
             8 | 9 => self.state.clamp[(reg - 8) as usize] = data,
             0x34..=0x37 | 0x19 | 0x41 | 0x44 | 0x46 | 0x3b | 0x3f => {}
             0x14 | 0x15 => self.state.filter[(reg & 1) as usize] = data,
-            0x3d | 0x22 | 0x45 | 0x49..=0x4b if data == 0 => (),
+            0x0a => self.state.fog = (data >> 56) as u8,
+            0x3d => self.state.fog_color = [data as u8, (data >> 8) as u8, (data >> 16) as u8],
+            0x22 | 0x45 | 0x49..=0x4b if data == 0 => (),
             0x42 | 0x43 => self.state.blend[(reg & 1) as usize] = data,
             0x4c | 0x4d if (data >> 24) & 63 <= 1 => self.frame[(reg & 1) as usize] = data,
             0x4e | 0x4f if data >> 32 <= 1 && matches!((data >> 24) & 15, 0 | 1 | 2 | 10) => {
@@ -1430,6 +1467,7 @@ impl Graphics {
 
     fn vertex(&mut self, data: u64, kick: bool) {
         let vertex = Vertex {
+            fog: self.state.fog,
             x: data as u16 as i32 - self.offset.0,
             y: (data >> 16) as u16 as i32 - self.offset.1,
             z: (data >> 32) as u32,
@@ -1476,7 +1514,12 @@ impl Graphics {
             return;
         }
         let target = self.target();
-        let raster = Raster::new(&self.state, target);
+        let mut raster = Raster::new(&self.state, target);
+        // F=255 throughout the primitive leaves the textured color unchanged.
+        // Keep the specialized paths available without changing the PRIM latch.
+        if a.fog & b.fog & c.fog == 255 {
+            raster.prim &= !FGE;
+        }
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
             area = -area;
@@ -1493,6 +1536,9 @@ impl Graphics {
             last,
             flat,
         };
+        if raster.prim & FGE != 0 {
+            return self.rasterize::<GENERAL>(tri, &raster);
+        }
         if let Some((_, _, 0)) = target
             && raster.prim & 0x150 == 0x10
             && raster.test & 0x300f == 0xd
@@ -1583,7 +1629,7 @@ impl Graphics {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            if MODE != GENERAL && span.len() >= 4 && (2..1 << 24).contains(&area) {
+            if MODE != GENERAL && span.len() >= 4 && (2..=i32::MAX as i64).contains(&area) {
                 // covered_span guarantees all four weights per edge are
                 // nonnegative and bounded by area. Leave the tail scalar.
                 let groups = span.len() / 4;
@@ -1666,9 +1712,14 @@ impl Graphics {
                 let pos = 3 * (y as usize * self.width + x as usize);
                 let pixel = &mut self.pixels[pos..pos + 3];
                 if MODE == GENERAL {
+                    let fog = if raster.prim & FGE != 0 {
+                        interp(a.fog.into(), b.fog.into(), c.fog.into()) as u8
+                    } else {
+                        0
+                    };
                     self.state.draw::<false>(
                         raster,
-                        (x as usize, y as usize, z),
+                        (x as usize, y as usize, z, fog),
                         pixel,
                         color,
                         u,
@@ -1708,7 +1759,11 @@ impl Graphics {
             return;
         }
         let target = self.target();
-        let raster = Raster::new(&self.state, target);
+        let mut raster = Raster::new(&self.state, target);
+        let fog = self.state.fog;
+        if fog == 255 {
+            raster.prim &= !FGE;
+        }
         self.dirty = true;
         // A fully transparent textured sprite cannot modify the RGB surface.
         if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
@@ -1724,7 +1779,8 @@ impl Graphics {
         } else {
             self.sample_offset
         };
-        let unit_u = self.color == [128; 3]
+        let unit_u = raster.prim & FGE == 0
+            && self.color == [128; 3]
             && self.state.alpha == 128
             && self.state.uv.0 - self.state.uv0.0 == x1 - x0;
         for y in y0_px..y1_px {
@@ -1736,7 +1792,10 @@ impl Graphics {
             if self.state.prim & 0x10 == 0 {
                 // Keep plain fills fast. For conditional writes, test each
                 // fragment against the existing Z buffer just like triangles.
-                if test & 1 != 0 || (test & (1 << 16) != 0 && (test >> 17) & 3 != 1) {
+                if raster.prim & (FGE | 0x40) != 0
+                    || test & 1 != 0
+                    || (test & (1 << 16) != 0 && (test >> 17) & 3 != 1)
+                {
                     let color = [
                         self.color[0],
                         self.color[1],
@@ -1746,7 +1805,7 @@ impl Graphics {
                     for (x, dst) in (x0_px..x1_px).zip(pixels) {
                         self.state.draw::<false>(
                             &raster,
-                            (x as usize, y as usize, z),
+                            (x as usize, y as usize, z, fog),
                             dst,
                             color,
                             0,
@@ -1822,7 +1881,7 @@ impl Graphics {
             let color = [self.color[0], self.color[1], self.color[2], st.alpha];
             for (x, dst) in (x0_px..x1_px).zip(pixels) {
                 let u = u_at(x);
-                let xyz = (x as usize, y as usize, z);
+                let xyz = (x as usize, y as usize, z, fog);
                 if linear {
                     st.draw::<true>(&raster, xyz, dst, color, u, v);
                 } else {
@@ -1962,6 +2021,7 @@ mod tests {
                 gs
             };
             let vertex = |x, y, z, s, t, color| Vertex {
+                fog: 0,
                 x,
                 y,
                 z,
@@ -2092,7 +2152,7 @@ mod tests {
                     let mut expected = [0; 3];
                     reference.draw::<true>(
                         &raster,
-                        (i + 2, 0, 0),
+                        (i + 2, 0, 0, 0),
                         &mut expected,
                         [128; 4],
                         i as i32 * 16,
@@ -2124,7 +2184,7 @@ mod tests {
                     let mut expected = [0; 3];
                     reference.draw::<false>(
                         &raster,
-                        (i, 0, 0),
+                        (i, 0, 0, 0),
                         &mut expected,
                         [128; 4],
                         i as i32 + 1,
@@ -2167,7 +2227,7 @@ mod tests {
                     let mut expected = [0; 3];
                     reference.draw::<false>(
                         &raster,
-                        (i + 2, 0, 0),
+                        (i + 2, 0, 0, 0),
                         &mut expected,
                         [128; 4],
                         i as i32 + 4,
@@ -2350,6 +2410,42 @@ mod tests {
             gs.pixels.fill(0);
             gs.dirty = false;
         }
+    }
+
+    #[test]
+    fn xyzf_interpolates_fog_independently_of_flat_color() {
+        let mut gs = Graphics::new();
+        gs.register(0x3d, 0xff_80_40).unwrap();
+        gs.register(0, 3 | FGE).unwrap();
+        gs.register(1, 0x80_20_40_80).unwrap();
+        gs.register(4, 0).unwrap();
+        gs.register(4, (128 << 56) | 32).unwrap();
+        gs.register(4, (128 << 56) | (32 << 16)).unwrap();
+        // The pixel center (8, 8) has weights 1/2, 1/4, 1/4 and F=64.
+        assert_eq!(&gs.pixels[..3], &[79, 111, 198]);
+    }
+
+    #[test]
+    fn sprite_uses_latched_packed_fog_before_blending() {
+        let mut gs = Graphics::new();
+        gs.register(0x3d, 0x40_20_10).unwrap();
+        gs.register(0, 6 | FGE | 0x40).unwrap();
+        gs.register(1, 0x40_80_80_80).unwrap();
+        // With no fog contribution the alpha blend must still run.
+        gs.register(4, 0).unwrap();
+        gs.register(4, (255 << 56) | (16 << 16) | 16).unwrap();
+        assert_eq!(&gs.pixels[..3], &[64; 3]);
+        gs.pixels[..3].fill(0);
+        gs.register(4, 255 << 56).unwrap();
+        gs.push((10 << 64) | (1 << 60) | 1).unwrap();
+        gs.push(128 << 100).unwrap();
+        gs.register(5, (16 << 16) | 16).unwrap();
+        assert_eq!(&gs.pixels[..3], &[35, 39, 47]);
+        gs.register(10, 0).unwrap();
+        gs.register(1, 0x80_80_80_80).unwrap();
+        gs.register(5, 0).unwrap();
+        gs.register(5, (16 << 16) | 16).unwrap();
+        assert_eq!(&gs.pixels[..3], &[16, 32, 64]);
     }
 
     #[test]

@@ -705,13 +705,13 @@ audio have not been verified. Boot, movies and 3D scenes can run below real
 time on Apple Silicon. The title bar shows elapsed time and sectors read
 during startup. The GUI polls input between instruction batches and scales
 PS2 video to 4:3 with bicubic filtering on the GPU. The GUI defaults to
-2× internal resolution for PS2. Four CPU workers rasterize separate color
-and depth samples, so a 512×447 display produces a 1024×894 frame. A fifth
-worker keeps guest VRAM at native resolution for readback and save states.
-Textures and video retain their original detail. After loading a state,
-the native frame is shown until the next redraw. Set
-`REVIVE_PS2_SCALE=1` to use only the native GS worker and reduce CPU
-and memory usage. Unsupported texture formats can leave missing surfaces.
+native (1×) PS2 resolution to reduce CPU and memory usage. The GS and VU1
+each run on a separate worker. Set `REVIVE_PS2_SCALE=2` to enable 2×
+rendering. Four additional workers rasterize separate color and depth
+samples, so a 512×447 display produces a 1024×894 frame. Guest VRAM stays
+at native resolution for readback and save states. Textures and video retain
+their original detail. After loading a state, the native frame is shown
+until the next redraw. Unsupported texture formats can leave missing surfaces.
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
 On guest execution errors, Revive stops emulation and shows

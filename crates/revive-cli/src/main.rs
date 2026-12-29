@@ -43,6 +43,10 @@ struct Options {
     select_rom: bool,
 }
 
+fn ps2_double_resolution() -> bool {
+    std::env::var("REVIVE_PS2_SCALE").as_deref() == Ok("2")
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err}");
@@ -282,7 +286,7 @@ fn run_sdl_loop(
         12u8
     };
     if let CoreInstance::PlayStation2(ps2) = core {
-        ps2.set_double_resolution(std::env::var("REVIVE_PS2_SCALE").as_deref() != Ok("1"))?;
+        ps2.set_double_resolution(ps2_double_resolution())?;
     }
     let mut ps2_status = String::new();
     let started = std::time::Instant::now();

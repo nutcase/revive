@@ -1,6 +1,6 @@
-//! Interpolate four covered samples in parallel. Texture fetches, blending
-//! and depth writes still retire left to right, even for overlapping buffers.
-use super::{Graphics, Raster, Triangle};
+//! Interpolate four covered samples in parallel. Overlapping texture and
+//! framebuffer accesses still retire left to right.
+use super::{Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_REPEAT, Raster, Triangle};
 use std::arch::aarch64::*;
 
 #[target_feature(enable = "neon")]
@@ -10,6 +10,17 @@ fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4]
     }
     let [x, y, z] = weights;
     let channel = |i: usize| {
+        // Large triangles can overflow a 32-bit color numerator. The
+        // weighted sum fits in 39 bits, so f64 represents it exactly.
+        // Any non-integer quotient is at least 1/area from an integer,
+        // well beyond the rounding error of division for values <= 255.
+        if tri.area >= 1 << 24 {
+            return interpolate(
+                weights,
+                [tri.a, tri.b, tri.c].map(|v| f64::from(v.color[i])),
+                tri.area,
+            );
+        }
         // Nonnegative weights sum to area. With area < 2^24, even
         // 256 * area fits in u32, including the correction below.
         let sum = vreinterpretq_u32_s32(vaddq_s32(
@@ -36,7 +47,7 @@ fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4]
 }
 
 #[target_feature(enable = "neon")]
-fn depth(tri: &Triangle, weights: [int32x4_t; 3]) -> [u32; 4] {
+fn interpolate(weights: [int32x4_t; 3], values: [f64; 3], area: i64) -> uint32x4_t {
     let [x, y, z] = weights;
     // Keep the scalar evaluation order and double precision. Converting
     // the interpolated depths to single precision changes Z comparisons.
@@ -44,17 +55,135 @@ fn depth(tri: &Triangle, weights: [int32x4_t; 3]) -> [u32; 4] {
         let widen = |w| vcvtq_f64_s64(vmovl_s32(w));
         let sum = vaddq_f64(
             vaddq_f64(
-                vmulq_n_f64(widen(a), tri.a.z.into()),
-                vmulq_n_f64(widen(b), tri.b.z.into()),
+                vmulq_n_f64(widen(a), values[0]),
+                vmulq_n_f64(widen(b), values[1]),
             ),
-            vmulq_n_f64(widen(c), tri.c.z.into()),
+            vmulq_n_f64(widen(c), values[2]),
         );
-        vqmovn_u64(vcvtq_u64_f64(vdivq_f64(sum, vdupq_n_f64(tri.area as f64))))
+        vqmovn_u64(vcvtq_u64_f64(vdivq_f64(sum, vdupq_n_f64(area as f64))))
     };
     let low = half(vget_low_s32(x), vget_low_s32(y), vget_low_s32(z));
     let high = half(vget_high_s32(x), vget_high_s32(y), vget_high_s32(z));
+    vcombine_u32(low, high)
+}
+
+#[target_feature(enable = "neon")]
+fn depth(tri: &Triangle, weights: [int32x4_t; 3]) -> [u32; 4] {
+    let z = interpolate(
+        weights,
+        [tri.a, tri.b, tri.c].map(|v| f64::from(v.z)),
+        tri.area,
+    );
     // SAFETY: The vector and array have the same four u32 lanes.
-    unsafe { std::mem::transmute::<uint32x4_t, [u32; 4]>(vcombine_u32(low, high)) }
+    unsafe { std::mem::transmute::<uint32x4_t, [u32; 4]>(z) }
+}
+
+// Only group reads ahead of writes if neither indices nor CLUT alias this row.
+struct BlendSpan {
+    depth_start: usize,
+    z_mask: u32,
+}
+
+impl BlendSpan {
+    fn new<const MODE: u8>(
+        gs: &Graphics,
+        raster: &Raster,
+        offset: usize,
+        count: usize,
+    ) -> Option<Self> {
+        let depth = &gs.state.depth;
+        // Additive passes use GREATER without Z writes. For tiled
+        // alpha blending handle ALWAYS with writes to existing Z storage.
+        let masked = depth.buffer[raster.ctx] >> 32 != 0;
+        let test = raster.test >> 16 & 7;
+        let supported = match MODE {
+            INDEXED_ADD => test == 7 && masked,
+            INDEXED_CLAMP | INDEXED_REPEAT => test == 3 && !masked,
+            _ => false,
+        };
+        if !supported {
+            return None;
+        }
+        let end = raster.target.unwrap().0 + 4 * (offset + count);
+        let palette = ((raster.tex >> 37) & 0x3fff) as usize * 256;
+        let (depth_start, z_mask) = depth.address(raster.ctx, offset, u32::MAX);
+        if end > raster.base
+            || end > palette
+            || depth_start + 4 * count > depth.data.len().min(1 << 22)
+        {
+            return None;
+        }
+        Some(Self {
+            depth_start,
+            z_mask,
+        })
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn modulate(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    let lo = vmull_u8(vget_low_u8(a), vget_low_u8(b));
+    let hi = vmull_high_u8(a, b);
+    vcombine_u8(vqshrn_n_u16::<7>(lo), vqshrn_n_u16::<7>(hi))
+}
+
+// Compute old + floor((src - old) * alpha / 128). Splitting by
+// sign lets both magnitudes use unsigned 16-bit products. Negative
+// contributions round away from zero before saturating subtraction.
+#[target_feature(enable = "neon")]
+fn over(old: uint8x16_t, src: uint8x16_t, alpha: uint8x16_t) -> uint8x16_t {
+    let up = modulate(vqsubq_u8(src, old), alpha);
+    let down = vqsubq_u8(old, src);
+    let ceil = |v| vqshrn_n_u16::<7>(vaddq_u16(v, vdupq_n_u16(127)));
+    let lo = vmull_u8(vget_low_u8(down), vget_low_u8(alpha));
+    let hi = vmull_high_u8(down, alpha);
+    vqsubq_u8(vqaddq_u8(old, up), vcombine_u8(ceil(lo), ceil(hi)))
+}
+
+#[target_feature(enable = "neon")]
+fn blend_pixels<const MODE: u8>(
+    dst: &mut [u8; 16],
+    rgb: &mut [u8; 12],
+    tex: [[u8; 4]; 4],
+    colors: [[u8; 4]; 4],
+    pass: uint32x4_t,
+) -> uint32x4_t {
+    // SAFETY: The input arrays each hold a full 16-byte vector. RGB24 has
+    // exactly 12 bytes, so only copy the packed prefix of the result.
+    unsafe {
+        let old = vld1q_u8(dst.as_ptr());
+        let src = modulate(
+            vld1q_u8(tex.as_ptr().cast()),
+            vld1q_u8(colors.as_ptr().cast()),
+        );
+        let alpha = vqtbl1q_u8(
+            src,
+            vld1q_u8([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15].as_ptr()),
+        );
+        let sum = if MODE == INDEXED_ADD {
+            vqaddq_u8(old, modulate(src, alpha))
+        } else {
+            over(old, src, alpha)
+        };
+        // A zero alpha leaves VRAM unchanged, but still copies its RGB to
+        // the display. A rejected Z or Q leaves both destinations untouched.
+        let write = vbicq_u8(vreinterpretq_u8_u32(pass), vceqzq_u8(alpha));
+        let mixed = vbslq_u8(vreinterpretq_u8_u32(vdupq_n_u32(0xff000000)), src, sum);
+        let out = vbslq_u8(write, mixed, old);
+        vst1q_u8(dst.as_mut_ptr(), out);
+        let indices =
+            vld1q_u8([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255].as_ptr());
+        let mut prev = [0; 16];
+        prev[..12].copy_from_slice(rgb);
+        let packed = vbslq_u8(
+            vqtbl1q_u8(vreinterpretq_u8_u32(pass), indices),
+            vqtbl1q_u8(out, indices),
+            vld1q_u8(prev.as_ptr()),
+        );
+        vst1q_u8(prev.as_mut_ptr(), packed);
+        rgb.copy_from_slice(&prev[..12]);
+        vreinterpretq_u32_u8(write)
+    }
 }
 
 impl Graphics {
@@ -80,6 +209,7 @@ impl Graphics {
                 vmulq_n_s32(lanes, dx[i] as i32),
             )
         });
+        let blend = BlendSpan::new::<MODE>(self, raster, y * stride + x, groups * 4);
         for group in 0..groups {
             let [wa, wb, wc] = w.map(|v| vcvtq_f32_s32(v));
             let mix = |i: usize| {
@@ -98,29 +228,72 @@ impl Graphics {
                 unsafe { std::mem::transmute::<int32x4_t, [i32; 4]>(uv) }
             };
             let (u, v) = (coord(0), coord(1));
-            // SAFETY: The vector and array have the same four f32 lanes.
-            let q = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(q) };
             let z = depth(tri, w);
-            let rgba = colors(tri, w, inverse);
-            for lane in 0..4 {
-                if q[lane] == 0.0 {
-                    continue;
-                }
-                self.dirty = true;
-                let x = x + group * 4 + lane;
-                let offset = y * stride + x;
-                let Some(write) = self.state.depth.check(raster.ctx, offset, z[lane]) else {
-                    continue;
+            if let Some(span) = &blend {
+                let at = span.depth_start + group * 16;
+                let zbytes = &mut self.state.depth.data[at..at + 16];
+                // SAFETY: The slices contain 16 initialized bytes each.
+                let (old, z) = unsafe {
+                    (
+                        vreinterpretq_u32_u8(vld1q_u8(zbytes.as_ptr())),
+                        vandq_u32(vld1q_u32(z.as_ptr()), vdupq_n_u32(span.z_mask)),
+                    )
                 };
-                let pos = 3 * (y * self.width + x);
-                self.state.textured_fragment::<MODE>(
-                    raster,
-                    base / 4 + offset,
-                    write,
-                    &mut self.pixels[pos..pos + 3],
-                    rgba[lane],
-                    (u[lane], v[lane]),
-                );
+                let valid = vmvnq_u32(vceqzq_f32(q));
+                self.dirty |= vmaxvq_u32(valid) != 0;
+                let pass = if MODE == INDEXED_ADD {
+                    vandq_u32(valid, vcgtq_u32(z, old))
+                } else {
+                    valid
+                };
+                if vmaxvq_u32(pass) != 0 {
+                    let vram = &mut self.state.vram;
+                    let tex =
+                        std::array::from_fn(|i| raster.indexed_texel::<MODE>(vram, u[i], v[i]));
+                    let x = x + group * 4;
+                    let at = base + 4 * (y * stride + x);
+                    let pos = 3 * (y * self.width + x);
+                    let write = blend_pixels::<MODE>(
+                        (&mut vram[at..at + 16]).try_into().unwrap(),
+                        (&mut self.pixels[pos..pos + 12]).try_into().unwrap(),
+                        tex,
+                        colors(tri, w, inverse),
+                        pass,
+                    );
+                    if MODE != INDEXED_ADD {
+                        // SAFETY: The same 16-byte Z slice was loaded above.
+                        unsafe {
+                            vst1q_u8(
+                                zbytes.as_mut_ptr(),
+                                vreinterpretq_u8_u32(vbslq_u32(write, z, old)),
+                            )
+                        };
+                    }
+                }
+            } else {
+                // SAFETY: The vector and array have the same four f32 lanes.
+                let q = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(q) };
+                let rgba = colors(tri, w, inverse);
+                for lane in 0..4 {
+                    if q[lane] == 0.0 {
+                        continue;
+                    }
+                    self.dirty = true;
+                    let x = x + group * 4 + lane;
+                    let offset = y * stride + x;
+                    let Some(write) = self.state.depth.check(raster.ctx, offset, z[lane]) else {
+                        continue;
+                    };
+                    let pos = 3 * (y * self.width + x);
+                    self.state.textured_fragment::<MODE>(
+                        raster,
+                        base / 4 + offset,
+                        write,
+                        &mut self.pixels[pos..pos + 3],
+                        rgba[lane],
+                        (u[lane], v[lane]),
+                    );
+                }
             }
             for i in 0..3 {
                 w[i] = vaddq_s32(w[i], vdupq_n_s32(dx[i] as i32 * 4));
@@ -155,11 +328,134 @@ pub(super) fn interleave(out: &mut [u8; 96], left: &[u8; 48], right: &[u8; 48]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gs::Vertex;
+    use crate::gs::{GENERAL, Vertex, edge};
+
+    #[test]
+    fn additive_quads_match_scalar_with_partial_coverage_and_masked_z() {
+        let mut gs = Graphics::new();
+        gs.frame[0] = 1 << 16;
+        gs.scissor = [0, 63, 0, 31];
+        gs.pixels.fill(71);
+        let st = &mut gs.state;
+        st.prim = 0x5b;
+        st.blend[0] = 0x48;
+        st.tex0 = 32 | (0x13 << 20) | (3 << 26) | (3 << 30) | (1 << 34) | (33 << 37);
+        st.vram = (0..9472).map(|i| (i * 31 + i / 8) as u8).collect();
+        st.depth.test[0] = (7 << 16) | 0xd;
+        st.depth.buffer[0] = (1 << 32) | (2 << 24);
+        st.depth.data = (0..2048u32).flat_map(|i| (i % 5).to_le_bytes()).collect();
+        let target = gs.target();
+        let raster = Raster::new(&gs.state, target);
+        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &raster, 0, 64).is_some());
+        let vertex = |x, y, q, c| Vertex {
+            fog: 0,
+            x,
+            y,
+            z: 0x10003,
+            stq: [0.7, 0.4, q].map(f32::to_bits),
+            color: c,
+            uv: (0, 0),
+        };
+        // Q vanishes at x=4.5. Adjacent lanes include rejected, equal
+        // and passing depths, with a scalar tail at the right edge.
+        let a = vertex(0, 0, -4.5, [255, 124, 2, 0]);
+        let b = vertex(1024, 0, 59.5, [255, 255, 255, 255]);
+        let c = vertex(0, 512, -4.5, [126, 230, 77, 250]);
+        let mut reference = gs.clone();
+        gs.triangle(a, b, c);
+        reference.rasterize::<GENERAL>(
+            Triangle {
+                a,
+                b,
+                c,
+                area: edge(a, b, c.x, c.y),
+                last: c.color,
+                flat: false,
+            },
+            &raster,
+        );
+        assert_ne!(gs.pixels[0..3], [71; 3]);
+        assert_eq!(gs.pixels, reference.pixels);
+        assert_eq!(gs.state.vram, reference.state.vram);
+        assert_eq!(gs.state.depth.data, reference.state.depth.data);
+        let mut alias = raster;
+        alias.base = 128;
+        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &alias, 0, 64).is_none());
+        alias.base = 8192;
+        alias.tex &= !(0x3fff << 37);
+        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &alias, 0, 64).is_none());
+    }
+
+    #[test]
+    fn tiled_blending_preserves_transparent_depth_and_signed_rounding() {
+        for mode in [INDEXED_CLAMP, INDEXED_REPEAT] {
+            let mut gs = Graphics::new();
+            gs.frame[0] = 1 << 16;
+            gs.scissor = [0, 63, 0, 31];
+            gs.pixels.fill(7);
+            let st = &mut gs.state;
+            st.prim = 0x5b;
+            st.tex0 =
+                32 | (2 << 14) | (0x13 << 20) | (3 << 26) | (3 << 30) | (1 << 34) | (64 << 37);
+            st.pitches.insert(32, 0x8000);
+            st.clamp[0] = if mode == INDEXED_CLAMP {
+                10 | (7 << 14) | (7 << 34)
+            } else {
+                15 | (7 << 4) | (7 << 24)
+            };
+            st.vram = vec![193; 17408];
+            for i in 0..8 {
+                st.vram[8192 + crate::gs::indexed8_offset(i, 0, 128)] = i as u8;
+                let at = 16384 + 4 * i;
+                st.vram[at..at + 4].copy_from_slice(&[
+                    1,
+                    240,
+                    127,
+                    [0, 1, 32, 127, 128, 129, 192, 255][i],
+                ]);
+            }
+            st.depth.test[0] = (3 << 16) | 0xd;
+            st.depth.buffer[0] = 1 << 24;
+            st.depth.data = vec![9; 8192];
+            let target = gs.target();
+            let raster = Raster::new(&gs.state, target);
+            let vertex = |x, y, s| Vertex {
+                fog: 0,
+                x,
+                y,
+                z: 0xfe123456,
+                stq: [s, 0.0, 1.0].map(f32::to_bits),
+                color: [128; 4],
+                uv: (0, 0),
+            };
+            let a = vertex(0, 0, 0.);
+            let b = vertex(8192, 0, 64.);
+            let c = vertex(0, 8192, 0.);
+            let mut reference = gs.clone();
+            gs.triangle(a, b, c);
+            reference.rasterize::<GENERAL>(
+                Triangle {
+                    a,
+                    b,
+                    c,
+                    area: edge(a, b, c.x, c.y),
+                    last: c.color,
+                    flat: true,
+                },
+                &raster,
+            );
+            assert_eq!(gs.state.depth.data[..4], [9; 4]);
+            assert_eq!(gs.state.depth.data[4..8], 0x123456u32.to_le_bytes());
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.vram, reference.state.vram);
+        }
+    }
 
     #[test]
     fn vector_interpolation_matches_scalar_rounding_at_area_limits() {
         let vertex = |z, color| Vertex {
+            fog: 0,
             x: 0,
             y: 0,
             z,
@@ -167,7 +463,17 @@ mod tests {
             uv: (0, 0),
             stq: [0; 3],
         };
-        for area in [2, 3, 257, 65537, (1 << 23) + 31, (1 << 24) - 1] {
+        for area in [
+            2,
+            3,
+            257,
+            65537,
+            (1 << 23) + 31,
+            (1 << 24) - 1,
+            1 << 24,
+            34_999_999,
+            i32::MAX as i64,
+        ] {
             let tri = Triangle {
                 a: vertex(u32::MAX, [255, 0, 254, 128]),
                 b: vertex(0x8000_0001, [254, 255, 1, 128]),

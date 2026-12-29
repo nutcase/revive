@@ -407,15 +407,30 @@ fn slices_yield_without_skipping_idle_fields_or_break() {
 }
 
 #[test]
-fn gs_filters_survive_state_load_and_default_to_nearest_for_v6() {
+fn gs_fog_and_filters_round_trip_and_load_older_states() {
     use std::io::{Read, Write};
     let mut m = rom(&[13]);
     let filters = [0x60, (16 << 32) | 0x41];
     m.gs.state.filter = filters;
+    // Save mid-triangle with distinct vertex coefficients and a new FOG latch.
+    for word in [
+        (14u128 << 64) | (1 << 60) | 5,
+        0x23,
+        (0x3d << 64) | 0x030201,
+        (4 << 64) | (10 << 56),
+        (4 << 64) | (20 << 56) | 32,
+        (10 << 64) | (77 << 56),
+    ] {
+        m.gs.push(word).unwrap();
+    }
     let saved = m.save_state().unwrap();
     m.gs.state.filter = [0; 2];
     m.load_state(&saved).unwrap();
     assert_eq!(m.gs.state.filter, filters);
+
+    assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
+    assert_eq!(m.gs.state.fog, 77);
+    assert_eq!([m.gs.strip[0].fog, m.gs.strip[1].fog], [10, 20]);
 
     // Version 7 appends the two TEX1 registers to the v6 payload.
     let mut raw = Vec::new();
@@ -423,13 +438,19 @@ fn gs_filters_survive_state_load_and_default_to_nearest_for_v6() {
         .read_to_end(&mut raw)
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
-    let body = raw.strip_suffix(suffix.as_slice()).unwrap();
-    let mut header = saved[..40].to_vec();
-    header[..8].copy_from_slice(b"RVPS2ST6");
-    let mut stream = flate2::write::ZlibEncoder::new(header, flate2::Compression::fast());
-    stream.write_all(body).unwrap();
-    m.load_state(&stream.finish().unwrap()).unwrap();
-    assert_eq!(m.gs.state.filter, [0; 2]);
+    let v7 = raw.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
+    let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
+    for (version, body, expected) in [(b"RVPS2ST7", v7, filters), (b"RVPS2ST6", v6, [0; 2])] {
+        let mut header = saved[..40].to_vec();
+        header[..8].copy_from_slice(version);
+        let mut stream = flate2::write::ZlibEncoder::new(header, flate2::Compression::fast());
+        stream.write_all(body).unwrap();
+        m.load_state(&stream.finish().unwrap()).unwrap();
+        assert_eq!(m.gs.state.filter, expected);
+        assert_eq!(m.gs.state.fog_color, [0; 3]);
+        assert_eq!(m.gs.state.fog, 0);
+        assert!(m.gs.strip.iter().all(|v| v.fog == 0));
+    }
 }
 
 #[test]

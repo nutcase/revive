@@ -445,7 +445,7 @@ mod tests {
         if let CoreInstance::PlayStation2(adapter) = &mut core {
             assert!(output.stretch.is_some());
             adapter
-                .set_double_resolution(std::env::var("REVIVE_PS2_SCALE").as_deref() != Ok("1"))
+                .set_double_resolution(crate::ps2_double_resolution())
                 .unwrap();
             if let Some(slot) = std::env::var_os("REVIVE_AUDIO_TEST_PS2_SLOT") {
                 let slot = slot.to_str().unwrap().parse::<u8>().unwrap();

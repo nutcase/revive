@@ -28,6 +28,8 @@ pub use gs::{HEIGHT, WIDTH};
 const RAM_BYTES: usize = 32 * 1024 * 1024;
 pub const ROM_BYTES: usize = 4 * 1024 * 1024;
 pub const RESET_VECTOR: u32 = 0xbfc0_0000;
+// Longest EE batch while VU1 output is waiting to be forwarded.
+const POLL_TICKS: u32 = 8192;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SliceResult {
@@ -156,16 +158,41 @@ impl Machine {
         }
     }
 
-    /// Complete deferred GIF commands and report any drawing fault before
-    /// an operation whose own failure would otherwise be recoverable.
+    /// Complete deferred VU1 programs and GIF commands. Report any fault
+    /// before an operation whose own failure would otherwise be recoverable.
     pub fn sync_graphics(&mut self) -> Result<(), String> {
-        self.gs.end_batch()
+        self.end_batch()
+    }
+
+    // Take all VU1 and GS state back from the workers, even after a fault.
+    fn end_batch(&mut self) -> Result<(), String> {
+        let drained = self.sync_gif();
+        let vu1 = self.io.setup[1].end_batch();
+        // GS commands precede any VU1 output which is still missing.
+        self.gs.end_batch().and(drained).and(vu1)
+    }
+
+    // The GS must see all earlier VU1 output before the EE observes it.
+    #[inline]
+    fn sync_gif(&mut self) -> Result<(), String> {
+        self.io.setup[1].drain(&mut self.gs, true)
+    }
+
+    fn finish_graphics(&mut self) -> Result<(), String> {
+        self.sync_gif()?;
+        self.gs.finish()
     }
 
     /// Configure threaded rendering with optional 2x2 samples. The native
     /// scanout remains available until the first complete enhanced frame.
     pub fn set_double_resolution(&mut self, enabled: bool) -> Result<(), String> {
-        self.gs.end_batch()?;
+        self.end_batch()?;
+        let worker = &mut self.io.setup[1].worker;
+        if worker.is_none() {
+            *worker = vu1::Worker::start()
+                .map_err(|e| eprintln!("PS2 VU1 thread unavailable: {e}"))
+                .ok();
+        }
         if enabled == self.display_2x.is_some() && self.gs.feed.is_some() {
             return Ok(());
         }
@@ -220,12 +247,13 @@ impl Machine {
     /// Deferred drawing errors surface at the next synchronization point.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
         self.gs.begin_slice();
+        self.io.setup[1].begin_batch();
         let result = self.execute_slice(budget);
         // A completed 2x image stays immutable across input polls. Before
         // the first scanout or after a display reset, rgb() and dimensions()
         // still expose native state, which must be back on the EE thread.
         if result != Ok(SliceResult::Yield) || self.enhanced().is_none() {
-            self.gs.end_batch()?;
+            self.end_batch()?;
         }
         result
     }
@@ -234,11 +262,18 @@ impl Machine {
         let steps = budget.min(gs::FIELD_TICKS - self.gs.field_ticks);
         let mut left = steps;
         while left > 0 {
-            if left >= 32 {
+            // Feed finished VU1 output to the GS worker while the EE runs.
+            // Splitting a quiet interval does not change its result.
+            let mut span = left;
+            if self.io.setup[1].has_queued() {
+                self.io.setup[1].drain(&mut self.gs, false)?;
+                span = left.min(POLL_TICKS);
+            }
+            if span >= 32 {
                 if self.pc & 0xc000_0000 == 0x8000_0000 {
-                    let (skipped, stopped) = self.skip_idle(left)?;
+                    let (skipped, stopped) = self.skip_idle(span)?;
                     if stopped {
-                        self.gs.finish()?;
+                        self.finish_graphics()?;
                         return Ok(SliceResult::Break);
                     }
                     if skipped != 0 {
@@ -248,11 +283,11 @@ impl Machine {
                 }
                 // Kernel code can share clock updates with user code. MMIO
                 // and COP0 instructions still synchronize before access.
-                let limit = self.quiet_limit(left);
+                let limit = self.quiet_limit(span);
                 if limit != 0 {
                     let (elapsed, stopped) = self.run_quiet(limit)?;
                     if stopped {
-                        self.gs.finish()?;
+                        self.finish_graphics()?;
                         return Ok(SliceResult::Break);
                     }
                     left -= elapsed;
@@ -303,7 +338,7 @@ impl Machine {
     /// One instruction or interrupt dispatch. BREAK stops this debugger.
     /// Discard the machine after an error, which may occur mid-instruction.
     pub fn step(&mut self) -> Result<bool, String> {
-        self.gs.end_batch()?;
+        self.end_batch()?;
         self.step_inner()
     }
 
@@ -314,7 +349,7 @@ impl Machine {
             .execute()
             .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
         if stopped {
-            self.gs.finish()?;
+            self.finish_graphics()?;
         }
         Ok(stopped)
     }

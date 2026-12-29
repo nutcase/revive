@@ -10,6 +10,12 @@ use std::sync::{
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Gif(u128),
+    Vertex {
+        stq: [u32; 3],
+        rgba: [u8; 4],
+        xyz: u64,
+        kick: bool,
+    },
     Write(u32, u64, usize),
     ReadImage,
     ResetFifo,
@@ -30,6 +36,75 @@ enum Job {
     Sync(mpsc::Sender<(Box<Graphics>, Result<(), String>)>),
 }
 
+// Track only packet boundaries in the producer. Leave tag validation,
+// register latches and all errors to the GS workers. An in-flight packet
+// from a snapshot or synchronous transfer stays raw until the next fence.
+#[derive(Clone, Copy, Default)]
+struct Packets {
+    words: usize,
+    vertices: bool,
+}
+
+impl Packets {
+    fn append(&mut self, pending: &mut Vec<Command>, word: u128) {
+        if self.words == 0 {
+            let loops = word as usize & 0x7fff;
+            let n = (word >> 60) as usize & 15;
+            let registers = loops * if n == 0 { 16 } else { n };
+            let format = word >> 58 & 3;
+            self.words = match format {
+                0 => registers,
+                1 => registers.div_ceil(2),
+                _ => loops,
+            };
+            // PACKED ST, RGBAQ, XYZF2. Ignore unused register selectors.
+            self.vertices = format == 0 && n == 3 && (word >> 64) & 0xfff == 0x412;
+        } else {
+            self.words -= 1;
+            if self.vertices
+                && self.words.is_multiple_of(3)
+                && let [.., Command::Gif(st), Command::Gif(color)] = pending.as_slice()
+            {
+                // If the triple crosses a batch boundary, fewer than two
+                // words remain here and both batches use the raw path.
+                let (xyz, kick) = super::packed_xyz(word, 4);
+                let cmd = Command::Vertex {
+                    stq: super::packed_stq(*st),
+                    rgba: super::packed_rgba(*color),
+                    xyz,
+                    kick,
+                };
+                pending.truncate(pending.len() - 2);
+                pending.push(cmd);
+                return;
+            }
+        }
+        pending.push(Command::Gif(word));
+    }
+}
+
+impl Graphics {
+    fn draw_command(&mut self, cmd: Command) -> Result<(), String> {
+        match cmd {
+            Command::Gif(word) => self.push(word),
+            Command::Vertex {
+                stq,
+                rgba,
+                xyz,
+                kick,
+            } => {
+                self.stq = stq;
+                self.color = [rgba[0], rgba[1], rgba[2]];
+                self.state.alpha = rgba[3];
+                self.register(if kick { 4 } else { 12 }, xyz)?;
+                self.remaining -= 1;
+                Ok(())
+            }
+            _ => unreachable!("only GIF data is asynchronous"),
+        }
+    }
+}
+
 fn native_worker(input: Receiver<Job>) {
     while let Ok(Job::Start(mut gs)) = input.recv() {
         let mut result = Ok(());
@@ -39,10 +114,7 @@ fn native_worker(input: Receiver<Job>) {
                     // Preserve the first error and return the actual GS even
                     // on failure. Later commands cannot retire past the fault.
                     if result.is_ok() {
-                        result = batch.iter().try_for_each(|&cmd| match cmd {
-                            Command::Gif(word) => gs.push(word),
-                            _ => unreachable!("only GIF data is asynchronous"),
-                        });
+                        result = batch.iter().try_for_each(|&cmd| gs.draw_command(cmd));
                     }
                 }
                 Job::Sync(reply) => {
@@ -67,6 +139,7 @@ pub(crate) struct Feed {
     native: SyncSender<Job>,
     pub(super) batching: bool,
     busy: bool,
+    packets: Option<Packets>,
 }
 
 impl Feed {
@@ -82,6 +155,7 @@ impl Feed {
             native: native_tx,
             batching: false,
             busy: false,
+            packets: None,
         })
     }
 
@@ -139,6 +213,7 @@ impl Graphics {
             // Only these registers are observed by the EE between fences.
             // GIF commands cannot change them. MMIO stays synchronous.
             feed.busy = true;
+            feed.packets = (self.remaining == 0 && !feed.senders.is_empty()).then(Packets::default);
             let mut shell = Self::empty();
             shell.busdir = self.busdir;
             shell.frames = self.frames;
@@ -149,7 +224,11 @@ impl Graphics {
             feed.native.send(Job::Start(gs)).map_err(|_| DISCONNECTED)?;
         }
         let feed = self.feed.as_mut().unwrap();
-        feed.pending.push(Command::Gif(word));
+        if let Some(packets) = &mut feed.packets {
+            packets.append(&mut feed.pending, word);
+        } else {
+            feed.pending.push(Command::Gif(word));
+        }
         if feed.pending.len() == BATCH_SIZE {
             feed.submit_gif()?;
         }
@@ -184,7 +263,7 @@ fn render(
     for batch in input {
         for &cmd in batch.iter() {
             match cmd {
-                Command::Gif(word) => gs.push(word)?,
+                Command::Gif(_) | Command::Vertex { .. } => gs.draw_command(cmd)?,
                 Command::Write(p, data, size) => gs.write(p, data, size)?,
                 Command::ReadImage => {
                     gs.read_image()?;
@@ -306,6 +385,79 @@ mod tests {
                 assert_eq!(&rgb[..3], &a[x * 3..x * 3 + 3]);
                 assert_eq!(&rgb[3..], &b[x * 3..x * 3 + 3]);
             }
+        }
+    }
+
+    #[test]
+    fn shared_vertices_match_raw_gif_at_every_batch_split() {
+        let tag = (0xf412u128 << 64) | (3 << 60) | (3 << 47) | (1 << 46) | 4;
+        let mut words = vec![
+            // An odd REGLIST consumes two words. Ignore its unused half.
+            (0xfffu128 << 64) | (3 << 60) | (1 << 58) | 1,
+            tag,
+            tag,
+            tag,
+        ];
+        for (x, y, adc) in [(0, 0, 0), (160, 0, 0), (0, 160, 0), (80, 80, 1)] {
+            words.extend([
+                0x1234_5678_9abc_def0_7654_3210,
+                (128 << 96) | (170 << 64) | (12 << 32) | 233,
+                x | (y << 32) | (0xabc123 << 68) | (0x92 << 100) | (adc << 111),
+            ]);
+        }
+        let mut raw = Graphics::new();
+        for &word in &words {
+            raw.push(word).unwrap();
+        }
+        for split in 0..=words.len() {
+            let mut gs = Graphics::new();
+            let mut packets = Packets::default();
+            let mut vertices = 0;
+            for chunk in [&words[..split], &words[split..]] {
+                let mut batch = Vec::new();
+                for &word in chunk {
+                    packets.append(&mut batch, word);
+                }
+                for cmd in batch {
+                    vertices += usize::from(matches!(cmd, Command::Vertex { .. }));
+                    gs.draw_command(cmd).unwrap();
+                }
+            }
+            assert!(vertices >= 3);
+            gs.finish().unwrap();
+            assert_eq!(gs.state.index, 0);
+            assert_eq!(gs.pixels, raw.pixels);
+            assert_eq!(gs.stq, raw.stq);
+            assert_eq!(gs.color, raw.color);
+            assert_eq!(gs.state.alpha, raw.state.alpha);
+            assert_eq!(gs.strip[0].z, raw.strip[0].z);
+            assert_eq!(gs.strip[0].z, 0xabc123);
+            assert_eq!(gs.strip[0].fog, 0x92);
+            assert_eq!(gs.state.fog, raw.state.fog);
+        }
+    }
+
+    #[test]
+    fn white_fogcol_does_not_stop_native_or_sample_workers() {
+        let mut gs = Graphics::new();
+        let mut display = Display2x::start(&mut gs).unwrap();
+        gs.begin_slice();
+        let ad = (14u128 << 64) | (1 << 60);
+        for word in [
+            ad | 5,
+            (0x3d << 64) | 0x00ff_ffff,
+            6, // SPRITE with fog disabled
+            (1 << 64) | 0x8040_2010,
+            5 << 64,
+            (5 << 64) | (16 << 16) | 16,
+        ] {
+            gs.push(word).unwrap();
+        }
+        gs.end_batch().unwrap();
+        assert_eq!(&gs.pixels[..3], &[16, 32, 64]);
+        display.finish(&mut gs).unwrap();
+        for at in [0, 3, display.width * 3, display.width * 3 + 3] {
+            assert_eq!(&display.rgb[at..at + 3], &[16, 32, 64]);
         }
     }
 

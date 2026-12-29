@@ -1,5 +1,7 @@
 //! Synchronous VU1 micro mode. Addresses are instruction or vector indices.
 use crate::vu0::Vu0;
+mod worker;
+pub(super) use worker::Worker;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Vu1 {
@@ -18,10 +20,19 @@ pub(super) struct Vu1 {
 }
 
 impl Vu1 {
+    const GIF_LIMIT: usize = 16384;
+
+    pub(super) fn check_gif_len(len: usize) -> Result<(), String> {
+        if len > Self::GIF_LIMIT {
+            return Err("VU1 GIF queue overflow".into());
+        }
+        Ok(())
+    }
+
     pub fn valid(&self, id: usize) -> bool {
         self.pc < (512 << (id * 2))
             && self.vi[0] == 0
-            && self.gif.len() <= 16384
+            && self.gif.len() <= Self::GIF_LIMIT
             && self.pack & 3 < 3
             && self.parts < 4
             && self.cycle <= 256
@@ -251,9 +262,7 @@ impl Vu1 {
             } else {
                 remaining -= 1;
             }
-            if self.gif.len() >= 16384 {
-                return Err("VU1 GIF queue overflow".into());
-            }
+            Self::check_gif_len(self.gif.len() + 1)?;
             self.gif.push(q);
             if end && remaining == 0 {
                 return Ok(());

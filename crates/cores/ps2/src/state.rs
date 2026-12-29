@@ -15,7 +15,8 @@ const STATE_V3: &[u8; 8] = b"RVPS2ST3";
 const STATE_V4: &[u8; 8] = b"RVPS2ST4";
 const STATE_V5: &[u8; 8] = b"RVPS2ST5";
 const STATE_V6: &[u8; 8] = b"RVPS2ST6";
-const STATE: &[u8; 8] = b"RVPS2ST7";
+const STATE_V7: &[u8; 8] = b"RVPS2ST7";
+const STATE: &[u8; 8] = b"RVPS2ST8";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -47,13 +48,15 @@ struct DevicesV4 {
 
 impl Machine {
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
-        self.gs.end_batch()?;
+        self.end_batch()?;
         let mut header = STATE.to_vec();
         header.extend_from_slice(&Sha256::digest(&self.mem.rom));
         let mut stream = ZlibEncoder::new(header, Compression::fast());
         let mut vertices = StripData::default();
-        for (dst, v) in vertices.iter_mut().zip(&self.gs.strip) {
-            *dst = (v.stq, v.z);
+        let mut fog_vertices = [0; 2];
+        for (i, v) in self.gs.strip.iter().take(2).enumerate() {
+            vertices[i] = (v.stq, v.z);
+            fog_vertices[i] = v.fog;
         }
         bincode::options()
             .with_limit(LIMIT)
@@ -111,6 +114,7 @@ impl Machine {
                         .map(|i| i.card.write_targets())
                         .unwrap_or_default(),
                     self.gs.state.filter,
+                    (self.gs.state.fog_color, self.gs.state.fog, fog_vertices),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -118,8 +122,9 @@ impl Machine {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        self.gs.end_batch()?;
-        let has_targets = data.starts_with(STATE) || data.starts_with(STATE_V6);
+        self.end_batch()?;
+        let has_targets =
+            data.starts_with(STATE) || data.starts_with(STATE_V7) || data.starts_with(STATE_V6);
         let has_voices = has_targets || data.starts_with(STATE_V5);
         if data.len() < 40
             || !(has_voices
@@ -149,6 +154,7 @@ impl Machine {
             // layouts, so older snapshots restore with reset peripheral state.
             let mut extra: Option<DevicesV4> = None;
             let mut filter = [0; 2];
+            let mut fog = ([0u8; 3], 0u8, [0u8; 2]);
             let mut voices = None;
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
@@ -167,6 +173,12 @@ impl Machine {
                     )
                 } else if has_targets {
                     let (body, ext, audio, targets) = if data.starts_with(STATE) {
+                        let (body, ext, audio, targets, tex1, gs_fog) =
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        filter = tex1;
+                        fog = gs_fog;
+                        (body, ext, audio, targets)
+                    } else if data.starts_with(STATE_V7) {
                         let (body, ext, audio, targets, tex1) =
                             codec.deserialize(&raw).map_err(|e| e.to_string())?;
                         filter = tex1;
@@ -216,6 +228,11 @@ impl Machine {
             machine.gs.strip = strip;
             machine.gs.set_blend(blend);
             machine.gs.state.filter = filter;
+            machine.gs.state.fog_color = fog.0;
+            machine.gs.state.fog = fog.1;
+            for (v, f) in machine.gs.strip.iter_mut().zip(fog.2) {
+                v.fog = f;
+            }
             if let Some(DevicesV4 {
                 ipu,
                 units,
@@ -305,7 +322,7 @@ impl Machine {
             new.card.volume = std::mem::take(&mut old.card.volume);
             new.card.check_write_targets(write_targets);
         }
-        if self.gs.feed.is_some() {
+        if self.gs.feed.is_some() || self.io.setup[1].worker.is_some() {
             next.set_double_resolution(self.display_2x.is_some())?;
         }
         *self = next;

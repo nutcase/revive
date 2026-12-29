@@ -66,6 +66,9 @@ pub(super) struct VifSetup {
     pub vu: crate::vu1::Vu1,
     #[serde(with = "crate::state::bytes")]
     pub data: Vec<u8>,
+    // VIF1 only. Snapshots reclaim its state first.
+    #[serde(skip)]
+    pub worker: Option<crate::vu1::Worker>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -102,16 +105,8 @@ impl VifSetup {
     }
 
     fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
-        if let Some(upload) = &mut self.payload {
-            let dst = if upload.micro {
-                &mut self.micro
-            } else {
-                &mut self.data
-            };
+        if let Some(mut upload) = self.payload.take() {
             let size = 4096 << (id * 2);
-            if dst.is_empty() {
-                dst.resize(size, 0);
-            }
             let vl = self.vu.pack & 3;
             let width = 32 >> vl;
             let pair = self.vu.pack & 8 != 0;
@@ -124,7 +119,17 @@ impl VifSetup {
                     ((word << (32 - width)) as i32 >> (32 - width)) as u32
                 };
                 let at = upload.offset & (size - 4);
-                dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                if !self.defer_write(upload.micro, at, word)? {
+                    let dst = if upload.micro {
+                        &mut self.micro
+                    } else {
+                        &mut self.data
+                    };
+                    if dst.is_empty() {
+                        dst.resize(size, 0);
+                    }
+                    dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
                 upload.offset = at + 4;
             }
             upload.words -= 1;
@@ -135,8 +140,8 @@ impl VifSetup {
                     self.vu.cycle = 0;
                 }
             }
-            if upload.words == 0 {
-                self.payload = None;
+            if upload.words != 0 {
+                self.payload = Some(upload);
             }
             return Ok(());
         }
@@ -193,11 +198,7 @@ impl VifSetup {
                 self.vu.top = self.tops() as u16;
                 self.vu.itop = self.itops as u16;
                 self.vu.dbf = !self.vu.dbf;
-                self.vu.run(
-                    &self.micro,
-                    &mut self.data,
-                    (cmd >> 24 != 0x17).then_some(cmd as u16),
-                )?;
+                self.run_vu1((cmd >> 24 != 0x17).then_some(cmd as u16))?;
             }
             7 => self.mark = cmd & 0xffff,
             1 => vif[0] = cmd & 0xffff,
@@ -220,6 +221,7 @@ impl VifDma {
             setup.vu.partial |= u128::from(cmd) << (32 * setup.vu.parts);
             setup.vu.parts += 1;
             if setup.vu.parts == 4 {
+                crate::vu1::Vu1::check_gif_len(setup.vu.gif.len() + 1)?;
                 setup.vu.gif.push(std::mem::take(&mut setup.vu.partial));
                 setup.vu.parts = 0;
                 self.direct -= 1;
@@ -415,7 +417,7 @@ impl Io {
 
     pub fn quiet_ticks(&self) -> u32 {
         if self.ipu.active()
-            || !self.setup[1].vu.gif.is_empty()
+            || self.setup[1].has_path1()
             || self.dma_active()
             || self.links.iter().any(crate::sif::Link::active)
         {
@@ -555,6 +557,8 @@ impl Io {
                 let id = ((p >> 10) & 1) as usize;
                 self.vif[id] = [0; 2];
                 let old = &mut self.setup[id];
+                old.reclaim()?;
+                old.discard_started();
                 // FBRST resets the interface, leaving VU memories and TADR intact.
                 *old = VifSetup {
                     vu: crate::vu1::Vu1 {
@@ -566,6 +570,7 @@ impl Io {
                     end: old.end,
                     micro: std::mem::take(&mut old.micro),
                     data: std::mem::take(&mut old.data),
+                    worker: old.worker.take(),
                     ..Default::default()
                 };
                 if p == 0x10003c10 {
@@ -682,6 +687,9 @@ impl Io {
 impl Machine {
     pub(super) fn tick_devices(&mut self) -> Result<(), String> {
         self.cop0.tick();
+        if self.gs.field_ticks == crate::gs::FIELD_TICKS - 1 {
+            self.sync_gif()?;
+        }
         let frames = self.gs.frames;
         if self.gs.tick()? {
             if self.gs.frames != frames
@@ -707,10 +715,8 @@ impl Machine {
                 io.status |= 1 << (9 + i);
             }
         }
-        if !io.setup[1].vu.gif.is_empty() {
-            for q in io.setup[1].vu.gif.drain(..) {
-                self.gs.push(q)?;
-            }
+        if io.setup[1].has_path1() {
+            io.setup[1].forward(&mut self.gs)?;
         }
         if io.ipu.active() && io.dma_ctrl & 1 != 0 && io.dma_enable & 0x10000 == 0 {
             io.dma_stat |= io.ipu.tick(&mut self.mem)?;
@@ -728,6 +734,10 @@ impl Machine {
             )?
         {
             io.dma_stat |= 1;
+        }
+        // A reverse transfer reads the GS directly.
+        if io.vif1.ctrl & (DMA_START | 1) == DMA_START && io.vif1.reverse {
+            io.setup[1].drain(&mut self.gs, true)?;
         }
         if io.vif1.ctrl & DMA_START != 0
             && io.vif1.tick(
@@ -750,7 +760,8 @@ impl Machine {
         }
         // Transfer at most one quadword per tick so a guest cannot bypass the budget.
         if io.gif_count > 0 {
-            self.gs.push(Io::dma_word(&self.mem, io.gif_addr)?)?;
+            let word = Io::dma_word(&self.mem, io.gif_addr)?;
+            io.setup[1].push_gif(&mut self.gs, word)?;
             io.gif_addr = io.gif_addr.wrapping_add(16);
             io.gif_count -= 1;
         } else if !io.gif_end {

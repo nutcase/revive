@@ -218,6 +218,7 @@ impl Machine {
             return self.io.read(p).map(u64::from);
         }
         if matches!(N, 4 | 8) && p >> 16 == 0x1200 {
+            self.sync_gif()?;
             return self.gs.read(p, N);
         }
         let mut bytes = [0; 8];
@@ -244,9 +245,11 @@ impl Machine {
             self.sync_clocks(ticks);
         }
         if matches!(N, 4 | 8) && p >> 16 == 0x1200 {
+            self.sync_gif()?;
             return self.gs.write(p, value, N);
         }
         if p == 0x10003000 && N == 4 && value == 1 {
+            self.sync_gif()?;
             return self.gs.reset_fifo();
         }
         if (N == 8 && (0x10002000..=0x10002038).contains(&p))
@@ -637,6 +640,7 @@ impl Machine {
                 } else {
                     for (id, setup) in self.io.setup.iter_mut().enumerate() {
                         if b & (2 << (id * 8)) != 0 {
+                            setup.reclaim()?;
                             setup.vu.pc = 0;
                             setup.vu.vi = [0; 16];
                             setup.vu.vf = Default::default();
@@ -765,7 +769,7 @@ impl Machine {
                 } else if base == 0x10007010 {
                     self.io.ipu.push(self.regs[rt])?;
                 } else if base == GIF_FIFO {
-                    self.gs.push(self.regs[rt])?;
+                    self.io.setup[1].push_gif(&mut self.gs, self.regs[rt])?;
                 } else {
                     self.write_memory(base, &self.regs[rt].to_le_bytes(), ticks)?;
                 }

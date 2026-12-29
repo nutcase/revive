@@ -153,6 +153,7 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 8 saves FOGCOL, FOG and the fog coefficients of pending vertices.
   Version 7 saves TEX1 for both rendering contexts. Older snapshots
   default to nearest sampling until the guest sets the filters again.
   Version 6 checks the contents of each file open for writing. Restored
@@ -217,18 +218,24 @@ triangles and for alpha-blended RGBA triangles. Gouraud color interpolation
 uses an exact integer reciprocal where the area permits it. Eligible sprites
 use row copies or row blending. Overlapping rows preserve pixel order.
 
-The GUI runs a native GS worker at both resolutions. At 2×, four additional
+The GUI defaults to native (1×) resolution. Set `REVIVE_PS2_SCALE=2` for 2×.
+Both modes run a native GS worker. At 2×, four additional
 workers share its ordered GIF batches. Once a complete 2× image is available,
 `run_slice` can yield for input while rendering continues. `rgb()` and
 `dimensions()` then refer to that completed image. At 1×, after a GS reset
 or resize, and before the first 2× image, the EE waits for native drawing
 before returning so callers can read the native image.
 
+VU1 microprograms run on another worker during `run_slice`. It owns the VU1
+registers and memories, and receives VIF1 unpacks and program starts in
+order. PATH1 output keeps its place before later PATH2 and PATH3 words.
+A VU reset, a VIF1 reset and every full synchronization take the state back.
+
 GS register access, image readback, FIFO reset, field completion, BREAK,
 single stepping, state saves and loads, and resolution changes synchronize
-native drawing. Deferred drawing errors surface at the next synchronization
-point. Call `Machine::sync_graphics` to check for them explicitly.
-Standalone machines use synchronous drawing until `set_double_resolution`
+VU1 output and native drawing. Deferred VU1 and drawing errors surface at
+the next synchronization point. Call `Machine::sync_graphics` to check for them explicitly.
+Standalone machines run VU1 and draw synchronously until `set_double_resolution`
 configures the worker threads.
 
 Run `cargo test --release -p ps2-core batch` to compare batched execution
