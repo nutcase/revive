@@ -182,8 +182,16 @@ and can also batch a NOP, jump back and NOP delay slot in RAM. Each batch
 ends before a relevant timer, video, USB or audio event. Active transfers
 fall back to individual steps. Both loops are checked against memory each
 time. `Machine::step` remains the single-instruction reference for probes.
-The EE translation cache tracks ASID and access type and is discarded
-on TLB writes and state loads.
+The EE translation cache separates reads and writes, tracks ASID and is
+discarded on TLB writes and state loads. The IOP reads instructions from
+live RAM so DMA writes are visible on the next fetch.
+
+On little-endian AArch64 builds with NEON, VU0 and VU1 share a four-lane
+path for add, subtract, multiply and multiply-add/subtract. It preserves
+masked lanes and rounds products separately. Other targets use the scalar
+interpreter. The GS resolves texture layout per primitive, clips wide
+triangles by scanline and copies eligible sprite rows in bulk. Overlapping
+rows use ordered pixel reads and writes.
 
 Run `cargo test --release -p ps2-core idle_batch` to compare batched
 execution with single steps and check interrupts and DMA replacing code.

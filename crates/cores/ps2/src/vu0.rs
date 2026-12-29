@@ -1,4 +1,11 @@
 //! VU0 macro mode. Vector lanes use host single precision like COP1.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod neon;
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Vu0 {
     // VF00 is hardwired to (0, 0, 0, 1).
@@ -61,6 +68,10 @@ impl Vu0 {
     }
 
     pub fn execute(&mut self, op: u32) -> Result<(), String> {
+        self.execute_lanes::<true>(op)
+    }
+
+    fn execute_lanes<const SIMD: bool>(&mut self, op: u32) -> Result<(), String> {
         let fs = self.read((op as usize >> 11) & 31);
         let ft = self.read((op as usize >> 16) & 31);
         let fd = (op as usize >> 6) & 31;
@@ -115,6 +126,17 @@ impl Vu0 {
         };
         let function = if to_acc { extended } else { function };
         let mut result = if to_acc { self.acc } else { self.read(dest) };
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if SIMD && matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2d) {
+            // SAFETY: This path is compiled only for targets with NEON enabled.
+            let value = unsafe { self.arithmetic(function, op, fs, ft, result) };
+            self.commit_result(op, function, to_acc, dest, value);
+            return Ok(());
+        }
         // Destination mask bits 24..21 select x, y, z and w in that order.
         for lane in 0..4 {
             if op & (1 << (24 - lane)) == 0 {
@@ -181,6 +203,12 @@ impl Vu0 {
             };
             result = (result & !(u128::from(u32::MAX) << shift)) | (u128::from(value) << shift);
         }
+        self.commit_result(op, function, to_acc, dest, result);
+        Ok(())
+    }
+
+    #[inline]
+    fn commit_result(&mut self, op: u32, function: u32, to_acc: bool, dest: usize, result: u128) {
         if function <= 0x2e && !matches!(function, 0x10..=0x17 | 0x1d | 0x1f | 0x2b) {
             self.mac = 0;
             for n in 0..4 {
@@ -203,6 +231,5 @@ impl Vu0 {
         } else {
             self.write(dest, result);
         }
-        Ok(())
     }
 }

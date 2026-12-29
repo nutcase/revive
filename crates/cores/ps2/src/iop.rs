@@ -340,7 +340,14 @@ impl Iop {
                 return Ok(());
             }
         }
-        let op = self.read(mem, io, kernel_alias(pc), 4)?;
+        // Most instruction fetches hit aligned IOP RAM. Read the live
+        // word directly so DMA and self-modifying code remain visible.
+        let p = kernel_alias(pc);
+        let op = if p < 0x20_0000 && p & 3 == 0 {
+            u32::from_le_bytes(mem.iop_ram.as_chunks::<4>().0[p as usize / 4])
+        } else {
+            self.read(mem, io, p, 4)?
+        };
         let k = op >> 26;
         let rs = ((op >> 21) & 31) as usize;
         let rt = ((op >> 16) & 31) as usize;
@@ -553,6 +560,27 @@ mod tests {
         assert_eq!(io.console.len(), 65536);
         assert_eq!(io.console.last(), Some(&255));
         assert_eq!(iop.output, io.console);
+    }
+
+    #[test]
+    fn ram_fetch_observes_replaced_instructions_and_checks_alignment() {
+        let mut io = Io::new();
+        let mut mem = Memory::new(vec![], vec![]);
+        let mut cpu = Iop::reset();
+        for value in [7, 42] {
+            cpu.pc = 0x8000_0000;
+            cpu.next = cpu.pc + 4;
+            mem.write(RAM, &(0x24080000u32 | value).to_le_bytes())
+                .unwrap();
+            cpu.step(&mut mem, &mut io).unwrap();
+            assert_eq!(cpu.regs[8], value);
+        }
+        cpu.pc = 2;
+        assert!(
+            cpu.step(&mut mem, &mut io)
+                .unwrap_err()
+                .contains("unaligned")
+        );
     }
 
     #[test]

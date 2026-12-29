@@ -753,6 +753,19 @@ fn sound_ram_wraps_and_is_shared_across_dma_channels_and_restore() {
 }
 
 #[test]
+fn page_zero_asid_zero_does_not_hit_an_empty_translation_cache() {
+    let mut cp = cop0::Cop0::reset();
+    cp.write(2, 0x82);
+    cp.tlb_op(2).unwrap();
+    assert_eq!(cp.translate(4, false).unwrap(), 0x2004);
+    assert!(cp.translate(4, true).is_err());
+    cp.write(2, 0xc6);
+    cp.tlb_op(2).unwrap();
+    assert_eq!(cp.translate(4, true).unwrap(), 0x3004);
+    assert_eq!(cp.translate(4, false).unwrap(), 0x3004);
+}
+
+#[test]
 fn page_cache_tracks_asid_store_permission_and_tlb_rewrites() {
     let mut cp = cop0::Cop0::reset();
     let addr = 0x4000_0123;

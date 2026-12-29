@@ -158,44 +158,88 @@ impl GsState {
     #[inline(always)]
     fn draw(
         &mut self,
-        target: Option<(usize, usize, u32)>,
+        raster: &Raster,
         (x, y, z): (usize, usize, u32),
         dst: &mut [u8],
         color: [u8; 4],
         u: i32,
         v: i32,
     ) {
-        if let Some((base, stride, mask)) = target {
-            let ctx = (self.prim >> 9 & 1) as usize;
+        if let Some((base, stride, mask)) = raster.target {
+            let ctx = raster.ctx;
             let Some(write) = self.depth.check(ctx, y * stride + x, z) else {
                 return;
             };
             let at = base + (y * stride + x) * 4;
-            dst.copy_from_slice(&self.vram[at..at + 3]);
-            let alpha = self.shade(dst, color, u, v);
-            let m = (mask >> 24) as u8;
-            if let Some(alpha) = alpha {
+            let old = u32::from_le_bytes(self.vram[at..at + 4].try_into().unwrap());
+            dst.copy_from_slice(&old.to_le_bytes()[..3]);
+            if let Some(alpha) = raster.shade(&self.vram, dst, color, u, v) {
                 self.depth.store(write);
-                self.vram[at + 3] = self.vram[at + 3] & m | alpha & !m;
-            }
-            for (ch, c) in dst.iter().enumerate() {
-                let old = &mut self.vram[at + ch];
-                let m = (mask >> (ch * 8)) as u8;
-                *old = (*old & m) | (*c & !m);
+                let rgba = u32::from_le_bytes([dst[0], dst[1], dst[2], alpha]);
+                let masked = (old & mask) | (rgba & !mask);
+                self.vram[at..at + 4].copy_from_slice(&masked.to_le_bytes());
             }
         } else {
-            self.shade(dst, color, u, v);
+            raster.shade(&self.vram, dst, color, u, v);
+        }
+    }
+    #[cfg(test)]
+    fn sample(&self, u: i32, v: i32) -> [u8; 4] {
+        Raster::new(self, None).sample(&self.vram, u, v)
+    }
+}
+
+// Capture registers once per primitive. Pixel and palette data stay live
+// because a draw may sample from its own render target.
+struct Raster {
+    target: Option<(usize, usize, u32)>,
+    ctx: usize,
+    prim: u64,
+    test: u32,
+    blend: u64,
+    tex: u64,
+    clamp: u64,
+    base: usize,
+    stride: usize,
+    layout: u16,
+}
+impl Raster {
+    fn new(st: &GsState, target: Option<(usize, usize, u32)>) -> Self {
+        let ctx = (st.prim >> 9 & 1) as usize;
+        let tex = st.texture();
+        let base = (tex & 0x3fff) as usize * 256;
+        let layout = if (tex >> 20) & 63 > 1 {
+            st.pitches.get(&(tex as u16 & 0x3fff)).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let stride = if layout != 0 && layout < 4096 {
+            layout as usize
+        } else {
+            (((tex >> 14) & 63) as usize * 64).max(1 << ((tex >> 26) & 15).min(6))
+        };
+        Self {
+            target,
+            ctx,
+            prim: st.prim,
+            test: st.depth.test[ctx],
+            blend: st.blend[ctx] & 255,
+            tex,
+            clamp: st.clamp[ctx],
+            base,
+            stride,
+            layout,
         }
     }
     #[inline(always)]
-    fn shade(&self, dst: &mut [u8], color: [u8; 4], u: i32, v: i32) -> Option<u8> {
+    fn shade(&self, vram: &[u8], dst: &mut [u8], color: [u8; 4], u: i32, v: i32) -> Option<u8> {
         let tex = if self.prim & 16 != 0 {
-            self.sample(u, v)
+            self.sample(vram, u, v)
         } else {
             [128; 4]
         };
         let out_alpha = (tex[3] as i32 * color[3] as i32 / 128).min(255);
-        let test = self.depth.test[(self.prim >> 9 & 1) as usize];
+        let test = self.test;
         if test & 1 != 0 {
             let reference = (test >> 4 & 255) as i32;
             let pass = match test >> 1 & 7 {
@@ -220,7 +264,7 @@ impl GsState {
         if alpha == 0 {
             return None;
         }
-        let blend = self.blend[((self.prim >> 9) & 1) as usize] & 255;
+        let blend = self.blend;
         if color[..3] == [128; 3] && (self.prim & 0x40 == 0 || (alpha == 128 && blend != 0x48)) {
             dst.copy_from_slice(&tex[..3]);
             return Some(out_alpha as u8);
@@ -238,30 +282,89 @@ impl GsState {
         }
         Some(out_alpha as u8)
     }
+    #[inline(always)]
+    fn coord(&self, value: i32, axis: u32) -> usize {
+        let tex = self.tex;
+        let clamp = self.clamp;
+        let size = 1 << ((tex >> (26 + axis * 4)) & 15);
+        let min = (clamp >> (4 + axis * 20) & 1023) as i32;
+        let max = (clamp >> (14 + axis * 20) & 1023) as i32;
+        match clamp >> (axis * 2) & 3 {
+            0 => (value & (size - 1)) as usize,
+            1 => value.clamp(0, size - 1) as usize,
+            2 => value.max(min).min(max) as usize,
+            _ => ((value & min) | max) as usize,
+        }
+    }
+    // A 1:1 horizontal RGB sprite can copy a row when the depth test
+    // always passes, Z writes are disabled and blending is a no-op.
+    fn copy_row(
+        &self,
+        st: &mut GsState,
+        pixels: &mut [[u8; 3]],
+        xy: (usize, usize),
+        uv: (i32, i32),
+    ) -> bool {
+        let Some((base, stride, mask)) = self.target else {
+            return false;
+        };
+        let implicit_alpha = self.tex & (1 << 20) != 0 || self.tex & (1 << 34) == 0;
+        if self.test & 1 != 0
+            || (self.test & (1 << 16) != 0
+                && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
+            || (self.tex >> 20) & 63 > 1
+            || mask & 0xffffff != 0
+            || (self.prim & 0x40 != 0 && (!implicit_alpha || self.blend == 0x48))
+        {
+            return false;
+        }
+        let (u, v) = uv;
+        // Stay inside the texture even when the sampler normally wraps.
+        if self.clamp & 2 != 0 || u < 0 || u as usize + pixels.len() > 1 << (self.tex >> 26 & 15) {
+            return false;
+        }
+        let src = self.base + 4 * (self.coord(v, 1) * self.stride + u as usize);
+        let dst = base + 4 * (xy.1 * stride + xy.0);
+        let bytes = pixels.len() * 4;
+        // Overlap can feed an earlier write back into a later texture read.
+        if src + bytes > st.vram.len() || src.abs_diff(dst) < bytes {
+            return false;
+        }
+        let (source, dest) = if src < dst {
+            let (a, b) = st.vram.split_at_mut(dst);
+            (&a[src..src + bytes], &mut b[..bytes])
+        } else {
+            let (a, b) = st.vram.split_at_mut(src);
+            (&b[..bytes], &mut a[dst..dst + bytes])
+        };
+        let source = source.as_chunks::<4>().0;
+        let dest = dest.as_chunks_mut::<4>().0;
+        let keep = (mask >> 24) as u8;
+        for (s, d) in source.iter().zip(dest) {
+            let alpha = if implicit_alpha { 128 } else { s[3] };
+            *d = [s[0], s[1], s[2], (alpha & !keep) | (d[3] & keep)];
+        }
+        for (s, d) in source.iter().zip(pixels) {
+            *d = [s[0], s[1], s[2]];
+        }
+        true
+    }
+
     // Linear RGB and indexed 4/8-bit textures with CSM1 palettes.
     #[inline(always)]
-    fn sample(&self, u: i32, v: i32) -> [u8; 4] {
-        let tex = self.texture();
-        let base = (tex & 0x3fff) as usize * 256;
-        let stride = (((tex >> 14) & 63) as usize * 64).max(1 << ((tex >> 26) & 15).min(6));
-        let clamp = self.clamp[(self.prim >> 9 & 1) as usize];
-        let coord = |value: i32, axis: u32| {
-            let size = 1 << ((tex >> (26 + axis * 4)) & 15);
-            let min = (clamp >> (4 + axis * 20) & 1023) as i32;
-            let max = (clamp >> (14 + axis * 20) & 1023) as i32;
-            match clamp >> (axis * 2) & 3 {
-                0 => (value & (size - 1)) as usize,
-                1 => value.clamp(0, size - 1) as usize,
-                2 => value.max(min).min(max) as usize,
-                _ => ((value & min) | max) as usize,
-            }
-        };
-        let u = coord(u, 0);
-        let v = coord(v, 1);
+    fn sample(&self, vram: &[u8], u: i32, v: i32) -> [u8; 4] {
+        let Self {
+            tex,
+            base,
+            stride,
+            layout,
+            ..
+        } = *self;
+        let u = self.coord(u, 0);
+        let v = self.coord(v, 1);
         if matches!((tex >> 20) & 63, 0 | 1) {
             let offset = base + 4 * (v * stride + u);
-            let mut color: [u8; 4] = self
-                .vram
+            let mut color: [u8; 4] = vram
                 .get(offset..offset + 4)
                 .map_or([0; 4], |p| p.try_into().unwrap());
             if tex & (1 << 20) != 0 || tex & (1 << 34) == 0 {
@@ -269,21 +372,12 @@ impl GsState {
             }
             return color;
         }
-        let layout = self
-            .pitches
-            .get(&(tex as u16 & 0x3fff))
-            .copied()
-            .unwrap_or(0);
-        let pos = v * if layout != 0 && layout < 4096 {
-            layout as usize
-        } else {
-            stride
-        } + u;
+        let pos = v * stride + u;
         let format = (tex >> 20) & 63;
         let index = match format {
             0x13 | 0x14 if layout & 0x8000 != 0 => {
                 let (offset, shift) = indexed_word(u, v, stride, format == 0x14);
-                let pixel = self.vram.get(base + offset).copied().unwrap_or(0);
+                let pixel = vram.get(base + offset).copied().unwrap_or(0);
                 if format == 0x14 {
                     ((tex >> 56 & 15) as usize) * 16 + ((pixel >> shift) & 15) as usize
                 } else {
@@ -296,11 +390,11 @@ impl GsState {
                     0x24 => (pos * 4 + 3, 0),
                     _ => (pos * 4 + 3, 4),
                 };
-                let pixel = self.vram.get(base + offset).copied().unwrap_or(0);
+                let pixel = vram.get(base + offset).copied().unwrap_or(0);
                 (((tex >> 56) & 15) as usize) * 16 + (((pixel >> shift) & 15) as usize)
             }
-            0x1b => self.vram.get(base + pos * 4 + 3).copied().unwrap_or(0) as usize,
-            _ => self.vram.get(base + pos).copied().unwrap_or(0) as usize,
+            0x1b => vram.get(base + pos * 4 + 3).copied().unwrap_or(0) as usize,
+            _ => vram.get(base + pos).copied().unwrap_or(0) as usize,
         };
         // Approximate the CSM1 palette cache. An 8-bit load swaps entry
         // bits 3 and 4, including when CLD=0 reuses it for a 4-bit texture.
@@ -310,11 +404,34 @@ impl GsState {
             index
         };
         let offset = ((tex >> 37) & 0x3fff) as usize * 256 + 4 * entry;
-        self.vram
-            .get(offset..offset + 4)
+        vram.get(offset..offset + 4)
             .map_or([0; 4], |p| p.try_into().unwrap())
     }
 }
+// Intersect one scanline with the triangle's three half-planes. Only
+// wide triangles amortize the integer divisions over enough pixels.
+fn covered_span(
+    weights: [i64; 3],
+    dx: [i64; 3],
+    bias: [i64; 3],
+    width: i32,
+) -> std::ops::Range<i32> {
+    let mut first = 0;
+    let mut end = i64::from(width);
+    for k in 0..3 {
+        let w = weights[k] - bias[k];
+        if w < 0 {
+            if dx[k] <= 0 {
+                return 0..0;
+            }
+            first = first.max((-w + dx[k] - 1) / dx[k]);
+        } else if dx[k] < 0 {
+            end = end.min(w / -dx[k] + 1);
+        }
+    }
+    first.min(end) as i32..end as i32
+}
+
 impl Graphics {
     pub fn blend(&self) -> [u64; 2] {
         self.state.blend
@@ -878,6 +995,7 @@ impl Graphics {
             return;
         }
         let target = self.target();
+        let raster = Raster::new(&self.state, target);
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
             area = -area;
@@ -892,30 +1010,46 @@ impl Graphics {
         let y1 = (a.y.max(b.y).max(c.y) >> 4)
             .min(bottom)
             .min((self.pixels.len() / 3 / self.width) as i32 - 1);
+        // Move each edge by one pixel with an integer addition. Keep
+        // unbiased weights for interpolation and bias only coverage tests.
+        let dx = [b.y - c.y, c.y - a.y, a.y - b.y].map(|dy| i64::from(dy) * 16);
+        let bias = [inclusive(b, c), inclusive(c, a), inclusive(a, b)].map(|v| i64::from(!v));
+        let flat = self.state.prim & 8 == 0 || (a.color == b.color && b.color == c.color);
+        // Only bypass the floating point calculation if the weighted
+        // sum is exactly representable even for large, off-screen triangles.
+        let constant_z = a.z == b.z && b.z == c.z && area <= (1 << 21);
+        let sizes = [26, 30].map(|shift: u32| (1u32 << ((raster.tex >> shift) & 15)) as f32);
         for y in y0..=y1 {
-            for x in x0..=x1 {
-                let px = x * 16 + 8;
-                let py = y * 16 + 8;
-                let w0 = edge(b, c, px, py);
-                let w1 = edge(c, a, px, py);
-                let w2 = edge(a, b, px, py);
-                if w0 < i64::from(!inclusive(b, c))
-                    || w1 < i64::from(!inclusive(c, a))
-                    || w2 < i64::from(!inclusive(a, b))
-                {
+            let px = x0 * 16 + 8;
+            let py = y * 16 + 8;
+            let mut weights = [edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)];
+            let mut span = 0..x1 - x0 + 1;
+            if span.end >= 32 {
+                span = covered_span(weights, dx, bias, span.end);
+                for k in 0..3 {
+                    weights[k] += i64::from(span.start) * dx[k];
+                }
+            }
+            for offset in span {
+                let x = x0 + offset;
+                let [w0, w1, w2] = weights;
+                for k in 0..3 {
+                    weights[k] += dx[k];
+                }
+                if (w0 - bias[0]) | (w1 - bias[1]) | (w2 - bias[2]) < 0 {
                     continue;
                 }
                 let interp = |s: i32, t: i32, u: i32| {
                     ((w0 * s as i64 + w1 * t as i64 + w2 * u as i64) / area) as i32
                 };
-                let color = if self.state.prim & 8 == 0 {
+                let color = if flat {
                     last
                 } else {
                     std::array::from_fn(|i| {
                         interp(a.color[i] as i32, b.color[i] as i32, c.color[i] as i32) as u8
                     })
                 };
-                let (u, v) = if self.state.prim & 0x110 == 16 {
+                let (u, v) = if raster.prim & 0x110 == 16 {
                     let mix = |lane: usize| {
                         w0 as f32 * f32::from_bits(a.stq[lane])
                             + w1 as f32 * f32::from_bits(b.stq[lane])
@@ -925,11 +1059,7 @@ impl Graphics {
                     if q == 0.0 {
                         continue;
                     }
-                    let tex = self.state.texture();
-                    let coord = |idx: usize| {
-                        ((mix(idx) / q) * (1u32 << ((tex >> (26 + idx * 4)) & 15)) as f32).floor()
-                            as i32
-                    };
+                    let coord = |idx: usize| ((mix(idx) / q) * sizes[idx]).floor() as i32;
                     (coord(0), coord(1))
                 } else {
                     (
@@ -937,11 +1067,15 @@ impl Graphics {
                         interp(a.uv.1, b.uv.1, c.uv.1) >> 4,
                     )
                 };
-                let z = ((w0 as f64 * a.z as f64 + w1 as f64 * b.z as f64 + w2 as f64 * c.z as f64)
-                    / area as f64) as u32;
+                let z = if constant_z {
+                    a.z
+                } else {
+                    ((w0 as f64 * a.z as f64 + w1 as f64 * b.z as f64 + w2 as f64 * c.z as f64)
+                        / area as f64) as u32
+                };
                 let pos = 3 * (y as usize * self.width + x as usize);
                 self.state.draw(
-                    target,
+                    &raster,
                     (x as usize, y as usize, z),
                     &mut self.pixels[pos..pos + 3],
                     color,
@@ -967,11 +1101,15 @@ impl Graphics {
             return;
         }
         let target = self.target();
+        let raster = Raster::new(&self.state, target);
         self.dirty |= y0_px < y1_px;
         // A fully transparent textured sprite cannot modify the RGB surface.
         if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
             return;
         }
+        let unit_u = self.color == [128; 3]
+            && self.state.alpha == 128
+            && self.state.uv.0 - self.state.uv0.0 == x1 - x0;
         for y in y0_px..y1_px {
             let row = y as usize * self.width;
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;
@@ -990,7 +1128,7 @@ impl Graphics {
                     ];
                     for (x, dst) in (x0_px..x1_px).zip(pixels) {
                         self.state
-                            .draw(target, (x as usize, y as usize, z), dst, color, 0, 0);
+                            .draw(&raster, (x as usize, y as usize, z), dst, color, 0, 0);
                     }
                     continue;
                 }
@@ -1048,10 +1186,16 @@ impl Graphics {
                 (u + (p * 16 + 8 - a) * (v - u) / (b - a)) >> 4
             };
             let v = interp(y, y0, y1, st.uv0.1, st.uv.1);
+            if unit_u {
+                let u = interp(x0_px, x0, x1, st.uv0.0, st.uv.0);
+                if raster.copy_row(st, pixels, (x0_px as usize, y as usize), (u, v)) {
+                    continue;
+                }
+            }
             for (x, dst) in (x0_px..x1_px).zip(pixels) {
                 let u = interp(x, x0, x1, st.uv0.0, st.uv.0);
                 st.draw(
-                    target,
+                    &raster,
                     (x as usize, y as usize, z),
                     dst,
                     [self.color[0], self.color[1], self.color[2], st.alpha],
@@ -1073,6 +1217,61 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanline_clipping_matches_pixel_coverage() {
+        for w in [-1_000_000_000, -63, -1, 0, 1, 32, 101, 700] {
+            for dx in [[2, -3, 0], [-5, 4, 1], [0, 0, 0], [1, 0, -1]] {
+                for bits in 0..8 {
+                    let bias = [bits & 1, (bits >> 1) & 1, (bits >> 2) & 1];
+                    let weights = [w, 101, 12];
+                    let expected = (0..96)
+                        .filter(|&x| (0..3).all(|i| weights[i] + i64::from(x) * dx[i] >= bias[i]));
+                    assert!(covered_span(weights, dx, bias, 96).eq(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sprite_rows_match_single_pixels_with_alpha_and_frame_masks() {
+        for (src, dst) in [(0, 256), (256, 0)] {
+            for (format, blend, mask) in [(0, 0, 0), (0, 0, 0x5a000000), (1, 0x40, 0xff000000)] {
+                let make = || {
+                    let mut st = GsState {
+                        prim: 0x116 | blend,
+                        tex0: (src / 256) | (format << 20) | (6 << 26) | (1 << 34),
+                        vram: (0..512).map(|i| (i * 37 + i / 256) as u8).collect(),
+                        ..Default::default()
+                    };
+                    st.depth.test[0] = 3 << 16;
+                    st.depth.buffer[0] = 1 << 32;
+                    st
+                };
+                let mut fast = make();
+                let mut reference = make();
+                let raster = Raster::new(&fast, Some((dst, 64, mask)));
+                let mut pixels = [[0; 3]; 33];
+                assert!(raster.copy_row(&mut fast, &mut pixels, (2, 0), (4, 0)));
+                for (i, pixel) in pixels.iter().enumerate() {
+                    let mut expected = [0; 3];
+                    reference.draw(
+                        &raster,
+                        (i + 2, 0, 0),
+                        &mut expected,
+                        [128; 4],
+                        i as i32 + 4,
+                        0,
+                    );
+                    assert_eq!(*pixel, expected);
+                }
+                assert_eq!(fast.vram, reference.vram);
+                assert!(!raster.copy_row(&mut fast, &mut pixels, (2, 0), (63, 0)));
+                let overlap = Raster::new(&fast, Some((src as usize, 64, 0)));
+                assert!(!overlap.copy_row(&mut fast, &mut pixels, (2, 0), (4, 0)));
+            }
+        }
+    }
 
     #[test]
     fn indexed_views_resolve_words_and_nibbles_in_uploaded_pages() {

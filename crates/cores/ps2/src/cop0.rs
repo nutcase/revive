@@ -29,7 +29,7 @@ pub(super) struct Cop0 {
     tlb: Tlb,
     // Derived translations only. Never cache instruction bytes or MMIO data.
     #[serde(skip)]
-    pages: [Option<(u32, u32)>; 32],
+    pages: [[(u32, u32); 32]; 2],
     #[serde(skip)]
     pub counters: [u32; 2],
 }
@@ -141,18 +141,17 @@ impl Cop0 {
         if (0x8000_0000..0xc000_0000).contains(&addr) {
             return Ok(addr & 0x1fff_ffff);
         }
-        // Every supported page is a multiple of 4 KiB. Include ASID and
-        // access type so a read hit cannot grant permission to write.
+        // Separate reads and writes so a store to a page being read
+        // does not evict its read translation. Bit 8 marks a valid tag,
+        // since virtual page zero and ASID zero are both legitimate.
         let asid = self.regs[ENTRY_HI] as u8;
-        let tag = (addr & !4095) | u32::from(asid) | (u32::from(store) << 8);
-        let slot = &mut self.pages[((addr >> 12) & 31) as usize];
-        if let Some((key, base)) = *slot
-            && key == tag
-        {
-            return Ok(base | (addr & 4095));
+        let tag = (addr & !4095) | 0x100 | u32::from(asid);
+        let slot = &mut self.pages[store as usize][((addr >> 12) & 31) as usize];
+        if slot.0 == tag {
+            return Ok(slot.1 | (addr & 4095));
         }
         let p = self.tlb.translate(addr, asid, store)?;
-        *slot = Some((tag, p & !4095));
+        *slot = (tag, p & !4095);
         Ok(p)
     }
 
@@ -167,7 +166,7 @@ impl Cop0 {
                 r[LO1] = lo1;
             }
             2 | 6 => {
-                self.pages.fill(None);
+                self.pages = Default::default();
                 self.tlb.write(
                     r[if funct == 2 { INDEX } else { RANDOM }],
                     r[PAGE_MASK],
