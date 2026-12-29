@@ -1685,6 +1685,33 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
 }
 
 #[test]
+fn horizontal_samples_preserve_native_rows_and_survive_state_load() {
+    let mut m = rom(&[13]);
+    m.set_render_scale(RenderScale::Horizontal2x).unwrap();
+    draw_small_field(&mut m);
+    let saved = m.save_state().unwrap();
+    assert_eq!(m.dimensions(), (4, 2));
+    // Sample centers are (4,8) and (12,8). The latter lies on the
+    // excluded diagonal x + y = 20. Duplicating native pixels fails here.
+    let pixels = m.rgb().as_chunks::<3>().0;
+    assert_eq!(pixels[0], [255, 0, 0]);
+    assert_eq!(pixels[1..], [[0; 3]; 7]);
+    m.set_render_scale(RenderScale::Double).unwrap();
+    draw_small_field(&mut m);
+    m.sync_graphics().unwrap();
+    assert_eq!(m.dimensions(), (4, 4));
+    m.set_render_scale(RenderScale::Horizontal2x).unwrap();
+    m.load_state(&saved).unwrap();
+    assert_eq!(m.render_scale(), RenderScale::Horizontal2x);
+    assert_eq!(m.dimensions(), (2, 2));
+    draw_small_field(&mut m);
+    m.sync_graphics().unwrap();
+    assert_eq!(m.dimensions(), (4, 2));
+    m.set_render_scale(RenderScale::Native).unwrap();
+    assert_eq!(m.dimensions(), (2, 2));
+}
+
+#[test]
 fn double_resolution_retires_one_image_per_field_in_order() {
     let mut m = rom(&[]);
     m.set_double_resolution(true).unwrap();

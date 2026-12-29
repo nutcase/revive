@@ -128,11 +128,16 @@ impl Ps2Adapter {
         self.machine.sectors_read()
     }
     pub fn set_double_resolution(&mut self, enabled: bool) -> Result<()> {
-        self.machine
-            .set_double_resolution(enabled)
-            .inspect_err(|e| {
-                self.fault = Some(e.clone());
-            })
+        self.set_render_scale(if enabled {
+            ps2_core::RenderScale::Double
+        } else {
+            ps2_core::RenderScale::Native
+        })
+    }
+    pub fn set_render_scale(&mut self, scale: ps2_core::RenderScale) -> Result<()> {
+        self.machine.set_render_scale(scale).inspect_err(|e| {
+            self.fault = Some(e.clone());
+        })
     }
     pub fn enhanced_frame_id(&self) -> Option<u64> {
         self.machine.enhanced_frame_id()

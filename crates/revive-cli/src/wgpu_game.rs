@@ -1,3 +1,6 @@
+#[path = "fxaa_cas.rs"]
+mod fxaa_cas;
+
 use revive_core::PixelFormat;
 
 #[cfg(test)]
@@ -103,6 +106,7 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
 pub(crate) enum RgbFilter {
     Nearest,
     Cubic,
+    FxaaCas,
 }
 
 pub(crate) struct WgpuGameRenderer {
@@ -115,6 +119,7 @@ pub(crate) struct WgpuGameRenderer {
     texture_size: (usize, usize),
     texture_format: wgpu::TextureFormat,
     rgb_pipeline: wgpu::RenderPipeline,
+    post: Option<fxaa_cas::FxaaCas>,
     cubic_rgba: Option<Vec<u8>>,
     display_aspect: Option<(u32, u32)>,
 }
@@ -197,7 +202,7 @@ impl WgpuGameRenderer {
         let pipeline = create_pipeline("fs_main");
         let rgb_pipeline = create_pipeline(match rgb_filter {
             RgbFilter::Nearest => "fs_rgb",
-            RgbFilter::Cubic => "fs_rgb_cubic",
+            RgbFilter::Cubic | RgbFilter::FxaaCas => "fs_rgb_cubic",
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("game_frame_sampler"),
@@ -226,7 +231,8 @@ impl WgpuGameRenderer {
             texture_size: (0, 0),
             texture_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             rgb_pipeline,
-            cubic_rgba: matches!(rgb_filter, RgbFilter::Cubic).then(Vec::new),
+            post: matches!(rgb_filter, RgbFilter::FxaaCas).then(|| fxaa_cas::FxaaCas::new(device)),
+            cubic_rgba: (!matches!(rgb_filter, RgbFilter::Nearest)).then(Vec::new),
             display_aspect: None,
         }
     }
@@ -295,6 +301,11 @@ impl WgpuGameRenderer {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        if texture_format == wgpu::TextureFormat::Rgba8Unorm {
+            if let Some(filter) = &self.post {
+                filter.run(device, queue, width as u32, height as u32);
+            }
         }
     }
 
@@ -367,7 +378,12 @@ impl WgpuGameRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = match &mut self.post {
+            Some(filter) if format == wgpu::TextureFormat::Rgba8Unorm => {
+                filter.prepare(device, &texture)
+            }
+            _ => texture.create_view(&Default::default()),
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("game_frame_bind_group"),
             layout: &self.bind_group_layout,

@@ -367,7 +367,7 @@ impl Machine {
             new.card.check_write_targets(write_targets);
         }
         if self.gs.feed.is_some() || self.io.setup[1].worker.is_some() {
-            next.set_double_resolution(self.display_2x.is_some())?;
+            next.set_render_scale(self.render_scale())?;
         }
         *self = next;
         Ok(())

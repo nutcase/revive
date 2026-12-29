@@ -43,8 +43,22 @@ struct Options {
     select_rom: bool,
 }
 
-fn ps2_double_resolution() -> bool {
-    std::env::var("REVIVE_PS2_SCALE").as_deref() == Ok("2")
+fn ps2_render_scale() -> revive_core::Ps2RenderScale {
+    use revive_core::Ps2RenderScale;
+    match std::env::var("REVIVE_PS2_SCALE").as_deref() {
+        Ok("2x1") => Ps2RenderScale::Horizontal2x,
+        Ok("2") => Ps2RenderScale::Double,
+        _ => Ps2RenderScale::Native,
+    }
+}
+
+fn ps2_filter(scale: revive_core::Ps2RenderScale, filter: Option<&str>) -> wgpu_game::RgbFilter {
+    match (scale, filter) {
+        (revive_core::Ps2RenderScale::Native, None | Some("fxaa-cas")) => {
+            wgpu_game::RgbFilter::FxaaCas
+        }
+        _ => wgpu_game::RgbFilter::Cubic,
+    }
 }
 
 fn main() {
@@ -268,7 +282,10 @@ fn run_sdl_loop(
         frame_height,
         PANEL_WIDTH_DEFAULT as u32,
         if core.system() == SystemKind::PlayStation2 {
-            crate::wgpu_game::RgbFilter::Cubic
+            ps2_filter(
+                ps2_render_scale(),
+                std::env::var("REVIVE_PS2_FILTER").ok().as_deref(),
+            )
         } else {
             crate::wgpu_game::RgbFilter::Nearest
         },
@@ -297,7 +314,7 @@ fn run_sdl_loop(
         12u8
     };
     if let CoreInstance::PlayStation2(ps2) = core {
-        ps2.set_double_resolution(ps2_double_resolution())?;
+        ps2.set_render_scale(ps2_render_scale())?;
     }
     let mut ps2_status = String::new();
     let started = std::time::Instant::now();
@@ -624,6 +641,19 @@ fn test_core() -> CoreInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps2_defaults_to_fxaa_cas_only_at_native_scale() {
+        use revive_core::Ps2RenderScale::{Double, Horizontal2x, Native};
+        use wgpu_game::RgbFilter::{Cubic, FxaaCas};
+        assert!(matches!(ps2_filter(Native, None), FxaaCas));
+        assert!(matches!(ps2_filter(Native, Some("fxaa-cas")), FxaaCas));
+        assert!(matches!(ps2_filter(Native, Some("off")), Cubic));
+        for scale in [Horizontal2x, Double] {
+            assert!(matches!(ps2_filter(scale, None), Cubic));
+            assert!(matches!(ps2_filter(scale, Some("fxaa-cas")), Cubic));
+        }
+    }
 
     #[test]
     fn native_frame_skips_only_identical_scanouts() {

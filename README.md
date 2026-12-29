@@ -707,14 +707,29 @@ time on Apple Silicon. The title bar shows elapsed time and sectors read
 during startup. The GUI polls input between instruction batches and scales
 PS2 video to 4:3 with bicubic filtering on the GPU. The GUI defaults to
 native (1×) PS2 resolution to reduce CPU and memory usage. The GS and VU1
-each run on a separate worker. Set `REVIVE_PS2_SCALE=2` to enable 2×
-rendering. Four additional workers rasterize separate color and depth
-samples, so a 512×447 display produces a 1024×894 frame. Guest VRAM stays
-at native resolution for readback and save states. Textures and video retain
-their original detail. To overlap drawing with emulation, 2× mode displays
-each image one field later (about 17 ms at 60 Hz). After loading a state,
-the native frame is shown until the first 2× image is ready. Unsupported
+each run on a separate worker. Set `REVIVE_PS2_SCALE` before launching Revive
+to select the sample grid. All modes display at 4:3.
+
+| Value | Rendering | Example frame | Extra workers |
+|---|---|---|---|
+| `1` (default) | Native | 512×447 | 0 |
+| `2x1` | Horizontal 2× | 1024×447 | 2 |
+| `2` | Horizontal and vertical 2× | 1024×894 | 4 |
+
+Each additional worker rasterizes an independent color and depth sample.
+Guest VRAM stays at native resolution for readback and save states. Textures
+and video retain their original detail. Both enhanced modes display each
+image one field later (about 17 ms at 60 Hz) to overlap rendering with
+emulation. Loading a state preserves the selected scale and shows the native
+frame until the first enhanced image is ready. Unsupported
 texture formats can leave missing surfaces.
+
+At native PS2 resolution, FXAA and contrast adaptive sharpening (CAS) run
+by default on the GPU before bicubic scaling. They affect the whole frame,
+including text, without adding a field of buffering. Set `REVIVE_PS2_FILTER=off`
+for bicubic scaling alone. Unset the variable or set it to `fxaa-cas` to
+restore the default. Both enhanced scales ignore this option.
+
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
 On guest execution errors, Revive stops emulation and shows

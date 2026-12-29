@@ -318,3 +318,43 @@ fn benchmark_rgb_upload_and_render() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a GPU adapter; run explicitly with --ignored"]
+fn gpu_fxaa_cas_preserves_flat_colors_and_smooths_diagonals() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = WgpuGameRenderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RgbFilter::FxaaCas,
+    );
+    for (w, h) in [(1, 1), (23, 17)] {
+        let color = [27, 96, 219];
+        renderer.upload_frame(
+            &device,
+            &queue,
+            &color.repeat(w * h),
+            w,
+            h,
+            PixelFormat::Rgb24,
+        );
+        let pixels = read_pixels(&device, &queue, &mut renderer, w as u32, h as u32);
+        for pixel in pixels.chunks_exact(4) {
+            assert!(pixel
+                .iter()
+                .zip([27, 96, 219, 255])
+                .all(|(&a, b)| a.abs_diff(b) <= 1));
+        }
+    }
+    let data: Vec<u8> = (0..17)
+        .flat_map(|y| (0..23).flat_map(move |x| [if x > 2 * y { 255 } else { 0 }; 3]))
+        .collect();
+    renderer.upload_frame(&device, &queue, &data, 23, 17, PixelFormat::Rgb24);
+    let pixels = read_pixels(&device, &queue, &mut renderer, 23, 17);
+    assert!(pixels.chunks_exact(4).any(|p| (5..250).contains(&p[0])));
+    assert_eq!(&pixels[22 * 4..23 * 4], &[255; 4]);
+    assert_eq!(&pixels[16 * 23 * 4..][..4], &[0, 0, 0, 255]);
+}

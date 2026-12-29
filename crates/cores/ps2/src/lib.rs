@@ -31,6 +31,13 @@ pub const RESET_VECTOR: u32 = 0xbfc0_0000;
 // Longest EE batch while VU1 output is waiting to be forwarded.
 const POLL_TICKS: u32 = 8192;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderScale {
+    Native,
+    Horizontal2x,
+    Double,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SliceResult {
     Yield,
@@ -208,9 +215,22 @@ impl Machine {
         self.gs.finish()
     }
 
-    /// Configure threaded rendering with optional 2x2 samples. The native
-    /// scanout remains available until the first complete enhanced frame.
     pub fn set_double_resolution(&mut self, enabled: bool) -> Result<(), String> {
+        self.set_render_scale(if enabled {
+            RenderScale::Double
+        } else {
+            RenderScale::Native
+        })
+    }
+
+    pub fn render_scale(&self) -> RenderScale {
+        self.display_2x
+            .as_ref()
+            .map_or(RenderScale::Native, |d| d.scale)
+    }
+
+    /// Keep native scanout available until the first complete enhanced frame.
+    pub fn set_render_scale(&mut self, scale: RenderScale) -> Result<(), String> {
         self.end_batch()?;
         let worker = &mut self.io.setup[1].worker;
         if worker.is_none() {
@@ -218,12 +238,12 @@ impl Machine {
                 .map_err(|e| eprintln!("PS2 VU1 thread unavailable: {e}"))
                 .ok();
         }
-        if enabled == self.display_2x.is_some() && self.gs.feed.is_some() {
+        if scale == self.render_scale() && self.gs.feed.is_some() {
             return Ok(());
         }
         self.gs.feed = None;
-        self.display_2x = if enabled {
-            gs::Display2x::start(&mut self.gs)
+        self.display_2x = if scale != RenderScale::Native {
+            gs::Display2x::start(&mut self.gs, scale)
                 .map_err(|e| eprintln!("PS2 2x unavailable: {e}"))
                 .ok()
         } else {

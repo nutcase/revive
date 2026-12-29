@@ -1,7 +1,8 @@
-//! A 2x2 sample grid, with independent color and Z for each sample.
+//! A 2x1 or 2x2 sample grid, with independent color and Z for each sample.
 //! Only the native GS handles guest readback and save states. Workers consume
 //! the same ordered GIF stream while the EE continues to run.
 use super::Graphics;
+use crate::RenderScale;
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, SyncSender},
@@ -340,6 +341,7 @@ fn interleave_row(dst: &mut [u8], a: &[u8], b: &[u8]) {
 }
 
 pub(crate) struct Display2x {
+    pub scale: RenderScale,
     outputs: Vec<Receiver<Vec<u8>>>,
     pending: bool,
     pub rgb: Vec<u8>,
@@ -348,11 +350,16 @@ pub(crate) struct Display2x {
 }
 
 impl Display2x {
-    pub(crate) fn start(native: &mut Graphics) -> std::io::Result<Self> {
+    pub(crate) fn start(native: &mut Graphics, scale: RenderScale) -> std::io::Result<Self> {
         let mut outputs = Vec::new();
         let mut feed = Feed::start()?;
         // Offsets in GS 12.4 fixed point, relative to the native sample.
-        for offset in [(-4, -4), (4, -4), (-4, 4), (4, 4)] {
+        let offsets: &[_] = match scale {
+            RenderScale::Horizontal2x => &[(-4, 0), (4, 0)],
+            RenderScale::Double => &[(-4, -4), (4, -4), (-4, 4), (4, 4)],
+            RenderScale::Native => unreachable!("native rendering uses no sample workers"),
+        };
+        for &offset in offsets {
             let mut gs = native.clone();
             gs.sample_offset = offset;
             let (send, input) = mpsc::sync_channel(SAMPLE_BATCHES);
@@ -369,6 +376,7 @@ impl Display2x {
         }
         native.feed = Some(feed);
         Ok(Self {
+            scale,
             outputs,
             pending: false,
             rgb: Vec::new(),
@@ -406,7 +414,8 @@ impl Display2x {
         }
         let w = native.width;
         self.width = w * 2;
-        self.rgb.resize(native.pixels.len() * 4, 0);
+        let rows = self.outputs.len() / 2;
+        self.rgb.resize(native.pixels.len() * 2 * rows, 0);
         for (row, pair) in self.outputs.as_chunks::<2>().0.iter().enumerate() {
             let left = pair[0].recv().ok()?;
             let right = pair[1].recv().ok()?;
@@ -414,7 +423,7 @@ impl Display2x {
                 .rgb
                 .chunks_exact_mut(w * 6)
                 .skip(row)
-                .step_by(2)
+                .step_by(rows)
                 .zip(left.chunks_exact(w * 3))
                 .zip(right.chunks_exact(w * 3))
             {
@@ -496,7 +505,7 @@ mod tests {
     #[test]
     fn white_fogcol_does_not_stop_native_or_sample_workers() {
         let mut gs = Graphics::new();
-        let mut display = Display2x::start(&mut gs).unwrap();
+        let mut display = Display2x::start(&mut gs, RenderScale::Double).unwrap();
         gs.begin_slice();
         let ad = (14u128 << 64) | (1 << 60);
         for word in [
@@ -542,7 +551,7 @@ mod tests {
     #[test]
     fn native_gs_keeps_fifo_order_across_batches_and_reset() {
         let mut gs = Graphics::new();
-        let _display = Display2x::start(&mut gs).unwrap();
+        let _display = Display2x::start(&mut gs, RenderScale::Double).unwrap();
         gs.begin_slice();
         for _ in 0..BATCH_SIZE - 1 {
             gs.push(0).unwrap();
