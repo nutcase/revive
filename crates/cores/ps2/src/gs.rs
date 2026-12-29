@@ -1084,6 +1084,34 @@ impl Graphics {
                     self.remaining -= 1;
                     return Ok(());
                 }
+                if format == 0x13 {
+                    // PSMT8 IMAGE data is packed, even when the destination
+                    // is a subrectangle. Keep cursor/end in payload bytes.
+                    let width = (st.extent & 4095) as usize;
+                    let stride = ((st.upload >> 48) & 63) as usize * 64;
+                    if stride > width {
+                        let height = (st.extent >> 32 & 4095) as usize;
+                        let mut sent = (width * height)
+                            .checked_sub(st.end - st.cursor)
+                            .ok_or("invalid GS indexed transfer")?;
+                        let bytes = word.to_le_bytes();
+                        let mut src = &bytes[..n];
+                        while !src.is_empty() {
+                            let row = sent / width;
+                            let count = src.len().min(width - sent % width);
+                            let at = st.cursor + row * (stride - width);
+                            st.vram
+                                .get_mut(at..at + count)
+                                .ok_or("GS indexed transfer outside VRAM")?
+                                .copy_from_slice(&src[..count]);
+                            st.cursor += count;
+                            sent += count;
+                            src = &src[count..];
+                        }
+                        self.remaining -= 1;
+                        return Ok(());
+                    }
+                }
                 if format == 1 {
                     // PSMCT24 consumes RGB triples across qword boundaries, but
                     // the upper byte belongs to the independent high textures.
@@ -1294,19 +1322,23 @@ impl Graphics {
                     self.trxpos
                 };
                 let stride = ((buffer >> 16) & 63) as usize * 64;
+                let width = (st.extent & 4095) as usize;
+                let height = (st.extent >> 32 & 4095) as usize;
                 let skip = (xy as usize & 2047) + ((xy >> 16) as usize & 2047) * stride;
                 st.cursor += if size == 0 { skip / 2 } else { skip * size };
                 if data == 0 {
                     let base = buffer as u16 & 0x3fff;
-                    if buffer >> 24 & 63 == 0 && stride != 0 && st.extent & 4095 >= 64 {
+                    if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
                         st.pitches.insert(base, 0x8000);
-                    } else if (size == 0 || size == 1) && skip == 0 {
-                        st.pitches.insert(base, st.extent as u16 & 4095);
+                    } else if size == 1 {
+                        st.pitches.insert(base, stride.max(width) as u16);
+                    } else if size == 0 && skip == 0 {
+                        st.pitches.insert(base, width as u16);
                     } else {
                         st.pitches.remove(&base);
                     }
                 }
-                let pixels = (st.extent as usize & 4095) * ((st.extent >> 32) as usize & 4095);
+                let pixels = width * height;
                 st.end = st.cursor
                     + if size == 0 {
                         pixels.div_ceil(2)
@@ -1314,9 +1346,8 @@ impl Graphics {
                         size * pixels
                     };
                 let span = st.end
-                    + if data == 0 && size == 4 && (buffer >> 24) & 63 == 1 {
-                        4 * stride.saturating_sub(st.extent as usize & 4095)
-                            * ((st.extent >> 32) as usize & 4095).saturating_sub(1)
+                    + if data == 0 && matches!(buffer >> 24 & 63, 1 | 0x13) && width != 0 {
+                        size * stride.saturating_sub(width) * height.saturating_sub(1)
                     } else {
                         0
                     };
@@ -2285,6 +2316,54 @@ mod tests {
         gs.scanout();
         assert_eq!(gs.pixels, (1..=12).collect::<Vec<_>>());
     }
+    #[test]
+    fn indexed_uploads_share_a_pitch_across_rows_and_image_packets() {
+        let mut gs = Graphics::new();
+        gs.register(0x50, (0x13 << 56) | (2 << 48)).unwrap();
+        gs.register(0x52, (3 << 32) | 12).unwrap();
+        // Two adjacent PSMT8 rectangles. Neither rows nor packets are
+        // aligned to each other. The last qword contains padding.
+        for x in [0u64, 12] {
+            gs.register(0x51, (x << 32) | (1 << 48)).unwrap();
+            gs.register(0x53, 0).unwrap();
+            for q in 0..3 {
+                gs.push((2 << 58) | 1).unwrap();
+                let bytes = std::array::from_fn(|i| x as u8 * 4 + q * 16 + i as u8 + 1);
+                gs.push(u128::from_le_bytes(bytes)).unwrap();
+            }
+        }
+        assert_eq!(gs.state.pitches[&0], 128);
+        assert_eq!(gs.state.vram.len(), 3 * 128 + 24);
+        for (i, &value) in gs.state.vram.iter().enumerate() {
+            let (x, y) = (i % 128, i / 128);
+            let expected = if y == 0 || x >= 24 {
+                0
+            } else {
+                (x / 12 * 48 + (y - 1) * 12 + x % 12 + 1) as u8
+            };
+            assert_eq!(value, expected, "at ({x}, {y})");
+        }
+        // Texture reads must see the uploaded row pitch too.
+        gs.state.vram.resize(1024, 0);
+        gs.state.vram[516..520].copy_from_slice(&[1, 2, 3, 128]);
+        gs.register(
+            6,
+            (2 << 37) | (6 << 30) | (6 << 26) | (0x13 << 20) | (2 << 14),
+        )
+        .unwrap();
+        assert_eq!(gs.state.sample(0, 1), [1, 2, 3, 128]);
+    }
+
+    #[test]
+    fn indexed_upload_checks_last_strided_row_before_writing() {
+        let mut gs = Graphics::new();
+        gs.register(0x50, (0x13 << 56) | (2 << 48) | (0x3fff << 32))
+            .unwrap();
+        gs.register(0x52, (3 << 32) | 16).unwrap();
+        assert!(gs.register(0x53, 0).is_err());
+        assert!(gs.state.vram.is_empty());
+    }
+
     #[test]
     fn packed_subpage_texture_uses_upload_pitch() {
         let mut gs = Graphics::new();
