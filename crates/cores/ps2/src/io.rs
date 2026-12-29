@@ -688,7 +688,7 @@ impl Machine {
                 && let Some(display) = &mut self.display_2x
                 && display.finish(&mut self.gs).is_none()
             {
-                self.set_double_resolution(false);
+                self.set_double_resolution(false)?;
             }
             let io = &mut self.io;
             io.status |= 1 << 2;

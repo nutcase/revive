@@ -46,7 +46,8 @@ struct DevicesV4 {
 }
 
 impl Machine {
-    pub fn save_state(&self) -> Result<Vec<u8>, String> {
+    pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        self.gs.end_batch()?;
         let mut header = STATE.to_vec();
         header.extend_from_slice(&Sha256::digest(&self.mem.rom));
         let mut stream = ZlibEncoder::new(header, Compression::fast());
@@ -61,7 +62,7 @@ impl Machine {
                 &(
                     (
                         (
-                            self,
+                            &*self,
                             &self.vu0,
                             &self.io.spr,
                             &self.io.vif1,
@@ -117,6 +118,7 @@ impl Machine {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.gs.end_batch()?;
         let has_targets = data.starts_with(STATE) || data.starts_with(STATE_V6);
         let has_voices = has_targets || data.starts_with(STATE_V5);
         if data.len() < 40
@@ -303,9 +305,10 @@ impl Machine {
             new.card.volume = std::mem::take(&mut old.card.volume);
             new.card.check_write_targets(write_targets);
         }
-        let enhanced = self.display_2x.is_some();
+        if self.gs.feed.is_some() {
+            next.set_double_resolution(self.display_2x.is_some())?;
+        }
         *self = next;
-        self.set_double_resolution(enhanced);
         Ok(())
     }
     pub fn card_dirty(&self) -> bool {

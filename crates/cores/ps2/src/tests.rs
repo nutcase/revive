@@ -1276,27 +1276,28 @@ fn spu2_core_zero_adpcm_routes_to_right_channel_and_resumes_mid_block() {
     assert_eq!(run(&mut m, 21), expected[8..]);
 }
 
+fn draw_small_field(m: &mut Machine) {
+    m.gs.write(0x12001000, 512, 4).unwrap(); // GS reset
+    m.gs.write(0x12000000, 1, 8).unwrap();
+    m.gs.write(0x12000080, 1 << 32 | 1 << 44, 8).unwrap();
+    m.gs.push((0x51 << 64) | (2 << 60) | (3 << 47) | (1 << 46) | 3)
+        .unwrap();
+    for (x, y) in [(0, 0), (20, 0), (0, 20)] {
+        m.gs.push((128 << 96) | 255).unwrap();
+        m.gs.push(x | (y << 32)).unwrap();
+    }
+    m.gs.field_ticks = gs::FIELD_TICKS - 1;
+    m.tick_devices().unwrap();
+}
+
 #[test]
 fn double_resolution_uses_independent_samples_and_keeps_native_state() {
-    fn draw(m: &mut Machine) {
-        m.gs.write(0x12001000, 512, 4).unwrap(); // GS reset
-        m.gs.write(0x12000000, 1, 8).unwrap();
-        m.gs.write(0x12000080, 1 << 32 | 1 << 44, 8).unwrap();
-        m.gs.push((0x51 << 64) | (2 << 60) | (3 << 47) | (1 << 46) | 3)
-            .unwrap();
-        for (x, y) in [(0, 0), (20, 0), (0, 20)] {
-            m.gs.push((128 << 96) | 255).unwrap();
-            m.gs.push(x | (y << 32)).unwrap();
-        }
-        m.gs.field_ticks = gs::FIELD_TICKS - 1;
-        m.tick_devices().unwrap();
-    }
     let mut m = rom(&[13]);
-    draw(&mut m);
+    draw_small_field(&mut m);
     let native = m.save_state().unwrap();
     let mut enhanced = rom(&[13]);
-    enhanced.set_double_resolution(true);
-    draw(&mut enhanced);
+    enhanced.set_double_resolution(true).unwrap();
+    draw_small_field(&mut enhanced);
     assert_eq!(enhanced.dimensions(), (4, 4));
     let pixels = enhanced.rgb().as_chunks::<3>().0;
     assert_eq!(pixels[0], [255, 0, 0]);
@@ -1308,15 +1309,15 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
     enhanced.gs.field_ticks = gs::FIELD_TICKS - 1;
     enhanced.tick_devices().unwrap();
     assert_eq!(enhanced.enhanced_frame_id(), Some(frame));
-    draw(&mut enhanced);
+    draw_small_field(&mut enhanced);
     assert_ne!(enhanced.enhanced_frame_id(), Some(frame));
     enhanced.load_state(&native).unwrap();
     assert_eq!(enhanced.enhanced_frame_id(), None);
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
-    draw(&mut enhanced);
+    draw_small_field(&mut enhanced);
     assert_eq!(enhanced.dimensions(), (4, 4));
-    enhanced.set_double_resolution(false);
+    enhanced.set_double_resolution(false).unwrap();
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
 }
@@ -1325,7 +1326,9 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
 fn threaded_gs_fences_finish_readback_and_partial_snapshots() {
     let setup = |enhanced| {
         let mut m = rom(&[]);
-        m.set_double_resolution(enhanced);
+        if enhanced {
+            m.set_double_resolution(true).unwrap();
+        }
         m.io.write(0x1000_e000, 1).unwrap();
         m
     };
@@ -1364,7 +1367,7 @@ fn threaded_gs_fences_finish_readback_and_partial_snapshots() {
         m.gs.push(ad | 1).unwrap();
         m.gs.push((0x53 << 64) | 1).unwrap();
         assert_eq!(m.gs.read_image().unwrap(), value.to_le_bytes());
-        m.gs.end_slice().unwrap();
+        m.gs.end_batch().unwrap();
         assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 0);
     }
     assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
@@ -1373,4 +1376,74 @@ fn threaded_gs_fences_finish_readback_and_partial_snapshots() {
     assert!(error.contains("unsupported GS write 0x70"), "{error}");
     fast.load_state(&saved).unwrap();
     assert!(fast.save_state().unwrap() == saved);
+}
+
+#[test]
+fn yielded_draws_keep_completed_image_and_fence_native_access() {
+    let mut m = rom(&[]);
+    m.set_double_resolution(true).unwrap();
+    draw_small_field(&mut m);
+    let original = m.save_state().unwrap();
+    let rgb = m.rgb().to_vec();
+    let frame = m.enhanced_frame_id().unwrap();
+
+    // Rewriting DISPLAY every field must not invalidate the previous scanout.
+    m.gs.write(0x12000080, 1 << 32 | 1 << 44, 8).unwrap();
+    let ad = (14u128 << 64) | (1 << 60) | 1;
+    let queue = |m: &mut Machine, words: &[u128]| {
+        m.gs.begin_slice();
+        for &word in words {
+            m.gs.push(word).unwrap();
+        }
+        assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+        assert!(m.gs.pixels.is_empty()); // Worker still owns the native image.
+        assert_eq!(m.dimensions(), (4, 4));
+        assert_eq!(m.rgb(), rgb);
+        assert_eq!(m.enhanced_frame_id(), Some(frame));
+    };
+    queue(&mut m, &[ad]);
+    let partial = m.save_state().unwrap();
+    assert!(m.gs.finish().is_err());
+    queue(&mut m, &[0x61 << 64]);
+    m.step().unwrap();
+    assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 2);
+    queue(&mut m, &[ad, 0x61 << 64]);
+    m.load_state(&partial).unwrap();
+    assert!(m.save_state().unwrap() == partial);
+    assert!(m.gs.finish().is_err());
+    m.load_state(&original).unwrap();
+    draw_small_field(&mut m);
+    queue(&mut m, &[ad, 0x61 << 64]);
+    m.set_double_resolution(false).unwrap();
+    assert_eq!(m.dimensions(), (2, 2));
+    assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 2);
+    assert!(m.gs.feed.is_some());
+    m.gs.begin_slice();
+    m.gs.push(ad).unwrap();
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+    assert_eq!(m.rgb().len(), 12);
+    assert!(m.gs.finish().is_err());
+}
+
+#[test]
+fn deferred_gs_error_stops_snapshot_and_resize_invalidates_scanout() {
+    let mut m = rom(&[]);
+    m.set_double_resolution(true).unwrap();
+    draw_small_field(&mut m);
+    let saved = m.save_state().unwrap();
+    m.gs.begin_slice();
+    m.gs.push((14u128 << 64) | (1 << 60) | 1).unwrap();
+    m.gs.push(0x70 << 64).unwrap();
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+    assert!(
+        m.save_state()
+            .unwrap_err()
+            .contains("unsupported GS write 0x70")
+    );
+    m.load_state(&saved).unwrap();
+    draw_small_field(&mut m);
+    m.gs.write(0x12000080, 3 << 32 | 1 << 44, 8).unwrap();
+    assert_eq!(m.enhanced_frame_id(), None);
+    assert_eq!(m.dimensions(), (4, 2));
+    assert_eq!(m.rgb().len(), 24);
 }

@@ -108,8 +108,12 @@ impl Ps2Adapter {
     pub fn sectors_read(&self) -> u64 {
         self.machine.sectors_read()
     }
-    pub fn set_double_resolution(&mut self, enabled: bool) {
-        self.machine.set_double_resolution(enabled);
+    pub fn set_double_resolution(&mut self, enabled: bool) -> Result<()> {
+        self.machine
+            .set_double_resolution(enabled)
+            .inspect_err(|e| {
+                self.fault = Some(e.clone());
+            })
     }
     pub fn enhanced_frame_id(&self) -> Option<u64> {
         self.machine.enhanced_frame_id()
@@ -197,10 +201,17 @@ impl Ps2Adapter {
         Ok(())
     }
 
+    fn sync_graphics(&mut self) -> Result<()> {
+        self.machine
+            .sync_graphics()
+            .inspect_err(|e| self.fault = Some(e.clone()))
+    }
+
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
         if self.fault.is_some() {
             return Err("Cannot save a stopped PS2 instruction. Load an earlier state.".into());
         }
+        self.sync_graphics()?;
         self.flush_persistent_save()?;
         let mut data = vec![self.halted as u8, self.field_start as u8];
         data.extend(self.machine.save_state()?);
@@ -208,6 +219,8 @@ impl Ps2Adapter {
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
+        // A bad slot is recoverable. A pending GS error must stop execution.
+        self.sync_graphics()?;
         self.slots.load(slot, |data| {
             let [halted @ 0..=1, start @ 0..=1, raw @ ..] = data else {
                 return Err("Invalid PS2 state header".into());

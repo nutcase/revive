@@ -70,6 +70,21 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
+    pub(crate) fn start() -> std::io::Result<Self> {
+        let (native_tx, input) = mpsc::sync_channel(QUEUE_BATCHES);
+        std::thread::Builder::new()
+            .name("ps2-gs-native".into())
+            .spawn(move || native_worker(input))?;
+        Ok(Self {
+            senders: Vec::new(),
+            pending: Vec::with_capacity(BATCH_SIZE),
+            stale: false,
+            native: native_tx,
+            batching: false,
+            busy: false,
+        })
+    }
+
     fn flush(&mut self) -> Batch {
         let batch = Arc::new(std::mem::replace(
             &mut self.pending,
@@ -89,9 +104,9 @@ impl Feed {
     }
 
     pub(super) fn record(&mut self, cmd: Command) {
-        if let Command::Write(p, data, _) = cmd {
-            self.stale |=
-                (p == 0x12001000 && data & 512 != 0) || matches!(p, 0x12000080 | 0x120000a0);
+        // Synchronous commands already executed on the native GS.
+        if self.senders.is_empty() {
+            return;
         }
         self.pending.push(cmd);
         if self.pending.len() == BATCH_SIZE || matches!(cmd, Command::Present) {
@@ -107,7 +122,7 @@ impl Graphics {
         }
     }
 
-    pub(crate) fn end_slice(&mut self) -> Result<(), String> {
+    pub(crate) fn end_batch(&mut self) -> Result<(), String> {
         if let Some(feed) = &mut self.feed {
             feed.batching = false;
         }
@@ -197,18 +212,7 @@ pub(crate) struct Display2x {
 impl Display2x {
     pub(crate) fn start(native: &mut Graphics) -> std::io::Result<Self> {
         let mut outputs = Vec::new();
-        let (native_tx, input) = mpsc::sync_channel(QUEUE_BATCHES);
-        std::thread::Builder::new()
-            .name("ps2-gs-native".into())
-            .spawn(move || native_worker(input))?;
-        let mut feed = Feed {
-            senders: Vec::new(),
-            pending: Vec::with_capacity(BATCH_SIZE),
-            stale: false,
-            native: native_tx,
-            batching: false,
-            busy: false,
-        };
+        let mut feed = Feed::start()?;
         // Offsets in GS 12.4 fixed point, relative to the native sample.
         for offset in [(-4, -4), (4, -4), (-4, 4), (4, 4)] {
             let mut gs = native.clone();
@@ -289,7 +293,7 @@ mod tests {
         gs.push(tag).unwrap();
         gs.reset_fifo().unwrap();
         gs.finish().unwrap();
-        gs.end_slice().unwrap();
+        gs.end_batch().unwrap();
         assert_eq!(gs.read(0x12001000, 4).unwrap() & 2, 0);
     }
 

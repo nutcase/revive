@@ -40,23 +40,50 @@ impl Vu0 {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) fn arithmetic(&self, function: u32, op: u32, fs: u128, ft: u128, old: u128) -> u128 {
+    pub(super) fn arithmetic(&mut self, function: u32, op: u32, to_acc: bool) {
+        // Specialize the RHS source and operation together. With a constant
+        // opcode LLVM can also drop the accumulator load for simple arithmetic.
+        macro_rules! dispatch {
+            ($($code:literal),+) => {
+                match function {
+                    $($code => self.compute::<$code>(op, to_acc),)+
+                    _ => unreachable!(),
+                }
+            };
+        }
+        dispatch!(
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29,
+            0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn compute<const F: u32>(&mut self, op: u32, to_acc: bool) {
+        let dest = (op >> 6 & 31) as usize;
+        let fs = self.read((op >> 11 & 31) as usize);
+        let ft = self.read((op >> 16 & 31) as usize);
+        let old = if to_acc { self.acc } else { self.read(dest) };
         let a = vreinterpretq_f32_u32(finite(lanes(fs)));
-        let rhs = match function {
+        let rhs = match F {
             0x1c | 0x20 | 0x21 | 0x24 | 0x25 => vdupq_n_u32(self.q),
-            0x1e | 0x22 | 0x23 | 0x26 | 0x27 => vdupq_n_u32(self.i),
-            0..=0x1b => vdupq_n_u32((ft >> (32 * (function & 3))) as u32),
+            0x1d..=0x1f | 0x22 | 0x23 | 0x26 | 0x27 => vdupq_n_u32(self.i),
+            0..=0x1b => vdupq_n_u32((ft >> (32 * (F & 3))) as u32),
             _ => lanes(ft),
         };
         let b = vreinterpretq_f32_u32(finite(rhs));
         let acc = vreinterpretq_f32_u32(finite(lanes(self.acc)));
         // Round the product separately, as in the scalar interpreter.
-        let result = match function {
+        let result = match F {
             0..=3 | 0x20 | 0x22 | 0x28 => vaddq_f32(a, b),
             4..=7 | 0x24 | 0x26 | 0x2c => vsubq_f32(a, b),
             8..=11 | 0x21 | 0x23 | 0x29 => vaddq_f32(acc, vmulq_f32(a, b)),
             12..=15 | 0x25 | 0x27 | 0x2d => vsubq_f32(acc, vmulq_f32(a, b)),
             0x18..=0x1c | 0x1e | 0x2a => vmulq_f32(a, b),
+            0x10..=0x13 | 0x1d | 0x2b => vmaxq_f32(a, b),
+            0x14..=0x17 | 0x1f | 0x2f => vminq_f32(a, b),
             0x2e => {
                 // VOPMULA and VOPMSUB rotate xyz in opposite directions.
                 let rotate = |v, idx| {
@@ -74,11 +101,13 @@ impl Vu0 {
                 } else {
                     product
                 };
-                return masked(finite(vreinterpretq_u32_f32(value)), op & !(1 << 21), old);
+                let result = masked(finite(vreinterpretq_u32_f32(value)), op & !(1 << 21), old);
+                return self.commit_result(op, F, to_acc, dest, result);
             }
             _ => unreachable!(),
         };
-        masked(finite(vreinterpretq_u32_f32(result)), op, old)
+        let result = masked(finite(vreinterpretq_u32_f32(result)), op, old);
+        self.commit_result(op, F, to_acc, dest, result)
     }
 }
 
@@ -134,16 +163,18 @@ fn vector_arithmetic_matches_scalar_registers_and_flags() {
         0x4020_0000_3f7f_fffe_c060_0000_3e00_0000,
     ];
     for (n, &bits) in inputs.iter().enumerate() {
-        for function in 0..=0x2e {
-            if !matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e) {
-                continue;
-            }
+        for function in 0..=0x2f {
             for mask in 0..16 {
                 // Both in-place VF writes and masked ACC writes.
                 for code in [
                     (1 << 6) | function,
                     ((function >> 2) << 6) | 0x3c | (function & 3),
                 ] {
+                    if code & 63 >= 0x3c
+                        && matches!(function, 0x10..=0x17 | 0x1d | 0x1f | 0x2b | 0x2f)
+                    {
+                        continue; // MAX/MIN have no ACC variant.
+                    }
                     let op = (mask << 21) | (2 << 16) | (1 << 11) | code;
                     let init = || {
                         let mut vu = Vu0 {
@@ -167,5 +198,21 @@ fn vector_arithmetic_matches_scalar_registers_and_flags() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn extrema_match_scalar_for_opposite_signed_zeroes() {
+    for function in [0x10, 0x14, 0x1d, 0x1f, 0x2b, 0x2f] {
+        let op = (15 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | function;
+        let mut scalar = Vu0::default();
+        let mut simd = Vu0::default();
+        for vu in [&mut scalar, &mut simd] {
+            vu.write(1, 0x80000000_00000000_00000001_80000001);
+            vu.write(2, 0x00000000_80000000_80000001_00000001);
+        }
+        scalar.execute_lanes::<false>(op).unwrap();
+        simd.execute(op).unwrap();
+        assert_eq!(simd.read(3), scalar.read(3), "op={op:#x}");
     }
 }

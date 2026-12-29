@@ -196,23 +196,31 @@ tick. The EE translation cache separates fetches, data reads and writes,
 tracks ASID and is discarded on TLB writes and state loads. Both CPUs
 fetch instructions from live RAM so DMA writes are visible immediately.
 
-On little-endian AArch64 builds with NEON, VU0 and VU1 share a four-lane
-path for add, subtract, multiply and multiply-add/subtract. It preserves
-masked lanes and rounds products separately. Other targets use the scalar
-interpreter. The GS resolves texture layout per primitive and clips wide
-triangles by scanline. It has specialized paths for opaque and additive
-indexed triangles and for alpha-blended RGBA triangles. Gouraud color
-interpolation uses an exact integer reciprocal where the area permits it.
-Eligible sprites use row
-copies or row blending. Overlapping rows preserve pixel read/write order.
+On little-endian AArch64 builds with NEON, VU0 and VU1 share four-lane
+implementations of add, subtract, multiply, multiply-add/subtract, MAX
+and MIN. Each opcode selects a specialized operation and operand source.
+Masked lanes are preserved and products are rounded separately. Other
+targets use the scalar interpreter.
 
-At 2× resolution, `run_slice` sends ordered GIF batches to four subpixel
-workers and a native-resolution worker. The native worker owns the guest
-GS state during drawing. The EE waits for it before GS register access,
-image readback, FIFO reset, field completion, BREAK and every return from
-`run_slice`. This keeps FINISH and partially received GIF packets visible
-to the guest and to save states. Drawing errors return at the next such
-boundary. Single stepping and 1× rendering keep native drawing synchronous.
+The GS resolves texture layout per primitive and clips wide triangles
+by scanline. It has specialized paths for opaque and additive indexed
+triangles and for alpha-blended RGBA triangles. Gouraud color interpolation
+uses an exact integer reciprocal where the area permits it. Eligible sprites
+use row copies or row blending. Overlapping rows preserve pixel order.
+
+The GUI runs a native GS worker at both resolutions. At 2×, four additional
+workers share its ordered GIF batches. Once a complete 2× image is available,
+`run_slice` can yield for input while rendering continues. `rgb()` and
+`dimensions()` then refer to that completed image. At 1×, after a GS reset
+or resize, and before the first 2× image, the EE waits for native drawing
+before returning so callers can read the native image.
+
+GS register access, image readback, FIFO reset, field completion, BREAK,
+single stepping, state saves and loads, and resolution changes synchronize
+native drawing. Deferred drawing errors surface at the next synchronization
+point. Call `Machine::sync_graphics` to check for them explicitly.
+Standalone machines use synchronous drawing until `set_double_resolution`
+configures the worker threads.
 
 Run `cargo test --release -p ps2-core batch` to compare batched execution
 with single steps and check timer reads, interrupts and DMA replacing code.

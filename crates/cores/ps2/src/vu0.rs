@@ -77,11 +77,23 @@ impl Vu0 {
     }
 
     fn execute_lanes<const SIMD: bool>(&mut self, op: u32) -> Result<(), String> {
-        let fs = self.read((op as usize >> 11) & 31);
-        let ft = self.read((op as usize >> 16) & 31);
         let fd = (op as usize >> 6) & 31;
         let function = op & 63;
         let extended = ((fd as u32) << 2) | (op & 3);
+        let to_acc = function >= 0x3c
+            && matches!(extended, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if SIMD && (function < 0x30 || to_acc) {
+            // SAFETY: This path is compiled only for targets with NEON enabled.
+            unsafe { self.arithmetic(if to_acc { extended } else { function }, op, to_acc) };
+            return Ok(());
+        }
+        let fs = self.read((op as usize >> 11) & 31);
+        let ft = self.read((op as usize >> 16) & 31);
         if function >= 0x3c && extended == 0x1f {
             let w = number((ft >> 96) as u32).abs();
             self.clip = (self.clip << 6) & 0xffffff;
@@ -115,8 +127,6 @@ impl Vu0 {
             let bit = ((self.random >> 22) ^ (self.random >> 4)) & 1;
             self.random = (self.random << 1 | bit) & 0x7fffff;
         }
-        let to_acc = function >= 0x3c
-            && matches!(extended, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e);
         let dest = match function {
             0x00..=0x2f => fd,
             _ if to_acc => 0,
@@ -127,17 +137,6 @@ impl Vu0 {
         };
         let function = if to_acc { extended } else { function };
         let mut result = if to_acc { self.acc } else { self.read(dest) };
-        #[cfg(all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        ))]
-        if SIMD && matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e) {
-            // SAFETY: This path is compiled only for targets with NEON enabled.
-            let value = unsafe { self.arithmetic(function, op, fs, ft, result) };
-            self.commit_result(op, function, to_acc, dest, value);
-            return Ok(());
-        }
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",

@@ -156,11 +156,18 @@ impl Machine {
         }
     }
 
-    /// Enable independent 2x2 GS samples for host display. The native
+    /// Complete deferred GIF commands and report any drawing fault before
+    /// an operation whose own failure would otherwise be recoverable.
+    pub fn sync_graphics(&mut self) -> Result<(), String> {
+        self.gs.end_batch()
+    }
+
+    /// Configure threaded rendering with optional 2x2 samples. The native
     /// scanout remains available until the first complete enhanced frame.
-    pub fn set_double_resolution(&mut self, enabled: bool) {
-        if enabled == self.display_2x.is_some() {
-            return;
+    pub fn set_double_resolution(&mut self, enabled: bool) -> Result<(), String> {
+        self.gs.end_batch()?;
+        if enabled == self.display_2x.is_some() && self.gs.feed.is_some() {
+            return Ok(());
         }
         self.gs.feed = None;
         self.display_2x = if enabled {
@@ -168,8 +175,12 @@ impl Machine {
                 .map_err(|e| eprintln!("PS2 2x unavailable: {e}"))
                 .ok()
         } else {
+            self.gs.feed = gs::Feed::start()
+                .map_err(|e| eprintln!("PS2 native GS thread unavailable: {e}"))
+                .ok();
             None
         };
+        Ok(())
     }
 
     fn enhanced(&self) -> Option<&gs::Display2x> {
@@ -205,12 +216,17 @@ impl Machine {
     }
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
+    /// At Yield, a completed 2× image can be read while the next is rendering.
+    /// Deferred drawing errors surface at the next synchronization point.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
-        // Native state must be local whenever the caller can inspect RGB,
-        // change resolution, or take a snapshot, even on a mid-field yield.
         self.gs.begin_slice();
         let result = self.execute_slice(budget);
-        self.gs.end_slice()?;
+        // A completed 2x image stays immutable across input polls. Before
+        // the first scanout or after a display reset, rgb() and dimensions()
+        // still expose native state, which must be back on the EE thread.
+        if result != Ok(SliceResult::Yield) || self.enhanced().is_none() {
+            self.gs.end_batch()?;
+        }
         result
     }
 
@@ -242,7 +258,7 @@ impl Machine {
             // Amortize event checks during active transfers.
             for _ in 0..left.min(16) {
                 left -= 1;
-                if self.step()? {
+                if self.step_inner()? {
                     return Ok(SliceResult::Break);
                 }
             }
@@ -283,6 +299,11 @@ impl Machine {
     /// One instruction or interrupt dispatch. BREAK stops this debugger.
     /// Discard the machine after an error, which may occur mid-instruction.
     pub fn step(&mut self) -> Result<bool, String> {
+        self.gs.end_batch()?;
+        self.step_inner()
+    }
+
+    fn step_inner(&mut self) -> Result<bool, String> {
         self.tick_iop()?;
         let pc = self.pc;
         let stopped = self

@@ -1,7 +1,7 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod hires;
 use hires::Command;
-pub(super) use hires::Display2x;
+pub(super) use hires::{Display2x, Feed};
 
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
@@ -12,7 +12,7 @@ pub(super) const FIELD_TICKS: u32 = 4_920_115;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Graphics {
     #[serde(skip)]
-    pub(super) feed: Option<hires::Feed>,
+    pub(super) feed: Option<Feed>,
     #[serde(skip)]
     sample_offset: (i32, i32),
     #[serde(skip)]
@@ -963,6 +963,9 @@ impl Graphics {
             0x12001000 => {
                 self.csr &= !(data as u32 & 31);
                 if data & 512 != 0 {
+                    if let Some(feed) = &mut self.feed {
+                        feed.stale = true;
+                    }
                     *self = Self {
                         feed: self.feed.take(),
                         sample_offset: self.sample_offset,
@@ -976,6 +979,12 @@ impl Graphics {
                     let h = (((data >> 44) & 2047) + 1) / (((data >> 27) & 3) + 1);
                     if w == 0 || h == 0 || w > 2048 {
                         return Err(format!("invalid display size {w}x{h}"));
+                    }
+                    // Rewriting DISPLAY with the same dimensions leaves the
+                    // completed scanout valid until the next presentation.
+                    if let Some(feed) = &mut self.feed {
+                        feed.stale |=
+                            self.width != w as usize || self.pixels.len() != (w * h) as usize * 3;
                     }
                     self.width = w as usize;
                     self.pixels.resize(self.width * h as usize * 3, 0);
