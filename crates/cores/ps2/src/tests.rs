@@ -1805,6 +1805,75 @@ fn deferred_gs_error_stops_snapshot_and_resize_invalidates_scanout() {
 }
 
 #[test]
+fn gif_batch_preserves_dma_order_and_delay_slot_interrupt() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.phase = 5;
+        m.regs[8] = 0x8000_1000;
+        m.regs[9] = 0x61; // FINISH
+        m.regs[10] = 0x1000_a000;
+        m.regs[13] = 0x70; // Invalid if read after the paired store.
+        let mut code = [0u32; 64];
+        code[1] = 0xad0d_0018; // Replace the register consumed this tick.
+        code[2] = 0xad09_0038; // Change the next NOP to FINISH.
+        code[8] = 0x8d4b_0020; // Read QWC after the ninth transfer.
+        code[62] = 0x1000_0002;
+        code[63] = 0x240c_0001;
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        let mut packet = [0x7fu128 << 64; 64];
+        packet[0] = (0xe << 64) | (1 << 60) | 0x803f;
+        m.mem
+            .write(0x1000, packet.map(u128::to_le_bytes).as_flattened())
+            .unwrap();
+        m.io.write(0x1000_e000, 1).unwrap();
+        m.io.write(0x1000_e010, 4 << 16).unwrap();
+        m.io.write(0x1000_a010, 0x1000).unwrap();
+        m.io.write(0x1000_a020, 64).unwrap();
+        m.io.write(0x1000_a000, 0x101).unwrap();
+        m.cop0.write(12, 0x1041_0801);
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    for _ in 0..2 {
+        assert!(fast.io.graphics_dma_only());
+        assert_eq!(fast.run_slice(32).unwrap(), SliceResult::Yield);
+        for _ in 0..32 {
+            assert!(!reference.step().unwrap());
+        }
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    }
+    assert_ne!(fast.gs.read(0x12001000, 4).unwrap() & 2, 0);
+    assert_eq!(fast.regs[11], 55);
+    assert_eq!(fast.regs[12], 0);
+    assert_eq!(fast.pc(), 0xbfc0_0400);
+    assert_eq!(fast.cop0.read(14), 0x8000_00f8);
+    assert_ne!(fast.cop0.read(13) & (1 << 31), 0);
+}
+
+#[test]
+fn gif_batch_waits_for_unmasked_path3_and_no_competing_dma() {
+    let mut m = idle_pair();
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_a030, 0x1000).unwrap();
+    m.io.write(0x1000_a000, 0x105).unwrap();
+    m.mem.write(0x1000, &0x7000_0000u128.to_le_bytes()).unwrap();
+    m.io.vif_fifo(0x1000_5000, 0x0600_8000).unwrap();
+    assert!(!m.io.graphics_dma_only());
+    m.run_slice(32).unwrap();
+    assert_ne!(m.io.read(0x1000_a000).unwrap() & 0x100, 0);
+    m.io.vif_fifo(0x1000_5000, 0x0600_0000).unwrap();
+    m.io.write(0x1000_9000, 0x101).unwrap();
+    assert!(!m.io.graphics_dma_only());
+    m.io.write(0x1000_9000, 0).unwrap();
+    assert!(m.io.graphics_dma_only());
+    m.run_slice(32).unwrap();
+    assert_eq!(m.io.read(0x1000_a000).unwrap() & 0x100, 0);
+    assert_ne!(m.io.read(0x1000_e010).unwrap() & 4, 0);
+}
+
+#[test]
 fn vif1_batch_reads_before_stores_and_interrupts_in_delay_slot() {
     let setup = || {
         let mut m = idle_pair();
@@ -1833,7 +1902,7 @@ fn vif1_batch_reads_before_stores_and_interrupts_in_delay_slot() {
         m
     };
     let (mut fast, mut reference) = (setup(), setup());
-    assert!(fast.io.vif1_only());
+    assert!(fast.io.graphics_dma_only());
     for budget in [32, 32] {
         assert_eq!(fast.run_slice(budget).unwrap(), SliceResult::Yield);
         for _ in 0..budget {

@@ -305,8 +305,8 @@ impl Machine {
                 span = left.min(POLL_TICKS);
             }
             if span >= 32 {
-                if self.io.vif1_only() {
-                    let limit = self.vif1_limit(span.min(POLL_TICKS));
+                if self.io.graphics_dma_only() {
+                    let limit = self.graphics_dma_limit(span.min(POLL_TICKS));
                     if limit != 0 {
                         let (elapsed, stopped) = self.run_batch::<true>(limit)?;
                         if stopped {

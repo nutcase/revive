@@ -8,7 +8,7 @@ impl Machine {
         self.clock_limit(budget.min(self.io.quiet_ticks()))
     }
 
-    pub(super) fn vif1_limit(&mut self, budget: u32) -> u32 {
+    pub(super) fn graphics_dma_limit(&mut self, budget: u32) -> u32 {
         self.clock_limit(budget.min(self.io.timer_limit()))
     }
 
@@ -48,19 +48,16 @@ impl Machine {
     }
 
     #[inline(never)]
-    pub(super) fn run_batch<const VIF1: bool>(
-        &mut self,
-        limit: u32,
-    ) -> Result<(u32, bool), String> {
+    pub(super) fn run_batch<const DMA: bool>(&mut self, limit: u32) -> Result<(u32, bool), String> {
         let mut cursor = crate::cpu::Cursor::from_machine(self);
         // Publish the current PC even when a fetch or device access fails.
-        let result = self.execute_batch::<VIF1>(limit, &mut cursor);
+        let result = self.execute_batch::<DMA>(limit, &mut cursor);
         cursor.commit(self);
         result
     }
 
     #[inline(always)]
-    fn execute_batch<const VIF1: bool>(
+    fn execute_batch<const DMA: bool>(
         &mut self,
         limit: u32,
         cursor: &mut crate::cpu::Cursor,
@@ -101,9 +98,9 @@ impl Machine {
                 // DMA reads the current RAM contents before the EE can
                 // overwrite them. Completion can interrupt this very
                 // instruction, so retire clocks and check interrupt lines.
-                let done = VIF1
+                let done = DMA
                     && self
-                        .tick_vif1_only()
+                        .tick_graphics_dma()
                         .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 stopped = if done {
                     self.sync_clocks(&mut ticks);
@@ -117,7 +114,7 @@ impl Machine {
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 exit = stopped
                     || ticks == 0
-                    || (!VIF1
+                    || (!DMA
                         && cursor.pc >= 0x8000_0000
                         && cursor.pc == pc.wrapping_sub(4)
                         && !cursor.delay);

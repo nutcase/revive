@@ -479,12 +479,13 @@ impl Io {
             != 0
     }
 
-    // With only forward VIF1 DMA running, each transfer must still precede
-    // the paired EE instruction. No other DMA can change RAM or interrupt.
-    pub(super) fn vif1_only(&self) -> bool {
-        self.vif1.ctrl & (DMA_START | 1) == DMA_START | 1
-            && (self.vif0.ctrl | self.gif_ctrl | self.spr[0].ctrl | self.spr[1].ctrl) & DMA_START
-                == 0
+    // Only one forward graphics channel may run during a batch. EE MMIO
+    // ends the batch before it can change the channel or the PATH3 mask.
+    pub(super) fn graphics_dma_only(&self) -> bool {
+        let vif1 = self.vif1.ctrl & DMA_START != 0;
+        let gif = self.gif_ctrl & DMA_START != 0;
+        (vif1 && !gif && self.vif1.ctrl & 1 != 0 || gif && !vif1 && !self.setup[1].mask_path3)
+            && (self.vif0.ctrl | self.spr[0].ctrl | self.spr[1].ctrl) & DMA_START == 0
             && self.dma_ctrl & 1 != 0
             && self.dma_enable & 0x10000 == 0
             && !self.ipu.active()
@@ -766,13 +767,17 @@ impl Io {
 
 impl Machine {
     // PATH1 output from the preceding tick is always forwarded before
-    // the next VIF1 transfer, including when clocks are batched.
+    // the next VIF1 or GIF transfer, including when clocks are batched.
     #[inline(always)]
-    pub(super) fn tick_vif1_only(&mut self) -> Result<bool, String> {
+    pub(super) fn tick_graphics_dma(&mut self) -> Result<bool, String> {
         if self.io.setup[1].has_path1() {
             self.io.setup[1].forward(&mut self.gs)?;
         }
-        self.tick_vif1()
+        if self.io.vif1.ctrl & DMA_START != 0 {
+            self.tick_vif1()
+        } else {
+            self.tick_gif()
+        }
     }
 
     #[inline(always)]
@@ -857,6 +862,12 @@ impl Machine {
         if io.gif_ctrl & DMA_START == 0 || io.setup[1].mask_path3 {
             return Ok(());
         }
+        self.tick_gif().map(|_| ())
+    }
+
+    #[inline(never)]
+    fn tick_gif(&mut self) -> Result<bool, String> {
+        let io = &mut self.io;
         // Transfer at most one quadword per tick so a guest cannot bypass the budget.
         if io.gif_count > 0 {
             let word = Io::dma_word(&self.mem, io.gif_addr)?;
@@ -866,11 +877,12 @@ impl Machine {
         } else if !io.gif_end {
             io.gif_chain(&self.mem)?;
         }
-        if io.gif_count == 0 && io.gif_end {
+        let done = io.gif_count == 0 && io.gif_end;
+        if done {
             io.gif_ctrl &= !DMA_START;
             io.dma_stat |= D2_DONE;
         }
-        Ok(())
+        Ok(done)
     }
 }
 
