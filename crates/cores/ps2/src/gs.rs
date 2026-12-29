@@ -202,6 +202,45 @@ fn indexed8_offset(u: usize, v: usize, stride: usize) -> usize {
 }
 
 impl GsState {
+    // PSMT8 IMAGE data is packed in both directions. The VRAM side
+    // uses DBW for uploads and SBW for reads. cursor/end count payload
+    // bytes, so a qword can straddle rows or end partway through one.
+    fn transfer_indexed<const UPLOAD: bool>(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        let buffer = if UPLOAD {
+            self.upload >> 32
+        } else {
+            self.upload
+        };
+        let stride = ((buffer >> 16) & 63) as usize * 64;
+        let width = (self.extent & 4095) as usize;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let mut at = self.cursor;
+            let mut count = bytes.len() - pos;
+            if stride > width && width != 0 {
+                let height = (self.extent >> 32 & 4095) as usize;
+                let sent = (width * height)
+                    .checked_sub(self.end - self.cursor)
+                    .ok_or("invalid GS indexed transfer")?;
+                at += (sent / width) * (stride - width);
+                count = count.min(width - sent % width);
+            }
+            let row = self
+                .vram
+                .get_mut(at..at + count)
+                .ok_or("GS indexed transfer outside VRAM")?;
+            let payload = &mut bytes[pos..pos + count];
+            if UPLOAD {
+                row.copy_from_slice(payload);
+            } else {
+                payload.copy_from_slice(row);
+            }
+            pos += count;
+            self.cursor += count;
+        }
+        Ok(())
+    }
+
     fn drawable(&self) -> bool {
         if self.prim & 16 == 0 {
             return true;
@@ -1004,6 +1043,10 @@ impl Graphics {
             return Err("excess GS readback".into());
         }
         let mut word = [0; 16];
+        if (st.upload >> 24) & 63 == 0x13 {
+            st.transfer_indexed::<false>(&mut word[..n])?;
+            return Ok(word);
+        }
         if (st.upload >> 24) & 63 == 1 {
             for byte in &mut word {
                 if st.cursor >= st.end {
@@ -1085,32 +1128,9 @@ impl Graphics {
                     return Ok(());
                 }
                 if format == 0x13 {
-                    // PSMT8 IMAGE data is packed, even when the destination
-                    // is a subrectangle. Keep cursor/end in payload bytes.
-                    let width = (st.extent & 4095) as usize;
-                    let stride = ((st.upload >> 48) & 63) as usize * 64;
-                    if stride > width {
-                        let height = (st.extent >> 32 & 4095) as usize;
-                        let mut sent = (width * height)
-                            .checked_sub(st.end - st.cursor)
-                            .ok_or("invalid GS indexed transfer")?;
-                        let bytes = word.to_le_bytes();
-                        let mut src = &bytes[..n];
-                        while !src.is_empty() {
-                            let row = sent / width;
-                            let count = src.len().min(width - sent % width);
-                            let at = st.cursor + row * (stride - width);
-                            st.vram
-                                .get_mut(at..at + count)
-                                .ok_or("GS indexed transfer outside VRAM")?
-                                .copy_from_slice(&src[..count]);
-                            st.cursor += count;
-                            sent += count;
-                            src = &src[count..];
-                        }
-                        self.remaining -= 1;
-                        return Ok(());
-                    }
+                    st.transfer_indexed::<true>(&mut word.to_le_bytes()[..n])?;
+                    self.remaining -= 1;
+                    return Ok(());
                 }
                 if format == 1 {
                     // PSMCT24 consumes RGB triples across qword boundaries, but
@@ -1346,7 +1366,7 @@ impl Graphics {
                         size * pixels
                     };
                 let span = st.end
-                    + if data == 0 && matches!(buffer >> 24 & 63, 1 | 0x13) && width != 0 {
+                    + if (size == 1 || (data == 0 && buffer >> 24 & 63 == 1)) && width != 0 {
                         size * stride.saturating_sub(width) * height.saturating_sub(1)
                     } else {
                         0
@@ -2352,15 +2372,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gs.state.sample(0, 1), [1, 2, 3, 128]);
+        // Read the second rectangle as packed bytes across qword boundaries.
+        gs.register(0x50, (0x13 << 24) | (2 << 16)).unwrap();
+        gs.register(0x51, 12 | (1 << 16)).unwrap();
+        gs.register(0x53, 1).unwrap();
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.extend(gs.read_image().unwrap());
+        }
+        assert_eq!(&bytes[..36], &(49..=84).collect::<Vec<u8>>());
+        assert_eq!(&bytes[36..], &[0; 12]);
+        assert!(gs.read_image().is_err());
     }
 
     #[test]
-    fn indexed_upload_checks_last_strided_row_before_writing() {
+    fn indexed_transfer_checks_last_strided_row_in_both_directions() {
         let mut gs = Graphics::new();
         gs.register(0x50, (0x13 << 56) | (2 << 48) | (0x3fff << 32))
             .unwrap();
         gs.register(0x52, (3 << 32) | 16).unwrap();
         assert!(gs.register(0x53, 0).is_err());
+        gs.register(0x50, (0x13 << 24) | (2 << 16) | 0x3fff)
+            .unwrap();
+        assert!(gs.register(0x53, 1).is_err());
         assert!(gs.state.vram.is_empty());
     }
 
