@@ -45,10 +45,11 @@ impl Machine {
                 .instruction(&mut ticks)
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
             // The IOP can arm SIF DMA for its next tick. Return to the
-            // scheduler on kernel entry too, so idle loops are detected.
+            // scheduler after a kernel self-branch so it can batch idle
+            // time as soon as the delay slot has retired.
             if stopped
                 || ticks == 0
-                || self.pc >= 0x8000_0000
+                || (self.pc >= 0x8000_0000 && self.pc == pc.wrapping_sub(4) && !self.delay)
                 || (self.phase == 0 && self.io.links.iter().any(crate::sif::Link::active))
             {
                 self.sync_clocks(&mut ticks);

@@ -57,6 +57,25 @@ impl Vu0 {
             8..=11 | 0x21 | 0x23 | 0x29 => vaddq_f32(acc, vmulq_f32(a, b)),
             12..=15 | 0x25 | 0x27 | 0x2d => vsubq_f32(acc, vmulq_f32(a, b)),
             0x18..=0x1c | 0x1e | 0x2a => vmulq_f32(a, b),
+            0x2e => {
+                // VOPMULA and VOPMSUB rotate xyz in opposite directions.
+                let rotate = |v, idx| {
+                    vreinterpretq_f32_u8(vqtbl1q_u8(
+                        vreinterpretq_u8_f32(v),
+                        vreinterpretq_u8_u32(lanes(idx)),
+                    ))
+                };
+                let product = vmulq_f32(
+                    rotate(a, 0x0f0e0d0c_03020100_0b0a0908_07060504),
+                    rotate(b, 0x0f0e0d0c_07060504_03020100_0b0a0908),
+                );
+                let value = if op & 63 == 0x2e {
+                    vsubq_f32(acc, product)
+                } else {
+                    product
+                };
+                return masked(finite(vreinterpretq_u32_f32(value)), op & !(1 << 21), old);
+            }
             _ => unreachable!(),
         };
         masked(finite(vreinterpretq_u32_f32(result)), op, old)
@@ -115,8 +134,8 @@ fn vector_arithmetic_matches_scalar_registers_and_flags() {
         0x4020_0000_3f7f_fffe_c060_0000_3e00_0000,
     ];
     for (n, &bits) in inputs.iter().enumerate() {
-        for function in 0..=0x2d {
-            if !matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2d) {
+        for function in 0..=0x2e {
+            if !matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e) {
                 continue;
             }
             for mask in 0..16 {

@@ -132,7 +132,7 @@ impl Vu0 {
             target_feature = "neon",
             target_endian = "little"
         ))]
-        if SIMD && matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2d) {
+        if SIMD && matches!(function, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e) {
             // SAFETY: This path is compiled only for targets with NEON enabled.
             let value = unsafe { self.arithmetic(function, op, fs, ft, result) };
             self.commit_result(op, function, to_acc, dest, value);

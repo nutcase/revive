@@ -861,6 +861,44 @@ fn running_batch_matches_single_steps_on_clock_reads_writes_and_break() {
 }
 
 #[test]
+fn kernel_batch_observes_ram_aliases_and_stops_at_idle_loop() {
+    let setup = || {
+        let mut m = idle_pair();
+        // Access the last aligned doubleword through both kernel aliases.
+        m.regs[8] = 0x8200_0000;
+        m.regs[9] = 0xa200_0000;
+        m.regs[10] = 0x8877_6655_4433_2211;
+        let code = [
+            0xfd0a_fff8u32, // sd t2,-8(t0)
+            0x912b_ffff,    // lbu t3,-1(t1)
+            0xa12a_ffff,    // sb t2,-1(t1)
+            0x950c_fffe,    // lhu t4,-2(t0)
+            0xa50a_fffe,    // sh t2,-2(t0)
+            0x9d2d_fffc,    // lwu t5,-4(t1)
+            0xad2a_fffc,    // sw t2,-4(t1)
+            0xdd0e_fff8,    // ld t6,-8(t0)
+            0x1000_ffff,    // branch to self
+            0,
+        ];
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    assert_eq!(fast.run_quiet(64).unwrap(), (10, false));
+    assert_eq!(
+        &fast.regs[11..15],
+        &[0x88, 0x1177, 0x2211_6655, 0x4433_2211_4433_2211]
+    );
+    assert_eq!(fast.run_slice(200).unwrap(), SliceResult::Yield);
+    for _ in 0..210 {
+        assert!(!reference.step().unwrap());
+    }
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
 fn running_batch_stops_before_dma_replaces_the_next_instruction() {
     let mut m = rom(&[]);
     m.pc = 0;

@@ -148,6 +148,13 @@ impl Machine {
             return Err(format!("unaligned {N}-byte load at {addr:#010x}"));
         }
         let p = self.cop0.translate(addr, false)?;
+        // Translation preserves the low page bits, so an aligned access
+        // starting in main RAM fits in one complete N-byte chunk.
+        if (p as usize) < crate::RAM_BYTES {
+            let mut bytes = [0; 8];
+            bytes[..N].copy_from_slice(&self.mem.ram.as_chunks::<N>().0[p as usize / N]);
+            return Ok(u64::from_le_bytes(bytes));
+        }
         if matches!(p >> 16, 0x1000 | 0x1200) {
             self.sync_clocks(ticks);
         }
@@ -165,28 +172,38 @@ impl Machine {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn store(&mut self, addr: u32, value: u64, size: usize, ticks: &mut u32) -> Result<(), String> {
-        if !(addr as usize).is_multiple_of(size) {
-            return Err(format!("unaligned {size}-byte store at {addr:#010x}"));
+    fn store<const N: usize>(
+        &mut self,
+        addr: u32,
+        value: u64,
+        ticks: &mut u32,
+    ) -> Result<(), String> {
+        if !(addr as usize).is_multiple_of(N) {
+            return Err(format!("unaligned {N}-byte store at {addr:#010x}"));
         }
         let p = self.cop0.translate(addr, true)?;
+        if (p as usize) < crate::RAM_BYTES {
+            self.mem.ram.as_chunks_mut::<N>().0[p as usize / N]
+                .copy_from_slice(&value.to_le_bytes()[..N]);
+            return Ok(());
+        }
         if matches!(p >> 16, 0x1000 | 0x1200) {
             self.sync_clocks(ticks);
         }
-        if matches!(size, 4 | 8) && p >> 16 == 0x1200 {
-            return self.gs.write(p, value, size);
+        if matches!(N, 4 | 8) && p >> 16 == 0x1200 {
+            return self.gs.write(p, value, N);
         }
-        if p == 0x10003000 && size == 4 && value == 1 {
+        if p == 0x10003000 && N == 4 && value == 1 {
             self.gs.reset_fifo();
             return Ok(());
         }
-        if (size == 8 && (0x10002000..=0x10002038).contains(&p))
-            || (size == 4 && p >> 16 == 0x1000)
-            || (size == 1 && p == 0x1000_f180)
+        if (N == 8 && (0x10002000..=0x10002038).contains(&p))
+            || (N == 4 && p >> 16 == 0x1000)
+            || (N == 1 && p == 0x1000_f180)
         {
             return self.io.write(p, value as u32);
         }
-        self.mem.write(p, &value.to_le_bytes()[..size])
+        self.mem.write(p, &value.to_le_bytes()[..N])
     }
 
     fn special(
@@ -559,7 +576,7 @@ impl Machine {
                 return Ok(false);
             }
             0x39 => {
-                self.store(addr, self.fpu[rt] as u64, 4, ticks)?;
+                self.store::<4>(addr, self.fpu[rt] as u64, ticks)?;
                 return Ok(false);
             }
             0x1a | 0x1b => {
@@ -677,13 +694,12 @@ impl Machine {
             0x27 => self.load::<4>(addr, ticks)?,
             0x37 => self.load::<8>(addr, ticks)?,
             0x28 | 0x29 | 0x2b | 0x3f => {
-                let size = match kind {
-                    0x28 => 1,
-                    0x29 => 2,
-                    0x2b => 4,
-                    _ => 8,
-                };
-                self.store(addr, b, size, ticks)?;
+                match kind {
+                    0x28 => self.store::<1>(addr, b, ticks)?,
+                    0x29 => self.store::<2>(addr, b, ticks)?,
+                    0x2b => self.store::<4>(addr, b, ticks)?,
+                    _ => self.store::<8>(addr, b, ticks)?,
+                }
                 return Ok(false);
             }
             0x2f | 0x33 => return Ok(false), // CACHE/PREF: no separate caches

@@ -264,12 +264,16 @@ impl GsState {
         let vram = &mut self.vram;
         let mut dst = vram.as_chunks::<4>().0[at];
         let tex = if MODE != RGBA_OVER {
-            let offset = if MODE == INDEXED_OVER {
-                indexed8_offset(raster.coord(u, 0), raster.coord(v, 1), raster.stride)
-            } else {
+            let offset = if MODE == INDEXED_ADD {
                 let u = u as usize & ((1 << (raster.tex >> 26 & 15)) - 1);
                 let v = v as usize & ((1 << (raster.tex >> 30 & 15)) - 1);
                 v * raster.stride + u
+            } else {
+                indexed8_offset(
+                    raster.texture_coord::<MODE>(u, 0),
+                    raster.texture_coord::<MODE>(v, 1),
+                    raster.stride,
+                )
             };
             let index = vram.get(raster.base + offset).copied().unwrap_or(0);
             let addr =
@@ -432,12 +436,22 @@ impl Raster {
     }
     #[inline(always)]
     fn coord(&self, value: i32, axis: u32) -> usize {
+        self.texture_coord::<GENERAL>(value, axis)
+    }
+
+    #[inline(always)]
+    fn texture_coord<const MODE: u8>(&self, value: i32, axis: u32) -> usize {
         let tex = self.tex;
         let clamp = self.clamp;
         let size = 1 << ((tex >> (26 + axis * 4)) & 15);
         let min = (clamp >> (4 + axis * 20) & 1023) as i32;
         let max = (clamp >> (14 + axis * 20) & 1023) as i32;
-        match clamp >> (axis * 2) & 3 {
+        let mode = match MODE {
+            INDEXED_CLAMP => 2,
+            INDEXED_REPEAT => 3,
+            _ => clamp >> (axis * 2) & 3,
+        };
+        match mode {
             0 => (value & (size - 1)) as usize,
             1 => value.clamp(0, size - 1) as usize,
             2 => value.max(min).min(max) as usize,
@@ -696,6 +710,8 @@ const GENERAL: u8 = 0;
 const INDEXED_ADD: u8 = 1;
 const RGBA_OVER: u8 = 2;
 const INDEXED_OVER: u8 = 3;
+const INDEXED_CLAMP: u8 = 4;
+const INDEXED_REPEAT: u8 = 5;
 
 struct Triangle {
     a: Vertex,
@@ -1372,7 +1388,13 @@ impl Graphics {
         {
             let format = raster.tex >> 20 & 63;
             if format == 0x13 && raster.layout & 0x8000 != 0 && raster.blend != 0x48 {
-                return self.rasterize::<INDEXED_OVER>(tri, &raster);
+                // Specialize the common region modes once per triangle.
+                // Mixed U/V addressing still uses the per-axis decoder.
+                return match raster.clamp & 15 {
+                    10 => self.rasterize::<INDEXED_CLAMP>(tri, &raster),
+                    15 => self.rasterize::<INDEXED_REPEAT>(tri, &raster),
+                    _ => self.rasterize::<INDEXED_OVER>(tri, &raster),
+                };
             }
             if format == 0x13
                 && raster.layout & 0x8000 == 0
@@ -1748,7 +1770,14 @@ mod tests {
 
     #[test]
     fn blended_triangles_match_general_shader_and_depth() {
-        for mode in [INDEXED_ADD, RGBA_OVER, INDEXED_OVER] {
+        for mode in [
+            INDEXED_ADD,
+            RGBA_OVER,
+            INDEXED_OVER,
+            INDEXED_CLAMP,
+            INDEXED_REPEAT,
+        ] {
+            let tiled = matches!(mode, INDEXED_OVER | INDEXED_CLAMP | INDEXED_REPEAT);
             let indexed = mode != RGBA_OVER;
             let make = || {
                 let mut gs = Graphics::new();
@@ -1759,17 +1788,21 @@ mod tests {
                 st.tex0 = (3 << 26) | (3 << 30) | (1 << 34);
                 if indexed {
                     st.tex0 |= (0x13 << 20) | (1 << 37);
-                    if mode == INDEXED_OVER {
+                    if tiled {
                         st.tex0 |= 2 << 14;
                         st.pitches.insert(0, 0x8000);
-                        st.clamp[0] = 15 | (127 << 4) | (63 << 24);
+                        st.clamp[0] = match mode {
+                            INDEXED_CLAMP => 10 | (1 << 4) | (6 << 14) | (2 << 24) | (7 << 34),
+                            INDEXED_REPEAT => 15 | (7 << 4) | (8 << 14) | (3 << 24) | (4 << 34),
+                            _ => 14 | (7 << 14) | (63 << 24),
+                        };
                     } else {
                         st.blend[0] = 0x48;
                     }
                 } else {
                     st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                 }
-                st.depth.test[0] = (7 << 16) | if mode == INDEXED_OVER { 0x1001 } else { 0xd };
+                st.depth.test[0] = (7 << 16) | if tiled { 0x1001 } else { 0xd };
                 st.vram = (0..16384).map(|i| (i * 37 + i / 4) as u8).collect();
                 gs
             };

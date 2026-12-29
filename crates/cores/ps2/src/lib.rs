@@ -209,14 +209,16 @@ impl Machine {
         let steps = budget.min(gs::FIELD_TICKS - self.gs.field_ticks);
         let mut left = steps;
         while left > 0 {
-            if left >= 32 && self.pc & 0xc000_0000 == 0x8000_0000 {
-                let skipped = self.skip_idle(left)?;
-                if skipped != 0 {
-                    left -= skipped;
-                    continue;
+            if left >= 32 {
+                if self.pc & 0xc000_0000 == 0x8000_0000 {
+                    let skipped = self.skip_idle(left)?;
+                    if skipped != 0 {
+                        left -= skipped;
+                        continue;
+                    }
                 }
-            }
-            if left >= 32 && self.pc < 0x8000_0000 {
+                // Kernel code can share clock updates with user code. MMIO
+                // and COP0 instructions still synchronize before access.
                 let limit = self.quiet_limit(left);
                 if limit != 0 {
                     let (elapsed, stopped) = self.run_quiet(limit)?;
@@ -233,10 +235,6 @@ impl Machine {
                 left -= 1;
                 if self.step()? {
                     return Ok(SliceResult::Break);
-                }
-                // Probe the kernel idle loop on either instruction boundary.
-                if self.pc >= 0x8000_0000 {
-                    break;
                 }
             }
         }
