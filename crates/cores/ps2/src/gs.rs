@@ -13,6 +13,7 @@ pub(super) use hires::{Display2x, Feed};
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
 const FGE: u64 = 1 << 5;
+const SUBTRACT_SOURCE: u64 = 0x42; // (0 - Cs) * As / 128 + Cd
 pub(super) const BLANK_END: u32 = 22 * 18743;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
@@ -82,6 +83,7 @@ pub(super) struct GsState {
     tex0: u64,
     alpha: u8,
     uv: (i32, i32),
+    // First sprite corner, either fixed UV or the raw ST float bits.
     uv0: (i32, i32),
     upload: u64,
     extent: u64,
@@ -487,7 +489,7 @@ impl Raster {
         let blend = self.blend;
         if self.prim & FGE == 0
             && color[..3] == [128; 3]
-            && (self.prim & 0x40 == 0 || (alpha == 128 && blend != 0x48))
+            && (self.prim & 0x40 == 0 || (alpha == 128 && !matches!(blend, 0x48 | SUBTRACT_SOURCE)))
         {
             dst.copy_from_slice(&tex[..3]);
             return Some(out_alpha as u8);
@@ -507,6 +509,8 @@ impl Raster {
             let old = dst[c] as i32;
             dst[c] = if self.prim & 0x40 == 0 {
                 src as u8
+            } else if blend == SUBTRACT_SOURCE {
+                (old + ((-src * alpha) >> 7)).max(0) as u8
             } else if blend == 0x48 {
                 (old + ((src * alpha) >> 7)).min(255) as u8
             } else {
@@ -555,7 +559,7 @@ impl Raster {
             || (self.test & (1 << 16) != 0
                 && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
             || mask & 0xffffff != 0
-            || (self.prim & 0x40 != 0 && self.blend == 0x48)
+            || (self.prim & 0x40 != 0 && matches!(self.blend, 0x48 | SUBTRACT_SOURCE))
         {
             return false;
         }
@@ -1241,7 +1245,12 @@ impl Graphics {
                 let reg = (self.state.registers >> (self.state.index * 4)) as u8 & 15;
                 match reg {
                     0 => self.prim(word as u64 & 0x7ff)?,
-                    1 => self.register(1, u32::from_le_bytes(packed_rgba(word)) as u64)?,
+                    // PACKED RGBA keeps the Q supplied by ST.
+                    1 => {
+                        let [r, g, b, a] = packed_rgba(word);
+                        self.color = [r, g, b];
+                        self.state.alpha = a;
+                    }
                     2 => self.stq = packed_stq(word),
                     6..=9 => self.register(reg, word as u64)?,
                     10 => self.state.fog = (word >> 100) as u8,
@@ -1277,6 +1286,7 @@ impl Graphics {
             1 => {
                 self.color = [data as u8, (data >> 8) as u8, (data >> 16) as u8];
                 self.state.alpha = (data >> 24) as u8;
+                self.stq[2] = (data >> 32) as u32;
             }
             2 => {
                 self.stq[0] = data as u32;
@@ -1301,7 +1311,11 @@ impl Graphics {
                         self.rectangle(x0, y0, x, y, (data >> 32) as u32);
                     }
                 } else {
-                    self.state.uv0 = self.state.uv;
+                    self.state.uv0 = if self.state.prim & 0x110 == 0x10 {
+                        (self.stq[0] as i32, self.stq[1] as i32)
+                    } else {
+                        self.state.uv
+                    };
                     self.first = Some((x, y));
                 }
             }
@@ -1552,7 +1566,10 @@ impl Graphics {
             && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0)
         {
             let format = raster.tex >> 20 & 63;
-            if format == 0x13 && raster.layout & 0x8000 != 0 && raster.blend != 0x48 {
+            if format == 0x13
+                && raster.layout & 0x8000 != 0
+                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
+            {
                 // Specialize the common region modes once per triangle.
                 // Mixed U/V addressing still uses the per-axis decoder.
                 return match raster.clamp & 15 {
@@ -1571,7 +1588,7 @@ impl Graphics {
             if format == 0
                 && raster.clamp & 15 == 10
                 && raster.tex & (1 << 34) != 0
-                && raster.blend != 0x48
+                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
                 && last == [128; 4]
                 && flat
             {
@@ -1734,12 +1751,28 @@ impl Graphics {
         }
     }
 
+    // A sprite uses the second vertex's Q for both corners. Wait for
+    // the drawing kick to project ST into 12.4 texel coordinates.
+    fn sprite_uv(&self) -> [(i32, i32); 2] {
+        let first = self.state.uv0;
+        if self.state.prim & 0x110 != 0x10 {
+            return [first, self.state.uv];
+        }
+        let [s, t, q] = self.stq;
+        let q = f32::from_bits(q);
+        let tex = self.state.texture();
+        let coord = |v: u32, shift: u32| {
+            let size = 1u32 << ((tex >> shift) & 15);
+            (f32::from_bits(v) / q * size as f32 * 16.0) as i32
+        };
+        [(first.0 as u32, first.1 as u32), (s, t)].map(|(s, t)| (coord(s, 26), coord(t, 30)))
+    }
+
     fn rectangle(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, z: u32) {
-        // FST uses fixed LOD K (signed 7.4). We sample the base level
-        // even for mipmapped modes, honoring their within-level filter.
+        // Approximate LOD with K (signed 7.4) at the base mip level.
         let tex1 = self.state.filter[(self.state.prim >> 9 & 1) as usize];
         let k = (tex1 << 20) as i64 >> 52;
-        let linear = self.state.prim & 0x110 == 0x110
+        let linear = self.state.prim & 0x10 != 0
             && if k > 0 {
                 matches!(tex1 >> 6 & 7, 1 | 4 | 5)
             } else {
@@ -1779,10 +1812,11 @@ impl Graphics {
         } else {
             self.sample_offset
         };
+        let [uv0, uv1] = self.sprite_uv();
         let unit_u = raster.prim & FGE == 0
             && self.color == [128; 3]
             && self.state.alpha == 128
-            && self.state.uv.0 - self.state.uv0.0 == x1 - x0;
+            && i64::from(uv1.0) - i64::from(uv0.0) == i64::from(x1 - x0);
         for y in y0_px..y1_px {
             let row = y as usize * self.width;
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;
@@ -1864,10 +1898,13 @@ impl Graphics {
             let interp = |p: i32, a: i32, b: i32, u: i32, v: i32, d: i32| {
                 // Keep the four fractional bits until sampling. The center
                 // of texel n lies at n + 0.5 in GS texture coordinates.
-                u + (p * 16 + d - a) * (v - u) / (b - a) - if linear { 8 } else { 0 }
+                // ST/Q can be far outside the texture, including negative UVs.
+                let delta = i64::from(v) - i64::from(u);
+                let step = i64::from(p * 16 + d - a) * delta / i64::from(b - a);
+                (i64::from(u) + step - if linear { 8 } else { 0 }) as i32
             };
-            let v = interp(y, y0, y1, st.uv0.1, st.uv.1, dy);
-            let (u0, u1) = (st.uv0.0, st.uv.0);
+            let v = interp(y, y0, y1, uv0.1, uv1.1, dy);
+            let (u0, u1) = (uv0.0, uv1.0);
             let u_at = |x| interp(x, x0, x1, u0, u1, dx);
             if unit_u {
                 let u = u_at(x0_px);
@@ -2074,6 +2111,59 @@ mod tests {
             assert_eq!(fast.state.vram, reference.state.vram);
             assert_eq!(fast.state.depth.data, reference.state.depth.data);
         }
+    }
+
+    #[test]
+    fn stq_sprite_uses_both_corners_and_subtracts_only_the_lit_texels() {
+        let mut gs = Graphics::new();
+        gs.state.vram = vec![0; 512];
+        gs.state.vram[0..4].copy_from_slice(&[1, 1, 0, 1]);
+        gs.state.vram[256..260].copy_from_slice(&[0, 0, 0, 128]);
+        gs.state.vram[260..264].copy_from_slice(&[32, 60, 95, 64]);
+        gs.pixels[..6].fill(40);
+        gs.register(
+            6,
+            (1 << 37) | (1 << 34) | (2 << 26) | (0x13 << 20) | (1 << 14),
+        )
+        .unwrap();
+        gs.register(0x42, 0x42).unwrap();
+        gs.register(3, 0).unwrap(); // stale UV selects texel zero
+        gs.prim(0x56).unwrap();
+        // The second ST supplies Q=2 for both corners, even across packed RGBA.
+        gs.push((0x512 << 64) | (3 << 60) | 2).unwrap();
+        for (s, q, x) in [(1.0_f32, 1.0_f32, 0u128), (2.0, 2.0, 32)] {
+            gs.push((u128::from(q.to_bits()) << 64) | u128::from(s.to_bits()))
+                .unwrap();
+            gs.push((128 << 96) | (128 << 64) | (128 << 32) | 128)
+                .unwrap();
+            gs.push(x | ((x / 2) << 32)).unwrap();
+        }
+        gs.finish().unwrap();
+        assert_eq!(&gs.pixels[..6], &[40, 40, 40, 24, 10, 0]);
+        assert_eq!(gs.state.uv, (0, 0));
+    }
+
+    #[test]
+    fn reglist_sprite_projects_st_and_filters_the_palette() {
+        let mut gs = Graphics::new();
+        gs.state.vram = vec![0; 512];
+        gs.state.vram[1] = 1;
+        gs.state.vram[260..264].fill(128);
+        gs.register(
+            6,
+            (1 << 37) | (1 << 34) | (1 << 26) | (0x13 << 20) | (1 << 14),
+        )
+        .unwrap();
+        gs.register(8, 5).unwrap();
+        gs.register(0x14, 32).unwrap();
+        gs.prim(0x16).unwrap();
+        gs.register(1, (u64::from(2f32.to_bits()) << 32) | 0x80808080)
+            .unwrap();
+        gs.register(2, u64::from(1f32.to_bits())).unwrap();
+        gs.register(5, 0).unwrap();
+        gs.register(2, u64::from(2f32.to_bits())).unwrap();
+        gs.register(5, (16 << 16) | 16).unwrap();
+        assert_eq!(&gs.pixels[..3], &[64; 3]);
     }
 
     #[test]

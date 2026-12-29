@@ -16,7 +16,8 @@ const STATE_V4: &[u8; 8] = b"RVPS2ST4";
 const STATE_V5: &[u8; 8] = b"RVPS2ST5";
 const STATE_V6: &[u8; 8] = b"RVPS2ST6";
 const STATE_V7: &[u8; 8] = b"RVPS2ST7";
-const STATE: &[u8; 8] = b"RVPS2ST8";
+const STATE_V8: &[u8; 8] = b"RVPS2ST8";
+const STATE: &[u8; 8] = b"RVPS2ST9";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -115,6 +116,7 @@ impl Machine {
                         .unwrap_or_default(),
                     self.gs.state.filter,
                     (self.gs.state.fog_color, self.gs.state.fog, fog_vertices),
+                    self.iop.as_ref().map(|i| &i.sound.voices.effects),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -123,8 +125,10 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.end_batch()?;
-        let has_targets =
-            data.starts_with(STATE) || data.starts_with(STATE_V7) || data.starts_with(STATE_V6);
+        let has_targets = data.starts_with(STATE)
+            || data.starts_with(STATE_V8)
+            || data.starts_with(STATE_V7)
+            || data.starts_with(STATE_V6);
         let has_voices = has_targets || data.starts_with(STATE_V5);
         if data.len() < 40
             || !(has_voices
@@ -156,6 +160,7 @@ impl Machine {
             let mut filter = [0; 2];
             let mut fog = ([0u8; 3], 0u8, [0u8; 2]);
             let mut voices = None;
+            let mut effects = None;
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
                     let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
@@ -173,6 +178,13 @@ impl Machine {
                     )
                 } else if has_targets {
                     let (body, ext, audio, targets) = if data.starts_with(STATE) {
+                        let (body, ext, audio, targets, tex1, gs_fog, dsp) =
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        effects = dsp;
+                        filter = tex1;
+                        fog = gs_fog;
+                        (body, ext, audio, targets)
+                    } else if data.starts_with(STATE_V8) {
                         let (body, ext, audio, targets, tex1, gs_fog) =
                             codec.deserialize(&raw).map_err(|e| e.to_string())?;
                         filter = tex1;
@@ -216,6 +228,13 @@ impl Machine {
                     (Some(iop), Some(state)) => iop.sound.voices = state,
                     (None, None) => (),
                     _ => return Err("Invalid SPU2 voices".into()),
+                }
+            }
+            if data.starts_with(STATE) {
+                match (&mut machine.iop, effects) {
+                    (Some(iop), Some(state)) => iop.sound.voices.effects = state,
+                    (None, None) => (),
+                    _ => return Err("Invalid SPU2 effect state".into()),
                 }
             }
             machine.fpu_acc = acc;

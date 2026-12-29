@@ -1,6 +1,37 @@
 //! SPU2 sample playback. Each core has 24 voices sharing the same sound RAM.
 //! Addresses are 20-bit halfword indices. Pitch uses 12 fractional bits.
-use super::Spu;
+use super::{Spu, reverb::Reverb};
+
+// Four-point Gaussian interpolation, indexed by the upper eight pitch
+// fraction bits. Reconstruct the symmetric PSX-SPX curve from 16-step
+// knots at compile time (within one Q15 unit of the tabulated weights).
+const fn coefficients() -> [[i32; 4]; 256] {
+    const KNOTS: [i32; 35] = [
+        -1, -1, 0, 3, 15, 39, 84, 156, 266, 424, 643, 935, 1312, 1789, 2374, 3079, 3910, 4871,
+        5959, 7170, 8489, 9901, 11382, 12905, 14439, 15948, 17396, 18746, 19959, 21004, 21848,
+        22467, 22842, 22963, 22826,
+    ];
+    let mut curve = [0; 512];
+    let mut i = 0;
+    while i < 512 {
+        let k = i / 16;
+        let (a, b, c, d) = (KNOTS[k], KNOTS[k + 1], KNOTS[k + 2], KNOTS[k + 3]);
+        let t = (i % 16) as i32;
+        let cubic = 3 * (b - c) + d - a;
+        let quadratic = 2 * a - 5 * b + 4 * c - d;
+        let delta = t * ((c - a) * 256 + t * (quadratic * 16 + t * cubic));
+        curve[i] = b + ((delta + 4096) >> 13);
+        i += 1;
+    }
+    let mut table = [[0; 4]; 256];
+    i = 0;
+    while i < 256 {
+        table[i] = [curve[255 - i], curve[511 - i], curve[256 + i], curve[i]];
+        i += 1;
+    }
+    table
+}
+static GAUSS: [[i32; 4]; 256] = coefficients();
 
 const BLOCK: u32 = 28 << 12;
 const ADDRESS: u32 = 0xffff8;
@@ -74,6 +105,22 @@ impl Voice {
         level as u16
     }
 
+    fn interpolate(&self, history: [i16; 2]) -> i32 {
+        let pos = (self.position >> 12) as usize;
+        let weights = GAUSS[(self.position >> 4 & 255) as usize];
+        let s = &self.samples;
+        let taps = match pos {
+            0 => [history[0], history[1], s[0], s[1]],
+            1 => [history[1], s[0], s[1], s[2]],
+            _ => [s[pos - 2], s[pos - 1], s[pos], s[pos + 1]],
+        };
+        taps.into_iter()
+            .zip(weights)
+            .map(|(x, w)| i32::from(x) * w)
+            .sum::<i32>()
+            >> 15
+    }
+
     fn decode(&mut self, block: &[u8]) {
         const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
         let (a, b) = FILTERS
@@ -100,7 +147,15 @@ impl Voice {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Effects {
+    history: [[[i16; 2]; 24]; 2],
+    pub(super) reverb: [Reverb; 2],
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Voices {
+    #[serde(skip)]
+    pub(crate) effects: Effects,
     units: [[Voice; 24]; 2],
     active: [u32; 2],
 }
@@ -150,6 +205,7 @@ impl Voices {
             }
             let addr = base + 0x1c0 + 12 * n;
             let start = address(spu, addr);
+            self.effects.history[core][n] = [0; 2];
             *voice = Voice {
                 phase: Phase::Attack,
                 address: start,
@@ -164,15 +220,13 @@ impl Voices {
     }
 
     pub(super) fn mix(&mut self, spu: &mut Spu, volumes: &[u16; 8]) -> [i32; 2] {
-        if self.active == [0; 2] {
-            return [0; 2];
-        }
         let mut sum = [0i32; 2];
         for core in 0..2 {
             let base = core * 0x400;
             let mix = spu.get(base + 0x198);
             let mut pending = self.active[core];
             let mut dry = [0i32; 2];
+            let mut wet = [0i32; 2];
             while pending != 0 {
                 let n = pending.trailing_zeros() as usize;
                 pending &= pending - 1;
@@ -196,6 +250,7 @@ impl Voices {
                 }
                 if v.phase != Phase::Off && !v.decoded {
                     let at = v.address as usize * 2;
+                    self.effects.history[core][n] = [v.samples[26], v.samples[27]];
                     v.decode(spu.ram.get(at..at + 16).unwrap_or(&[0; 16]));
                     if v.flags & 4 != 0 {
                         store_address(spu, addr + 4, v.address);
@@ -209,26 +264,41 @@ impl Voices {
                     self.active[core] &= !(1 << n);
                     continue;
                 }
-                let pos = (v.position >> 12) as usize;
-                let prev = i32::from(v.samples[pos]);
-                let sample = prev
-                    + (((i32::from(v.samples[pos + 1]) - prev) * (v.position & 4095) as i32) >> 12);
+                let sample = v.interpolate(self.effects.history[core][n]);
                 let sample = (sample * i32::from(level)) >> 15;
                 v.position += u32::from(spu.get(reg + 4).min(0x4000));
                 if v.position >= BLOCK {
                     v.decoded = false;
                 }
                 for (ch, dst) in dry.iter_mut().enumerate() {
+                    let value = (sample * volume(spu.get(reg + ch * 2))) >> 15;
                     if spu.get(bank + 0x188 + ch * 8) & bit != 0 && mix & (0x800 >> ch) != 0 {
-                        *dst += (sample * volume(spu.get(reg + ch * 2))) >> 15;
+                        *dst += value;
+                    }
+                    if spu.get(bank + 0x18c + ch * 8) & bit != 0 && mix & (0x200 >> ch) != 0 {
+                        wet[ch] += value;
                     }
                 }
             }
-            for ch in 0..2 {
-                // Core 0 is the external input to core 1.
-                if core == 1 && mix & (8 >> ch) != 0 {
-                    dry[ch] += (sum[ch] * i32::from(volumes[ch + 4] as i16)) >> 15;
+            if core == 1 {
+                for ch in 0..2 {
+                    let external = (sum[ch] * i32::from(volumes[ch + 4] as i16)) >> 15;
+                    if mix & (8 >> ch) != 0 {
+                        dry[ch] += external;
+                    }
+                    if mix & (2 >> ch) != 0 {
+                        wet[ch] += external;
+                    }
                 }
+            }
+            let effect = self.effects.reverb[core].mix(spu, core, wet);
+            for ch in 0..2 {
+                let gain = if core == 0 {
+                    spu.get(0x764 + ch * 2)
+                } else {
+                    volumes[2 + ch]
+                };
+                dry[ch] += (effect[ch] * i32::from(gain as i16)) >> 15;
                 let master = if core == 0 {
                     spu.get(0x760 + ch * 2)
                 } else {
@@ -244,6 +314,27 @@ impl Voices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaussian_taps_use_the_previous_block_and_keep_constant_gain() {
+        let mut v = Voice::default();
+        v.samples.fill(0x4000);
+        for (i, weights) in GAUSS.iter().enumerate() {
+            let mut mirrored = GAUSS[255 - i];
+            mirrored.reverse();
+            assert_eq!(*weights, mirrored);
+            v.position = (i as u32) << 4;
+            assert!((16317..=16322).contains(&v.interpolate([0x4000; 2])));
+        }
+        v.samples.fill(0);
+        v.position = 0;
+        // At the start of a block the peak weight is on the second-last
+        // sample of the previous block, moving to its last one at phase 1.
+        assert_eq!(v.interpolate([0, 16384]), 22963 >> 1);
+        v.position = 1 << 12;
+        v.samples[0] = 16384;
+        assert_eq!(v.interpolate([0; 2]), 22963 >> 1);
+    }
 
     #[test]
     fn signed_nibbles_predictor_history_and_saturation() {

@@ -438,15 +438,26 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         .read_to_end(&mut raw)
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
-    let v7 = raw.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
+    // No IOP in this fixture, so the v9 DSP suffix is None.
+    let v8 = raw.strip_suffix(&[0][..]).unwrap();
+    let v7 = v8.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
     let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
-    for (version, body, expected) in [(b"RVPS2ST7", v7, filters), (b"RVPS2ST6", v6, [0; 2])] {
+    for (version, body, expected) in [
+        (b"RVPS2ST8", v8, filters),
+        (b"RVPS2ST7", v7, filters),
+        (b"RVPS2ST6", v6, [0; 2]),
+    ] {
         let mut header = saved[..40].to_vec();
         header[..8].copy_from_slice(version);
         let mut stream = flate2::write::ZlibEncoder::new(header, flate2::Compression::fast());
         stream.write_all(body).unwrap();
         m.load_state(&stream.finish().unwrap()).unwrap();
         assert_eq!(m.gs.state.filter, expected);
+        if version == b"RVPS2ST8" {
+            assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
+            assert_eq!(m.gs.state.fog, 77);
+            continue;
+        }
         assert_eq!(m.gs.state.fog_color, [0; 3]);
         assert_eq!(m.gs.state.fog, 0);
         assert!(m.gs.strip.iter().all(|v| v.fog == 0));
@@ -1410,6 +1421,74 @@ fn vector_division_saturates_without_propagating_nan() {
     assert_eq!(vu0::divide(0., 0.), f32::MAX.to_bits());
     assert_eq!(vu0::divide(1., -0.), (-f32::MAX).to_bits());
     assert_eq!(vu0::finite(1), 0);
+}
+
+#[test]
+fn spu2_wet_only_voice_has_a_tail_and_restores_the_delay_line() {
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    let s = &mut m.iop.as_mut().unwrap().sound;
+    // Core 1, voice 0, left effect send only. A 64-word ring wraps at EEA.
+    for (reg, value) in [
+        (0x5aa, 0x3000),
+        (0x5ac, 0x0100),
+        (0x5c2, 0x3000),
+        (0x400, 0x3fff),
+        (0x402, 0x3fff),
+        (0x404, 0x1000),
+        (0x406, 0xff),
+        (0x58c, 1),
+        (0x598, 0x300),
+        (0x59a, 0x80),
+        (0x788, 0x3fff),
+        (0x78a, 0x3fff),
+        (0x78c, 0x7fff),
+        (0x78e, 0x7fff),
+        (0x6e2, 0xffc0),
+        (0x6e6, 4),
+        (0x6ea, 4),
+        // Keep each comb read four words behind its own reflection.
+        // The two all-pass stages need separate four-word delays per side.
+        (0x6ee, 8),
+        (0x6f2, 16),
+        (0x6f6, 4),
+        (0x6fa, 12),
+        (0x70e, 20),
+        (0x712, 24),
+        (0x72e, 32),
+        (0x732, 40),
+        (0x736, 48),
+        (0x73a, 56),
+        (0x79c, 0x7fff),
+        (0x79e, 0x7fff),
+        (0x7ac, 0x7fff),
+        (0x7ae, 0x7fff),
+    ] {
+        s.write(0x1f900000 + reg, value).unwrap();
+    }
+    for _ in 0..7 {
+        s.write(0x1f9005ac, 0x2222).unwrap();
+    }
+    s.write(0x1f9005a0, 1).unwrap();
+    let render = |m: &mut Machine, count| {
+        let s = &mut m.iop.as_mut().unwrap().sound;
+        for _ in 0..count * 768 {
+            s.tick(&m.mem).unwrap();
+        }
+        let mut audio = Vec::new();
+        m.drain_audio(&mut audio);
+        audio
+    };
+    assert_eq!(render(&mut m, 21), vec![0; 42]);
+    let state = m.save_state().unwrap();
+    let audio = render(&mut m, 140);
+    assert!(audio[16..].iter().any(|&v| v > 5000));
+    assert!(audio.as_chunks::<2>().0.iter().all(|pair| pair[1] == 0));
+    assert_eq!(m.iop.as_mut().unwrap().sound.read(0x1f900740) & 1, 1);
+    m.load_state(&state).unwrap();
+    assert_eq!(render(&mut m, 140), audio);
+    m.load_state(&state).unwrap();
+    m.iop.as_mut().unwrap().sound.write(0x1f90078c, 0).unwrap();
+    assert_eq!(render(&mut m, 140), vec![0; 280]);
 }
 
 #[test]

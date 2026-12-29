@@ -138,10 +138,13 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   fall below real time and cause gaps in host playback.
 - Non-streaming DMA4 and DMA7 share 2 MiB of SPU2 RAM. These transfers
   complete on the next IOP tick. Each core has 24 ADPCM voices with
-  pitch, linear interpolation, ADSR envelopes, key on/off, loop and
-  end flags. The dry stereo mix routes core 0 through core 1. Voice
-  timing is approximate. Noise, modulation, volume sweeps, reverb and
-  sample RAM interrupts are unsupported.
+  pitch, four-point Gaussian interpolation, ADSR envelopes, key on/off,
+  loop and end flags. The stereo mix routes core 0 through core 1.
+  Both cores support separate dry and effect sends for ADPCM voices.
+  Reverb uses the configured SPU2 RAM region, reflection taps, comb
+  filters and two all-pass stages at 24 kHz. Voice timing and reverb
+  resampling are approximate. AutoDMA bypasses reverb. Noise, modulation,
+  volume sweeps and sample RAM interrupts are unsupported.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
   implements file operations on a private 8 MiB volume in slot 1.
   Names stay inside the volume. Capacity is approximate, with one KiB
@@ -153,6 +156,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 9 saves ADPCM interpolation history, reverb cursors and filter
+  state. Earlier snapshots start with zeroed filter history.
   Version 8 saves FOGCOL, FOG and the fog coefficients of pending vertices.
   Version 7 saves TEX1 for both rendering contexts. Older snapshots
   default to nearest sampling until the guest sets the filters again.
@@ -314,8 +319,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
   a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
   triangles, strips and fans with affine UV or perspective STQ,
-  partial alpha and depth testing, and approximate blending. UV sprites
-  use TEX1 to select nearest or bilinear filtering at the base level.
+  partial alpha and depth testing, and approximate blending including
+  source subtraction. UV and STQ sprites use TEX1 to select nearest
+  or bilinear filtering at the base level.
   Triangles still use nearest sampling. Linear VRAM and a separate
   depth buffer approximate the page layout. Indexed texture reads handle
   some 32-bit uploads viewed as PSMT4 or PSMT8. Palette lookup, clipping,

@@ -739,7 +739,8 @@ either zero or full. Rumble and cheats are unavailable.
   the frontend extends short segments at their original pitch only
   while there is room in the playback queue. On macOS it requests
   256-frame device buffers to reduce latency. Slow scenes can still
-  produce repeated sounds or gaps. Reverb and CD audio are
+  produce repeated sounds or gaps. ADPCM voices use four-point Gaussian
+  interpolation and can feed the SPU2 reverb on each core. CD audio is
   unavailable. Use `--no-audio` to mute playback.
 - **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
   is empty. Revive creates `memory-card.ps2mc` on the first flush after a

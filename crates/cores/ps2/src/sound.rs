@@ -1,6 +1,7 @@
 //! SPU2 voices and stereo AutoDMA inputs. Each 1 KiB block holds 256 left samples
 //! followed by 256 right samples. DMA7 completion drives LIBSD's refill IRQ.
 use crate::memory::Memory;
+mod reverb;
 mod voice;
 use voice::Voices;
 
@@ -173,6 +174,10 @@ impl Sound {
             0x1f9001a0..=0x1f9001a7 | 0x1f9005a0..=0x1f9005a7 => {
                 self.voices
                     .key(&mut self.spu, (p & 2046) as usize, value as u16);
+            }
+            0x1f9002e0 | 0x1f9002e2 | 0x1f9006e0 | 0x1f9006e2 => {
+                self.voices.effects.reverb[((p >> 10) & 1) as usize] = Default::default();
+                self.spu.set((p & 2046) as usize, value as u16);
             }
             0x1f900340..=0x1f900343 | 0x1f900740..=0x1f900743 => {
                 self.spu.set((p & 2046) as usize, 0)
