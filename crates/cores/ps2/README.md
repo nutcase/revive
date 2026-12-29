@@ -231,6 +231,23 @@ triangles and for alpha-blended RGBA triangles. Gouraud color interpolation
 uses an exact integer reciprocal where the area permits it. Eligible sprites
 use row copies or row blending. Overlapping rows preserve pixel order.
 
+On Apple Silicon macOS, `REVIVE_PS2_METAL=1` enables experimental Metal
+compute for large 1:1 bilinear 24/32-bit sprites with fractional U and
+up to 64 dependent RGBA triangles. It also handles batches of 10–64 tiled
+PSMT8 triangles with region clamp, bilinear filtering, source alpha blending
+and writable ALWAYS depth. Indexed textures use full 128-pixel pages and
+a 256-entry CLUT. Palette lookup precedes filtering and Gouraud modulation.
+
+Each GS worker can submit one command buffer and continue decoding while
+it runs. The worker can queue a contiguous PSMCT32 upload (up to 64 KiB),
+one untextured clear and up to 8192 triangles in that order. It publishes
+the GPU result before replaying queued work, readback, presentation, changes
+that require synchronization or returning ownership to the EE. Unsupported
+cases and failed dispatches use the CPU. This option defaults to off because
+submission and readback costs vary by scene. Set `REVIVE_PS2_METAL_STATS=1`
+to log batch counts, indexed and total GPU triangles, triangles decoded ahead
+of collection, and cumulative wait time per worker on exit.
+
 The GUI defaults to native (1×) resolution. Set `REVIVE_PS2_SCALE=2` for 2×.
 Both modes run a native GS worker. At 2×, four additional
 workers share its ordered GIF batches. Once a complete 2× image is available,

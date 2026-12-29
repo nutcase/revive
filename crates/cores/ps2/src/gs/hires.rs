@@ -110,6 +110,10 @@ impl Graphics {
 
 fn native_worker(input: Receiver<Job>) {
     while let Ok(Job::Start(mut gs)) = input.recv() {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            gs.metal_worker = true;
+        }
         let mut result = Ok(());
         for job in &input {
             match job {
@@ -121,6 +125,11 @@ fn native_worker(input: Receiver<Job>) {
                     }
                 }
                 Job::Sync(reply) => {
+                    gs.flush_metal();
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        gs.metal_worker = false;
+                    }
                     if reply.send((gs, result)).is_err() {
                         return;
                     }
@@ -266,6 +275,7 @@ impl Graphics {
     }
 
     pub(crate) fn sync_native(&mut self) -> Result<(), String> {
+        self.flush_metal();
         let Some(feed) = self.feed.as_mut().filter(|f| f.busy) else {
             return Ok(());
         };
@@ -290,6 +300,10 @@ fn render(
     input: Receiver<Batch>,
     output: SyncSender<Vec<u8>>,
 ) -> Result<(), String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        gs.metal_worker = true;
+    }
     for batch in input {
         for &cmd in batch.iter() {
             match cmd {

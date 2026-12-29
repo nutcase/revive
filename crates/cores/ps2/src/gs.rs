@@ -1,5 +1,7 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod hires;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",
@@ -25,6 +27,12 @@ pub(super) const FIELD_TICKS: u32 = 4_920_115;
 pub(super) struct Graphics {
     #[serde(skip)]
     pub(super) feed: Option<Feed>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    metal_worker: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    metal_batch: Option<Box<metal::Batch>>,
     #[serde(skip)]
     sample_offset: (i32, i32),
     #[serde(skip)]
@@ -366,6 +374,7 @@ impl GsState {
 
 // Capture registers once per primitive. Pixel and palette data stay live
 // because a draw may sample from its own render target.
+#[derive(Clone, Copy, PartialEq)]
 struct Raster {
     fog_color: [u8; 3],
     target: Option<(usize, usize, u32)>,
@@ -768,6 +777,21 @@ impl Raster {
         true
     }
 
+    fn can_filter_row(&self, st: &GsState, u: i32, width: usize) -> bool {
+        if self.prim & 0x40 != 0
+            || self.test & 1 != 0
+            || (self.test & (1 << 16) != 0
+                && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
+            || self.tex >> 20 & 63 > 1
+            || self.clamp & 2 != 0
+            || u < 0
+            || (u >> 4) as usize + width >= 1 << (self.tex >> 26 & 15)
+        {
+            return false;
+        }
+        true
+    }
+
     // A 1:1 sprite with fractional U shares one column between adjacent
     // pixels. Keep vertical sums unrounded until the horizontal mix.
     fn bilinear_row(
@@ -780,15 +804,7 @@ impl Raster {
         let Some((base, stride, mask)) = self.target else {
             return false;
         };
-        if self.prim & 0x40 != 0
-            || self.test & 1 != 0
-            || (self.test & (1 << 16) != 0
-                && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
-            || self.tex >> 20 & 63 > 1
-            || self.clamp & 2 != 0
-            || u < 0
-            || (u >> 4) as usize + pixels.len() >= 1 << (self.tex >> 26 & 15)
-        {
+        if !self.can_filter_row(st, u, pixels.len()) {
             return false;
         }
         let vram = st.vram.as_chunks_mut::<4>().0;
@@ -946,6 +962,7 @@ const INDEXED_REPEAT: u8 = 5;
 const INDEXED_OPAQUE: u8 = 6;
 const LINEAR_OVER: u8 = 7;
 
+#[derive(Clone, Copy)]
 struct Triangle {
     a: Vertex,
     b: Vertex,
@@ -1061,6 +1078,10 @@ impl Graphics {
     fn empty() -> Self {
         Self {
             feed: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_worker: false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_batch: None,
             sample_offset: (0, 0),
             rendered: [0; 8],
             state: GsState::default(),
@@ -1102,7 +1123,27 @@ impl Graphics {
         Ok(true)
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[inline]
+    fn submit_metal(&mut self, before_draw: bool) {
+        if let Some(mut batch) = self.metal_batch.take() {
+            if batch.start(self, before_draw) {
+                self.metal_batch = Some(batch);
+            } else {
+                batch.finish(self);
+            }
+        }
+    }
+
+    fn flush_metal(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(batch) = self.metal_batch.take() {
+            batch.finish(self);
+        }
+    }
+
     fn present(&mut self) {
+        self.flush_metal();
         if self.scan {
             self.scanout();
         }
@@ -1314,6 +1355,21 @@ impl Graphics {
                 }
             }
             2 => {
+                // A contiguous PSMCT32 upload can replace the texture being
+                // sampled. Keep the old bytes live for CPU replay on failure.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if let Some(batch) = &mut self.metal_batch {
+                    let st = &mut self.state;
+                    let n = (st.end - st.cursor).min(16);
+                    if st.upload >> 56 & 63 == 0
+                        && batch.upload(st.cursor, &word.to_le_bytes()[..n])
+                    {
+                        st.cursor += n;
+                        self.remaining -= 1;
+                        return Ok(());
+                    }
+                }
+                self.flush_metal();
                 let st = &mut self.state;
                 let format = (st.upload >> 56) & 63;
                 let packed = matches!(format, 0x24 | 0x2c);
@@ -1477,6 +1533,27 @@ impl Graphics {
     }
 
     fn register(&mut self, reg: u8, mut data: u64) -> Result<(), String> {
+        // Only submit on actual state changes. Repeated register writes
+        // are common between strips sharing the same texture and depth.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_batch.is_some() {
+            match reg {
+                0x53 if data == 0 && self.state.upload >> 56 & 63 == 0 => self.submit_metal(true),
+                0x53 => self.flush_metal(),
+                0x40 if self.scissor
+                    != std::array::from_fn(|i| ((data >> (16 * i)) & 0x7ff) as i32) =>
+                {
+                    self.submit_metal(false)
+                }
+                0x47 | 0x48 if self.state.depth.test[(reg - 0x47) as usize] != data as u32 => {
+                    self.submit_metal(false)
+                }
+                0x4e | 0x4f if self.state.depth.buffer[(reg & 1) as usize] != data => {
+                    self.submit_metal(false)
+                }
+                _ => (),
+            }
+        }
         // XYZF updates the fog latch even when ADC suppresses the draw.
         // XYZ uses all 32 depth bits and retains the previous coefficient.
         if matches!(reg, 4 | 12) {
@@ -1832,6 +1909,36 @@ impl Graphics {
     }
 
     fn rasterize<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if MODE == INDEXED_CLAMP && metal::indexed(self, raster, tri) {
+            return;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if MODE == RGBA_OVER
+            && let Some(batch) = &mut self.metal_batch
+            && batch.append(tri, raster)
+        {
+            return;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_batch.is_some() {
+            self.submit_metal(true);
+            if let Some(batch) = &mut self.metal_batch
+                && batch.defer::<MODE>(
+                    tri,
+                    raster,
+                    self.scissor,
+                    self.state.depth.buffer[raster.ctx],
+                )
+            {
+                return;
+            }
+        }
+        self.flush_metal();
+        self.rasterize_cpu::<MODE>(tri, raster);
+    }
+
+    fn rasterize_cpu<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
         let Triangle {
             a,
             b,
@@ -2019,6 +2126,18 @@ impl Graphics {
     }
 
     fn rectangle(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, z: u32) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_batch.is_some() && self.state.prim & 16 == 0 {
+            self.submit_metal(true);
+            if let Some(mut batch) = self.metal_batch.take() {
+                let queued = batch.clear(self, [x0, y0, x1, y1], z);
+                self.metal_batch = Some(batch);
+                if queued {
+                    return;
+                }
+            }
+        }
+        self.flush_metal();
         // Approximate LOD with K (signed 7.4) at the base mip level.
         let tex1 = self.state.filter[(self.state.prim >> 9 & 1) as usize];
         let k = (tex1 << 20) as i64 >> 52;
@@ -2067,6 +2186,24 @@ impl Graphics {
             && self.color == [128; 3]
             && self.state.alpha == 128
             && i64::from(uv1.0) - i64::from(uv0.0) == i64::from(x1 - x0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if linear
+            && unit_u
+            && self.state.prim & 16 != 0
+            && i64::from(uv1.1) - i64::from(uv0.1) == i64::from(y1 - y0)
+            && (x1_px - x0_px) * (y1_px - y0_px) >= 16384
+            && metal::sprite(
+                self,
+                &raster,
+                [x0_px, y0_px, x1_px, y1_px],
+                (
+                    uv0.0.wrapping_add(x0_px * 16 + dx - x0 - 8),
+                    uv0.1.wrapping_add(y0_px * 16 + dy - y0 - 8),
+                ),
+            )
+        {
+            return;
+        }
         for y in y0_px..y1_px {
             let row = y as usize * self.width;
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;
