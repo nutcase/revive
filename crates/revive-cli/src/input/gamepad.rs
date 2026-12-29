@@ -50,7 +50,7 @@ pub(super) fn layout(system: SystemKind) -> &'static [(B, V)] {
             (B::LeftShoulder, V::L),
             (B::RightShoulder, V::R),
         ],
-        Snes | PlayStation => &[
+        Snes | PlayStation | PlayStation2 => &[
             (B::East, V::A),
             (B::South, V::B),
             (B::North, V::X),
@@ -117,7 +117,7 @@ impl FrameInput {
             }
         } else {
             self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
-            if system == SystemKind::PlayStation {
+            if matches!(system, SystemKind::PlayStation | SystemKind::PlayStation2) {
                 if assignments.trigger(Axis::TriggerLeft, pad) {
                     self.press(V::L2);
                 }
@@ -145,46 +145,49 @@ mod tests {
     use crate::input::{bindings_for_system, button_index, INPUT_BUTTONS};
     use sdl3::joystick::{JoystickType, VirtualJoystickDescription};
 
+    fn attach_controller(
+        joysticks: &sdl3::JoystickSubsystem,
+    ) -> sdl3::joystick::VirtualJoystickConnection {
+        joysticks
+            .attach_virtual_joystick(
+                VirtualJoystickDescription::new()
+                    .name("Revive test controller")
+                    .joystick_type(JoystickType::Gamepad)
+                    .with_axes([
+                        Axis::LeftX,
+                        Axis::LeftY,
+                        Axis::RightX,
+                        Axis::RightY,
+                        Axis::TriggerLeft,
+                        Axis::TriggerRight,
+                    ])
+                    .with_buttons([
+                        B::South,
+                        B::East,
+                        B::West,
+                        B::North,
+                        B::Back,
+                        B::Guide,
+                        B::Start,
+                        B::LeftStick,
+                        B::RightStick,
+                        B::LeftShoulder,
+                        B::RightShoulder,
+                        B::DPadUp,
+                        B::DPadDown,
+                        B::DPadLeft,
+                        B::DPadRight,
+                    ]),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn virtual_gamepad_covers_every_system_and_disconnects() {
         let sdl = sdl3::init().unwrap();
         let joysticks = sdl.joystick().unwrap();
         let mut pads = Gamepads::new(&sdl).unwrap();
-        let attach = || {
-            joysticks
-                .attach_virtual_joystick(
-                    VirtualJoystickDescription::new()
-                        .name("Revive test controller")
-                        .joystick_type(JoystickType::Gamepad)
-                        .with_axes([
-                            Axis::LeftX,
-                            Axis::LeftY,
-                            Axis::RightX,
-                            Axis::RightY,
-                            Axis::TriggerLeft,
-                            Axis::TriggerRight,
-                        ])
-                        .with_buttons([
-                            B::South,
-                            B::East,
-                            B::West,
-                            B::North,
-                            B::Back,
-                            B::Guide,
-                            B::Start,
-                            B::LeftStick,
-                            B::RightStick,
-                            B::LeftShoulder,
-                            B::RightShoulder,
-                            B::DPadUp,
-                            B::DPadDown,
-                            B::DPadLeft,
-                            B::DPadRight,
-                        ]),
-                )
-                .unwrap()
-        };
-
+        let attach = || attach_controller(&joysticks);
         let connection = attach();
         let joystick = joysticks.open(connection.id()).unwrap();
         // Avoid using an unrelated controller on developers' machines.
@@ -216,7 +219,7 @@ mod tests {
                     (Axis::RightY, i16::MIN, V::CUp),
                     (Axis::RightY, i16::MAX, V::CDown),
                 ],
-                SystemKind::PlayStation => &[
+                SystemKind::PlayStation | SystemKind::PlayStation2 => &[
                     (Axis::TriggerLeft, i16::MAX, V::L2),
                     (Axis::TriggerRight, i16::MAX, V::R2),
                 ],
@@ -315,5 +318,67 @@ mod tests {
         let replacement = attach();
         assert!(pads.connected().unwrap().id().unwrap() != old);
         drop(replacement);
+    }
+
+    #[test]
+    #[ignore = "requires local RetroRegen 0.1.10 ISO, pad BIOS and no other connected gamepad"]
+    fn ps2_local_menu_with_keyboard_and_virtual_pad() {
+        use crate::input::{Controls, GameInput, InputState};
+        use revive_core::CoreInstance;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../roms/ps2/RetroRegen-0.1.10.iso");
+        let mut core = CoreInstance::load_rom(&path, None).unwrap();
+        assert_eq!(core.system(), SystemKind::PlayStation2);
+
+        let sdl = sdl3::init().unwrap();
+        let joysticks = sdl.joystick().unwrap();
+        let connection = attach_controller(&joysticks);
+        let joystick = joysticks.open(connection.id()).unwrap();
+        let mut input = GameInput::new(&sdl);
+        let mut pump = sdl.event_pump().unwrap();
+        let mut events = InputState::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let controls = Controls::open(core.system(), tmp.path().join("ps2.json"));
+
+        // Timings in emulated fields for this local BIOS and disc. A round
+        // trip checks the pixels produced by the guest, including release.
+        let mut menu = Vec::new();
+        let mut info = Vec::new();
+        for field in 1..=330 {
+            events.set(V::Start, field == 268);
+            events.set(V::Up, field == 300);
+            events.set(V::A, field == 321);
+            joystick
+                .set_virtual_button(B::DPadDown as u32, matches!(field, 281 | 307))
+                .unwrap();
+            joystick
+                .set_virtual_button(B::South as u32, field == 313)
+                .unwrap();
+            pump.pump_events();
+            input.sync(&mut core, &pump, &mut events, &controls);
+            if field == 1 {
+                let pad = input.pads.as_mut().unwrap().connected().unwrap();
+                assert!(
+                    pad.id().unwrap() == connection.id(),
+                    "disconnect other gamepads for this test"
+                );
+            }
+            core.step_frame().unwrap();
+            let pixels = core.frame().data;
+            match field {
+                278 => menu = pixels.to_vec(),
+                287 => {
+                    assert!(pixels != menu, "D-pad down did not move selection");
+                    info = pixels.to_vec();
+                }
+                305 => assert!(pixels == menu, "Up did not restore selection"),
+                311 | 330 => assert!(
+                    pixels == info,
+                    "expected System Info selection at field {field}"
+                ),
+                319 => assert!(pixels != info, "Cross did not open System Info"),
+                _ => {}
+            }
+        }
     }
 }

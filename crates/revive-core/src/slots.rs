@@ -338,7 +338,7 @@ mod tests {
     fn same_stem_slots_reject_foreign_and_corrupt_snapshots_before_loading() {
         let root = tempfile::tempdir().unwrap();
         for system in ALL_SYSTEMS {
-            if system == SystemKind::Nintendo64 {
+            if system == SystemKind::Nintendo64 || !system.supports_save_state() {
                 continue;
             } // separate native format
             let make = |bytes: &[u8]| {

@@ -59,7 +59,14 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let core = CoreInstance::load_rom_with_audio(&rom_path, options.system, !options.no_audio)?;
     let cheat_paths = CheatPaths::resolve(options.cheat_path.as_deref(), core.system(), &rom_path);
-    let cheats = cheat_paths.load(options.cheat_path.is_some())?;
+    let cheats = if core.system() == SystemKind::PlayStation2 {
+        if options.cheat_path.is_some() {
+            return Err("PS2 cheats are unavailable".into());
+        }
+        CheatManager::new()
+    } else {
+        cheat_paths.load(options.cheat_path.is_some())?
+    };
 
     print_session_banner(&core, &rom_path, cheat_paths.active());
     run_session(core, |core| {
@@ -137,10 +144,10 @@ where
 fn print_usage() {
     println!("Usage:");
     println!(
-        "  revive [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|n64] [--cheats file.json] [--no-audio]"
+        "  revive [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|ps2|n64] [--cheats file.json] [--no-audio]"
     );
     println!(
-        "  revive run [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|n64] [--cheats file.json] [--no-audio]"
+        "  revive run [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|ps2|n64] [--cheats file.json] [--no-audio]"
     );
     println!("  revive --select");
     println!();
@@ -181,6 +188,10 @@ fn select_rom_path() -> Option<PathBuf> {
         .add_filter(
             SystemKind::PlayStation.label(),
             SystemKind::PlayStation.dialog_extensions(),
+        )
+        .add_filter(
+            SystemKind::PlayStation2.label(),
+            SystemKind::PlayStation2.dialog_extensions(),
         )
         .add_filter(
             SystemKind::Nintendo64.label(),
@@ -242,13 +253,13 @@ fn run_sdl_loop(
     )?;
     if matches!(
         core.system(),
-        SystemKind::PlayStation | SystemKind::Nintendo64
+        SystemKind::PlayStation | SystemKind::PlayStation2 | SystemKind::Nintendo64
     ) {
         render_state.set_display_aspect((4, 3));
     }
     render_state.resize_window_for_panel(&mut window, false);
 
-    let audio_output = if options.no_audio {
+    let audio_output = if options.no_audio || core.system() == SystemKind::PlayStation2 {
         None
     } else {
         Some(open_audio_output(&sdl, core)?)
@@ -263,7 +274,15 @@ fn run_sdl_loop(
     let mut hud_toast = HudToast::default();
     let mut prev_panel_visible = cheat_panel.is_visible();
     let input_debug = std::env::var_os("REVIVE_INPUT_DEBUG").is_some();
-    let mut front_retry_frames = 12u8;
+    // Retrying for 12 emulated fields would steal focus for several seconds
+    // during a slow PS2 boot. The window was already raised at creation.
+    let mut front_retry_frames = if core.system() == SystemKind::PlayStation2 {
+        0
+    } else {
+        12u8
+    };
+    let mut ps2_status = String::new();
+    let started = std::time::Instant::now();
     let mut core_changed = true;
     let mut was_paused = false;
     let mut profiler = FrameProfiler::from_env();
@@ -323,7 +342,32 @@ fn run_sdl_loop(
         core_changed |= apply_cheats(core, &cheats);
         let paused = cheat_panel.is_paused();
         if !paused {
-            core.step_frame()?;
+            if let CoreInstance::PlayStation2(ps2) = core {
+                // Pump events during the interpreter's long fields. Presentation
+                // and frame pacing still happen only at a field boundary.
+                if !ps2.step_slice()? {
+                    profiler.end(Stage::Core, core_started);
+                    continue;
+                }
+                // A slow boot can spend many seconds on one BIOS screen.
+                let status = if ps2.halted() {
+                    " - BREAK".to_owned()
+                } else if ps2.waiting_for_video() {
+                    format!(
+                        " - Booting ({}s, {} sectors read)",
+                        started.elapsed().as_secs(),
+                        ps2.sectors_read()
+                    )
+                } else {
+                    String::new()
+                };
+                if status != ps2_status {
+                    window.set_title(&format!("{window_title}{status}"))?;
+                    ps2_status = status;
+                }
+            } else {
+                core.step_frame()?;
+            }
             core_changed = true;
         }
         core_changed |= apply_cheats(core, &cheats);

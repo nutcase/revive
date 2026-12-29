@@ -30,6 +30,7 @@ mappers, PPU/video timing, APU/audio timing, and cheat or RAM search tools.
 | Game Boy Advance | `gba`, `gameboyadvance`, `game-boy-advance`, `gameboy-advance` | `.gba` |
 | Nintendo 64 | `n64`, `nintendo64`, `nintendo-64` | `.z64`, `.n64`, `.v64` |
 | PlayStation | `ps1`, `psx`, `playstation` | `.cue`, `.zip` containing one CUE and its tracks; raw `.bin` requires `--system ps1` |
+| PlayStation 2 (experimental) | `ps2`, `playstation2`, `playstation-2` | `.iso` with a [local pad-enabled BIOS](#playstation-2-experimental) |
 
 NES / Famicom games use FirebrandX's [Smooth V2 (FBX)](https://www.firebrandx.com/nespalettes.html)
 palette by default. The 64 colors are built into the NES core.
@@ -68,6 +69,7 @@ crates/cores/mastersystem
 crates/cores/megadrive
 crates/cores/pce
 crates/cores/ps1
+crates/cores/ps2
 crates/cores/n64
 crates/cores/gameboy/core
 crates/cores/gameboy/gb
@@ -214,6 +216,7 @@ Revive detects systems from file extensions.
 - `.gbc`: Game Boy Color
 - `.gba`: Game Boy Advance
 - `.z64`, `.n64`, `.v64`: Nintendo 64
+- `.iso`: experimental PlayStation 2 data discs
 - `.bin`: Mega Drive only when a `SEGA` header is present
 
 If detection fails, pass `--system` explicitly.
@@ -250,7 +253,7 @@ An unsuccessful save leaves the previous bindings active.
 
 #### Default assignments
 
-All 11 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
+All 12 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
 input for player 1. The first available gamepad connects automatically. You
 can unplug it and reconnect during play. The keyboard works without a pad.
 Losing focus or typing in the cheat panel releases game input.
@@ -267,7 +270,7 @@ physical positions. Start and Back map to Start and Select where available.
 | SG-1000, Master System | 1 | 2 | — | — | |
 | Mega Drive | B | C | A | Y | Shoulders for X/Z, Back for Mode |
 | PC Engine | II | I | — | — | Start for Run |
-| PlayStation | Cross | Circle | Square | Triangle | Shoulders for L1/R1, triggers for L2/R2 |
+| PS1, PS2 | Cross | Circle | Square | Triangle | Shoulders for L1/R1, triggers for L2/R2 |
 | N64 | A | — | B | — | Shoulders for L/R, left trigger for Z, right stick for C |
 
 On a **numeric keypad**, use `8` / `2` / `4` / `6` for up, down, left and right.
@@ -283,7 +286,7 @@ number row and keypad digits work with the save and load shortcuts above.
 | SG-1000, Master System | 1 | 2 | |
 | Mega Drive | A | B | `+` for C, `/` `-` `*` for X/Y/Z, decimal for Mode |
 | PC Engine | I | II | |
-| PlayStation | Circle | Cross | `+` and `-` for Triangle/Square, `/` and `*` for L1/R1, hold Option (Alt) with those keys for L2/R2 |
+| PS1, PS2 | Circle | Cross | `+` and `-` for Triangle/Square, `/` and `*` for L1/R1, hold Option (Alt) with those keys for L2/R2 |
 | N64 | A | B | Directions move the stick. Hold `+` for C buttons or `-` for D-pad directions. Decimal for Z, `/` and `*` for L/R |
 
 ### Keyboard
@@ -512,7 +515,7 @@ frontend that selects the right core for one ROM and presents a common UI.
 
 `revive-core` hides emulator-specific differences behind adapters. The
 `CoreInstance` enum wraps NES, SNES, SG-1000, Master System, Mega Drive, PC
-Engine, Game Boy/Color, GBA, PlayStation, and Nintendo 64 implementations,
+Engine, Game Boy/Color, GBA, PlayStation, PlayStation 2, and Nintendo 64 implementations,
 and exposes only the common
 operations to the CLI.
 
@@ -656,6 +659,49 @@ audio/video, save states and reopening:
 cargo test -p ps1-core -p revive-core -p revive-cli
 REVIVE_PS1_TEST_ROM="roms/ps1/Momotarou Densetsu (Japan).zip" \
   cargo test -p revive-core --test ps1_local_disc -- --ignored --nocapture
+```
+
+## PlayStation 2 (experimental)
+
+Use the [pad-enabled OpenPS2BIOS build instructions](crates/cores/ps2/README.md#digital-pad-and-diagnostic-menu).
+Keep `OpenPS2BIOS-0.8-pad.bin` next to the ISO or in `roms/ps2/` under the
+working directory. The adjacent file has priority. `REVIVE_PS2_BIOS` overrides
+both locations with a path to a raw 4 MiB ROM0. The stock v0.8 image lacks
+the digital pad service. Neither firmware nor disc images ship with Revive.
+
+Select an ISO in the file picker or run the release build directly.
+
+```sh
+cargo run --release -- "roms/ps2/RetroRegen-0.1.10.iso"
+```
+
+The Rust interpreter runs well below real time. Allow one to two minutes for
+RetroRegen 0.1.10 to reach PRESS START on an Apple M2. The title bar shows
+elapsed time and sectors read during startup. The GUI presents the GS
+output at 4:3 and polls input between short batches of instructions.
+
+| PS2 action | Keyboard | SDL gamepad |
+| --- | --- | --- |
+| Move | Arrow keys | D-pad or left stick |
+| Start / Select | Enter or Space / Shift or Backspace | Start / Back |
+| Cross / Circle | Z / X | Bottom / right |
+| Square / Triangle | A / S | Left / top |
+| L1 / R1 | Q / W | Shoulders |
+| L2 / R2 | E / R | Triggers |
+
+Use F2 or Tab to pause and edit keypad and gamepad assignments. Save writes
+`config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
+Only one digital pad is emulated. Analog reports, pressure buttons, PS2 audio,
+memory cards, save states and cheats are unavailable. The target is homebrew
+diagnostics. Commercial games and the full diagnostic suite are unverified.
+
+For an optional local regression, put the ISO and pad BIOS at the paths
+above and disconnect other gamepads. This boots the disc, checks automatic
+SDL virtual pad selection and compares guest frames after moving, opening
+System Info and returning to the menu.
+
+```sh
+cargo test --release -p revive-cli ps2_local_menu_with_keyboard_and_virtual_pad -- --ignored
 ```
 
 ## Nintendo 64

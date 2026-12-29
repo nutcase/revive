@@ -20,6 +20,13 @@ const RAM_BYTES: usize = 32 * 1024 * 1024;
 pub const ROM_BYTES: usize = 4 * 1024 * 1024;
 pub const RESET_VECTOR: u32 = 0xbfc0_0000;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SliceResult {
+    Yield,
+    Field,
+    Break,
+}
+
 pub struct Machine {
     mem: memory::Memory,
     regs: [u128; 32],
@@ -117,6 +124,21 @@ impl Machine {
     pub fn set_pad_buttons(&mut self, pressed: u16) {
         if let Some(iop) = &mut self.iop {
             iop.sio2.buttons = pressed;
+        }
+    }
+    /// Run up to a field boundary, even when the display is idle.
+    /// Return a completed field or BREAK, or yield to the caller for input.
+    pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
+        let steps = budget.min(gs::FIELD_TICKS - self.gs.field_ticks);
+        for _ in 0..steps {
+            if self.step()? {
+                return Ok(SliceResult::Break);
+            }
+        }
+        if steps > 0 && self.gs.field_ticks == 0 {
+            Ok(SliceResult::Field)
+        } else {
+            Ok(SliceResult::Yield)
         }
     }
     /// Count fields with fresh drawing on an enabled display circuit.

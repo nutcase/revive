@@ -6,7 +6,7 @@ mod system;
 
 pub use adapters::{
     CoreInstance, GameBoyAdapter, GameBoyAdvanceAdapter, MasterSystemAdapter, MegaDriveAdapter,
-    N64Adapter, NesAdapter, PceAdapter, Ps1Adapter, Sg1000Adapter, SnesAdapter,
+    N64Adapter, NesAdapter, PceAdapter, Ps1Adapter, Ps2Adapter, Sg1000Adapter, SnesAdapter,
 };
 pub use system::{
     detect_system, AudioSpec, FrameView, MemoryRegion, PixelFormat, Result, SystemInfo, SystemKind,

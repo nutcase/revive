@@ -37,12 +37,15 @@ const INPUT_BUTTONS: [VirtualButton; 21] = [
 #[derive(Debug, Default)]
 pub(crate) struct InputState {
     pressed: [bool; INPUT_BUTTONS.len()],
+    just_pressed: [bool; INPUT_BUTTONS.len()],
     keypad: Keypad,
 }
 
 impl InputState {
     pub(crate) fn set(&mut self, button: VirtualButton, pressed: bool) {
-        self.pressed[button_index(button)] = pressed;
+        let index = button_index(button);
+        self.just_pressed[index] |= pressed && !self.pressed[index];
+        self.pressed[index] = pressed;
     }
 
     fn is_pressed(&self, button: VirtualButton) -> bool {
@@ -51,6 +54,7 @@ impl InputState {
 
     pub(crate) fn clear(&mut self) {
         self.pressed.fill(false);
+        self.just_pressed.fill(false);
     }
 }
 
@@ -139,6 +143,8 @@ impl InputState {
         self.keypad.update(&down);
         for binding in bindings_for_system(system) {
             if self.is_pressed(binding.button)
+                || (system == SystemKind::PlayStation2
+                    && self.just_pressed[button_index(binding.button)])
                 || binding
                     .scancodes
                     .iter()
@@ -147,13 +153,18 @@ impl InputState {
                 frame.press(binding.button);
             }
         }
+        self.just_pressed.fill(false);
         self.keypad.add_to(&mut frame, system, down, assignments);
         frame
     }
 }
 
 pub(crate) fn release_input(core: &mut CoreInstance) {
-    FrameInput::default().apply(core);
+    if let CoreInstance::PlayStation2(ps2) = core {
+        ps2.release_input();
+    } else {
+        FrameInput::default().apply(core);
+    }
 }
 
 pub(crate) fn keycode_button(system: SystemKind, key: Keycode) -> Option<VirtualButton> {
@@ -172,7 +183,7 @@ struct ButtonBinding {
 fn bindings_for_system(system: SystemKind) -> &'static [ButtonBinding] {
     match system {
         SystemKind::Nintendo64 => &N64_BINDINGS,
-        SystemKind::PlayStation => &PS1_BINDINGS,
+        SystemKind::PlayStation | SystemKind::PlayStation2 => &PLAYSTATION_BINDINGS,
         SystemKind::Nes => &NES_BINDINGS,
         SystemKind::Snes => &SNES_BINDINGS,
         SystemKind::Sg1000 | SystemKind::MasterSystem => &SEGA_8_BIT_BINDINGS,
@@ -417,7 +428,7 @@ pub(crate) fn button_label(button: VirtualButton) -> &'static str {
 }
 
 // Face buttons follow physical positions: Z=Cross, X=Circle, A=Square, S=Triangle.
-static PS1_BINDINGS: [ButtonBinding; 14] = [
+static PLAYSTATION_BINDINGS: [ButtonBinding; 14] = [
     binding(VirtualButton::Up, &[Keycode::Up], &[Scancode::Up]),
     binding(VirtualButton::Down, &[Keycode::Down], &[Scancode::Down]),
     binding(VirtualButton::Left, &[Keycode::Left], &[Scancode::Left]),
@@ -474,13 +485,32 @@ mod tests {
             (Keycode::E, VirtualButton::L2),
             (Keycode::R, VirtualButton::R2),
         ] {
-            assert_eq!(keycode_button(SystemKind::PlayStation, key), Some(button));
+            for system in [SystemKind::PlayStation, SystemKind::PlayStation2] {
+                assert_eq!(keycode_button(system, key), Some(button));
+            }
         }
         let mut state = InputState::default();
         state.set(VirtualButton::L2, true);
         state.set(VirtualButton::R2, true);
         state.clear();
         assert!(!state.is_pressed(VirtualButton::L2) && !state.is_pressed(VirtualButton::R2));
+    }
+
+    #[test]
+    fn ps2_taps_survive_one_event_batch_and_clear_on_blur() {
+        let mut state = InputState::default();
+        let system = SystemKind::PlayStation2;
+        for key in [Keycode::Return, Keycode::Space, Keycode::Down, Keycode::Z] {
+            let button = keycode_button(system, key).unwrap();
+            let i = button_index(button);
+            state.set(button, true);
+            state.set(button, false);
+            assert!(state.keyboard_frame(system, |_| false).buttons[i]);
+            assert!(!state.keyboard_frame(system, |_| false).buttons[i]);
+            state.set(button, true);
+            state.clear();
+            assert!(!state.keyboard_frame(system, |_| false).buttons[i]);
+        }
     }
 
     #[test]

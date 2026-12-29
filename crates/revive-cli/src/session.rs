@@ -59,7 +59,9 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
     println!("Loaded      : {}", rom_path.display());
     println!("System      : {}", core.system().label());
     println!("Title       : {}", core.title());
-    println!("Cheats      : {}", cheat_path.display());
+    if core.system() != SystemKind::PlayStation2 {
+        println!("Cheats      : {}", cheat_path.display());
+    }
     for region in core.memory_regions() {
         println!(
             "Memory      : {} ({}, {} bytes)",
@@ -79,6 +81,11 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
     if core.system() == SystemKind::PlayStation {
         println!("PS1         : HLE BIOS, digital pad; Z=Cross X=Circle A=Square S=Triangle");
         println!("Shoulders   : Q=L1 W=R1 E=L2 R=R2");
+    }
+    if let CoreInstance::PlayStation2(ps2) = core {
+        println!("PS2 BIOS    : {}", ps2.bios_path().display());
+        println!("PS2         : experimental, digital pad, no audio. Boot may take a minute.");
+        println!("Buttons     : Z=Cross X=Circle A=Square S=Triangle Q/W=L1/R1 E/R=L2/R2");
     }
     if core.system() == SystemKind::Nintendo64 {
         println!(

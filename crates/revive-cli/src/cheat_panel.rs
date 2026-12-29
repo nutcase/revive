@@ -99,6 +99,10 @@ impl CheatPanel {
         cheat_path: Option<&std::path::Path>,
     ) -> Vec<MemoryWrite> {
         let mut writes = Vec::new();
+        if core.system() == SystemKind::PlayStation2 {
+            self.controls.show(ui);
+            return writes;
+        }
         let previous_tab = self.active_tab;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.active_tab, ActiveTab::HexViewer, "Hex Viewer");

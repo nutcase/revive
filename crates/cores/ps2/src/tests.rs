@@ -393,3 +393,15 @@ fn ee_scalar_float_conversion_sign_count_and_trap() {
     assert_eq!(m.cop0.read(14), RESET_VECTOR + 20);
     assert_eq!(m.cop0.read(13) & 0x7c, 13 << 2);
 }
+
+#[test]
+fn slices_yield_without_skipping_idle_fields_or_break() {
+    let mut m = rom(&[0, 0, 13]);
+    m.gs.field_ticks = gs::FIELD_TICKS - 2;
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+    assert_eq!(m.run_slice(20).unwrap(), SliceResult::Field);
+    assert_eq!(m.drawn_fields(), 0);
+    assert_eq!(m.pc(), RESET_VECTOR + 8);
+    assert_eq!(m.run_slice(0).unwrap(), SliceResult::Yield);
+    assert_eq!(m.run_slice(10).unwrap(), SliceResult::Break);
+}

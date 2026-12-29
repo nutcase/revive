@@ -1,5 +1,5 @@
 //! Physical input assignments are applied before the system's button layout.
-//! That keeps keypad diagonals, N64 modifiers and PS1 shoulder chords intact.
+//! That keeps keypad diagonals, N64 modifiers and PlayStation shoulder chords intact.
 use super::{button_label, gamepad, SystemKind, VirtualButton as V};
 use sdl3::{
     gamepad::{Axis, Button as B, Gamepad},
@@ -163,8 +163,8 @@ fn action(system: SystemKind, source: Source) -> Option<&'static str> {
                 .1
         }
         Trigger(Axis::TriggerLeft) if system == Nintendo64 => V::Z,
-        Trigger(Axis::TriggerLeft) if system == PlayStation => V::L2,
-        Trigger(Axis::TriggerRight) if system == PlayStation => V::R2,
+        Trigger(Axis::TriggerLeft) if matches!(system, PlayStation | PlayStation2) => V::L2,
+        Trigger(Axis::TriggerRight) if matches!(system, PlayStation | PlayStation2) => V::R2,
         Key(K::Kp8) => return Some("Up"),
         Key(K::Kp2) => return Some("Down"),
         Key(K::Kp4) => return Some("Left"),
@@ -184,12 +184,12 @@ fn action(system: SystemKind, source: Source) -> Option<&'static str> {
         Key(K::KpPlus) => match system {
             Nintendo64 => return Some("Hold for C"),
             MegaDrive => V::C,
-            Snes | PlayStation => V::X,
+            Snes | PlayStation | PlayStation2 => V::X,
             _ => return None,
         },
         Key(K::KpMinus) => match system {
             Nintendo64 => return Some("Hold for D-pad"),
-            Snes | PlayStation | MegaDrive => V::Y,
+            Snes | PlayStation | PlayStation2 | MegaDrive => V::Y,
             _ => return None,
         },
         Key(K::KpDivide | K::KpMultiply) => {
@@ -202,7 +202,9 @@ fn action(system: SystemKind, source: Source) -> Option<&'static str> {
                         V::Z
                     }
                 }
-                PlayStation => return Some(if left { "L1 / Alt L2" } else { "R1 / Alt R2" }),
+                PlayStation | PlayStation2 => {
+                    return Some(if left { "L1 / Alt L2" } else { "R1 / Alt R2" })
+                }
                 GameBoyAdvance | Snes | Nintendo64 => {
                     if left {
                         V::L
@@ -216,12 +218,12 @@ fn action(system: SystemKind, source: Source) -> Option<&'static str> {
         _ => return None,
     };
     Some(match (system, button) {
-        (PlayStation, V::A) => "Circle",
-        (PlayStation, V::B) => "Cross",
-        (PlayStation, V::X) => "Triangle",
-        (PlayStation, V::Y) => "Square",
-        (PlayStation, V::L) => "L1",
-        (PlayStation, V::R) => "R1",
+        (PlayStation | PlayStation2, V::A) => "Circle",
+        (PlayStation | PlayStation2, V::B) => "Cross",
+        (PlayStation | PlayStation2, V::X) => "Triangle",
+        (PlayStation | PlayStation2, V::Y) => "Square",
+        (PlayStation | PlayStation2, V::L) => "L1",
+        (PlayStation | PlayStation2, V::R) => "R1",
         (Pce, V::A) => "I",
         (Pce, V::B) => "II",
         (Pce, V::Start) => "Run",
@@ -335,6 +337,12 @@ impl Controls {
             ui.heading(self.system.label());
             ui.label(egui::RichText::new("1P   /   PAUSED").small().color(accent));
         });
+        if self.system == SystemKind::PlayStation2 {
+            ui.label("Keyboard");
+            ui.small("Arrows move. Enter or Space starts. Shift or Backspace selects.");
+            ui.small("Z Cross    X Circle    A Square    S Triangle");
+            ui.small("Q / W   L1 / R1       E / R   L2 / R2");
+        }
         ui.add_space(4.);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.gamepad, false, "Numeric keypad");
@@ -350,7 +358,10 @@ impl Controls {
             });
         } else if self.system == SystemKind::Nintendo64 {
             ui.small("Directions move the stick. Hold a modifier for C or D-pad.");
-        } else if self.system == SystemKind::PlayStation {
+        } else if matches!(
+            self.system,
+            SystemKind::PlayStation | SystemKind::PlayStation2
+        ) {
             ui.small("Hold Option / Alt with L1 or R1 for L2 or R2.");
         }
         ui.add_space(4.);

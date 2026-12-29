@@ -1,0 +1,260 @@
+//! PS2 ISO boot and one digital pad. The interpreter runs on the SDL thread
+//! in short slices so even a guest waiting for hardware cannot block input.
+use crate::{paths::rom_stem, FrameView, PixelFormat, Result, VirtualButton};
+use ps2_core::{Machine, SliceResult, ROM_BYTES};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const PAD_BIOS: &str = "OpenPS2BIOS-0.8-pad.bin";
+
+pub struct Ps2Adapter {
+    machine: Machine,
+    title: String,
+    bios: PathBuf,
+    buttons: u16,
+    taps: u16,
+    field_start: bool,
+    halted: bool,
+}
+
+impl Ps2Adapter {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bios = std::env::var_os("REVIVE_PS2_BIOS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let sibling = path.with_file_name(PAD_BIOS);
+                if sibling.is_file() {
+                    sibling
+                } else {
+                    Path::new("roms/ps2").join(PAD_BIOS)
+                }
+            });
+        Self::load_with_bios(path, bios)
+    }
+
+    fn load_with_bios(path: &Path, bios: PathBuf) -> Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(&bios)
+            .and_then(|file| file.take(ROM_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|err| {
+                format!(
+                    "Cannot read PS2 BIOS {}: {err}. Build {PAD_BIOS} (see crates/cores/ps2/README.md) or set REVIVE_PS2_BIOS.",
+                    bios.display()
+                )
+            })?;
+        if bytes.len() != ROM_BYTES {
+            return Err(format!(
+                "PS2 BIOS {} must be a raw 4 MiB ROM0",
+                bios.display()
+            ));
+        }
+        let machine = Machine::from_iso(&bytes, path, None)?;
+        Ok(Self {
+            machine,
+            title: rom_stem(path),
+            bios,
+            buttons: 0,
+            taps: 0,
+            field_start: true,
+            halted: false,
+        })
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn bios_path(&self) -> &Path {
+        &self.bios
+    }
+    pub fn sectors_read(&self) -> u64 {
+        self.machine.sectors_read()
+    }
+    pub fn waiting_for_video(&self) -> bool {
+        self.machine.drawn_fields() < 2
+    }
+    pub fn halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Sample at field boundaries. Keep taps shorter than one emulated field
+    /// until the guest gets a chance to poll them, even on a slow host.
+    pub fn step_slice(&mut self) -> Result<bool> {
+        if self.halted {
+            return Ok(true);
+        }
+        if self.field_start {
+            self.machine
+                .set_pad_buttons(self.buttons | std::mem::take(&mut self.taps));
+        }
+        let result = self.machine.run_slice(350_000)?;
+        self.halted = result == SliceResult::Break;
+        self.field_start = result != SliceResult::Yield;
+        Ok(self.field_start)
+    }
+
+    pub fn step_frame(&mut self) -> Result<()> {
+        // A guest can reset GS repeatedly and prevent a field from finishing.
+        for _ in 0..32 {
+            if self.step_slice()? {
+                return Ok(());
+            }
+        }
+        Err("PS2 did not reach a field boundary".into())
+    }
+
+    pub fn frame(&self) -> FrameView<'_> {
+        let (width, height) = self.machine.dimensions();
+        FrameView {
+            width,
+            height,
+            format: PixelFormat::Rgb24,
+            data: self.machine.rgb(),
+        }
+    }
+
+    pub fn set_button(&mut self, player: u8, button: VirtualButton, pressed: bool) {
+        if player != 1 {
+            return;
+        }
+        use VirtualButton::*;
+        let mask = 1
+            << match button {
+                Select => 0,
+                Start => 3,
+                Up => 4,
+                Right => 5,
+                Down => 6,
+                Left => 7,
+                L2 => 8,
+                R2 => 9,
+                L => 10,
+                R => 11,
+                X => 12,
+                A => 13,
+                B => 14,
+                Y => 15,
+                _ => return,
+            };
+        if pressed {
+            self.taps |= mask & !self.buttons;
+            self.buttons |= mask;
+        } else {
+            self.buttons &= !mask;
+        }
+    }
+
+    pub fn release_input(&mut self) {
+        self.buttons = 0;
+        self.taps = 0;
+        self.machine.set_pad_buttons(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{detect_system, SystemKind, ROM_EXTENSIONS};
+    use std::fs;
+
+    #[test]
+    fn iso_detection_does_not_claim_ps1_or_enable_state_slots() {
+        for alias in ["PS2", "playstation2", "playstation-2"] {
+            assert_eq!(SystemKind::parse(alias), Some(SystemKind::PlayStation2));
+        }
+        assert_eq!(
+            detect_system(Path::new("disc.ISO")).unwrap(),
+            SystemKind::PlayStation2
+        );
+        assert_eq!(
+            detect_system(Path::new("disc.cue")).unwrap(),
+            SystemKind::PlayStation
+        );
+        assert!(ROM_EXTENSIONS.contains(&"iso"));
+        assert_eq!(SystemKind::PlayStation2.dialog_extensions(), &["iso"]);
+        assert!(!SystemKind::PlayStation2.supports_save_state());
+    }
+
+    #[test]
+    fn bounded_bios_load_and_break_keeps_last_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bios = tmp.path().join(PAD_BIOS);
+        let iso = tmp.path().join("test.iso");
+        let load = || Ps2Adapter::load_with_bios(&iso, bios.clone());
+        assert!(load().err().unwrap().contains("REVIVE_PS2_BIOS"));
+        fs::write(&bios, [0; 16]).unwrap();
+        assert!(load().err().unwrap().contains("4 MiB"));
+        let mut rom = vec![0; ROM_BYTES];
+        rom[0] = 13;
+        fs::write(&bios, rom).unwrap();
+        fs::write(&iso, [0; 16]).unwrap();
+        assert!(load().is_err());
+        let mut disc = vec![0; 17 * 2048];
+        let pvd = &mut disc[16 * 2048..];
+        pvd[..7].copy_from_slice(b"\x01CD001\x01");
+        pvd[80] = 17;
+        pvd[87] = 17;
+        pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+        fs::write(&iso, disc).unwrap();
+        let mut adapter = load().unwrap();
+        assert_eq!(adapter.title(), "test");
+        assert_eq!(adapter.bios_path(), bios);
+        adapter.step_frame().unwrap();
+        assert!(adapter.halted());
+        adapter.step_frame().unwrap();
+        let frame = adapter.frame();
+        assert_eq!(frame.format, PixelFormat::Rgb24);
+        assert_eq!(frame.data.len(), frame.width * frame.height * 3);
+    }
+
+    #[test]
+    fn port_one_buttons_tap_release_and_focus_loss() {
+        use VirtualButton::*;
+        let mut adapter = Ps2Adapter {
+            machine: Machine::from_bios(&vec![0; ROM_BYTES]).unwrap(),
+            bios: PathBuf::new(),
+            title: String::new(),
+            buttons: 0,
+            taps: 0,
+            field_start: true,
+            halted: false,
+        };
+        adapter.set_button(2, Start, true);
+        adapter.set_button(1, C, true);
+        assert_eq!(adapter.buttons, 0);
+        for (button, bit) in [
+            (Select, 0),
+            (Start, 3),
+            (Up, 4),
+            (Right, 5),
+            (Down, 6),
+            (Left, 7),
+            (L2, 8),
+            (R2, 9),
+            (L, 10),
+            (R, 11),
+            (X, 12),
+            (A, 13),
+            (B, 14),
+            (Y, 15),
+        ] {
+            adapter.set_button(1, button, true);
+            assert_eq!(adapter.buttons, 1 << bit);
+            adapter.set_button(1, button, false);
+        }
+        assert_eq!(adapter.taps, 0xfff9);
+        adapter.release_input();
+        assert_eq!(adapter.taps, 0);
+        adapter.set_button(1, Start, true);
+        adapter.set_button(1, Down, true);
+        adapter.set_button(1, Down, false);
+        assert_eq!(adapter.buttons, 8);
+        assert_eq!(adapter.taps, 0x48);
+        assert!(!adapter.step_slice().unwrap());
+        assert_eq!(adapter.taps, 0);
+        adapter.release_input();
+        assert_eq!(adapter.buttons, 0);
+    }
+}

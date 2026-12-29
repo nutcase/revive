@@ -8,6 +8,7 @@ use super::n64::N64Adapter;
 use super::nes::NesAdapter;
 use super::pce::PceAdapter;
 use super::ps1::Ps1Adapter;
+use super::ps2::Ps2Adapter;
 use super::sega8::{MasterSystemAdapter, Sg1000Adapter};
 use super::snes::SnesAdapter;
 use crate::system::{
@@ -22,6 +23,7 @@ pub enum CoreInstance {
     MegaDrive(Box<MegaDriveAdapter>),
     Pce(Box<PceAdapter>),
     PlayStation(Box<Ps1Adapter>),
+    PlayStation2(Box<Ps2Adapter>),
     Nintendo64(Box<N64Adapter>),
     GameBoy(Box<GameBoyAdapter>),
     GameBoyAdvance(Box<GameBoyAdvanceAdapter>),
@@ -44,6 +46,9 @@ impl CoreInstance {
 
         let mut core = match system {
             SystemKind::PlayStation => Ps1Adapter::load(path).map(Box::new).map(Self::PlayStation),
+            SystemKind::PlayStation2 => {
+                Ps2Adapter::load(path).map(Box::new).map(Self::PlayStation2)
+            }
             SystemKind::Nintendo64 => N64Adapter::load(path).map(Box::new).map(Self::Nintendo64),
             SystemKind::Nes => NesAdapter::load(path).map(Box::new).map(Self::Nes),
             SystemKind::Snes => SnesAdapter::load_with_audio(path, audio_enabled)
@@ -74,6 +79,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.set_audio_output_enabled(audio_enabled),
             Self::Pce(adapter) => adapter.set_audio_output_enabled(audio_enabled),
             Self::PlayStation(adapter) => adapter.set_audio_output_enabled(audio_enabled),
+            Self::PlayStation2(_) => {}
             Self::Nintendo64(adapter) => adapter.set_audio_output_enabled(audio_enabled),
             Self::GameBoy(adapter) => adapter.set_audio_output_enabled(audio_enabled),
             Self::GameBoyAdvance(adapter) => adapter.set_audio_output_enabled(audio_enabled),
@@ -91,6 +97,7 @@ impl CoreInstance {
             Self::MegaDrive(_) => SystemKind::MegaDrive,
             Self::Pce(_) => SystemKind::Pce,
             Self::PlayStation(_) => SystemKind::PlayStation,
+            Self::PlayStation2(_) => SystemKind::PlayStation2,
             Self::Nintendo64(_) => SystemKind::Nintendo64,
             Self::GameBoy(adapter) => adapter.system(),
             Self::GameBoyAdvance(_) => SystemKind::GameBoyAdvance,
@@ -114,6 +121,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.title(),
             Self::Pce(adapter) => adapter.title(),
             Self::PlayStation(adapter) => adapter.title(),
+            Self::PlayStation2(adapter) => adapter.title(),
             Self::Nintendo64(adapter) => adapter.title(),
             Self::GameBoy(adapter) => adapter.title(),
             Self::GameBoyAdvance(adapter) => adapter.title(),
@@ -129,6 +137,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.step_frame(),
             Self::Pce(adapter) => adapter.step_frame(),
             Self::PlayStation(adapter) => adapter.step_frame(),
+            Self::PlayStation2(adapter) => adapter.step_frame(),
             Self::Nintendo64(adapter) => adapter.step_frame(),
             Self::GameBoy(adapter) => adapter.step_frame(),
             Self::GameBoyAdvance(adapter) => adapter.step_frame(),
@@ -144,6 +153,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.frame(),
             Self::Pce(adapter) => adapter.frame(),
             Self::PlayStation(adapter) => adapter.frame(),
+            Self::PlayStation2(adapter) => adapter.frame(),
             Self::Nintendo64(adapter) => adapter.frame(),
             Self::GameBoy(adapter) => adapter.frame(),
             Self::GameBoyAdvance(adapter) => adapter.frame(),
@@ -159,6 +169,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.audio_spec(),
             Self::Pce(adapter) => adapter.audio_spec(),
             Self::PlayStation(adapter) => adapter.audio_spec(),
+            Self::PlayStation2(_) => AudioSpec::default(),
             Self::Nintendo64(adapter) => adapter.audio_spec(),
             Self::GameBoy(adapter) => adapter.audio_spec(),
             Self::GameBoyAdvance(adapter) => adapter.audio_spec(),
@@ -174,6 +185,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.configure_audio_output(sample_rate_hz),
             Self::Pce(adapter) => adapter.configure_audio_output(sample_rate_hz),
             Self::PlayStation(adapter) => adapter.configure_audio_output(sample_rate_hz),
+            Self::PlayStation2(_) => {}
             Self::Nintendo64(adapter) => adapter.configure_audio_output(sample_rate_hz),
             Self::GameBoy(adapter) => adapter.configure_audio_output(sample_rate_hz),
             Self::GameBoyAdvance(adapter) => adapter.configure_audio_output(sample_rate_hz),
@@ -189,6 +201,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.drain_audio_i16(out),
             Self::Pce(adapter) => adapter.drain_audio_i16(out),
             Self::PlayStation(adapter) => adapter.drain_audio_i16(out),
+            Self::PlayStation2(_) => out.clear(),
             Self::Nintendo64(adapter) => adapter.drain_audio_i16(out),
             Self::GameBoy(adapter) => adapter.drain_audio_i16(out),
             Self::GameBoyAdvance(adapter) => adapter.drain_audio_i16(out),
@@ -204,6 +217,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.set_button(player, button, pressed),
             Self::Pce(adapter) => adapter.set_button(player, button, pressed),
             Self::PlayStation(adapter) => adapter.set_button(player, button, pressed),
+            Self::PlayStation2(adapter) => adapter.set_button(player, button, pressed),
             Self::Nintendo64(adapter) => adapter.set_button(player, button, pressed),
             Self::GameBoy(adapter) => adapter.set_button(player, button, pressed),
             Self::GameBoyAdvance(adapter) => adapter.set_button(player, button, pressed),
@@ -219,6 +233,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.set_stick(player, x, y),
             Self::Pce(adapter) => adapter.set_stick(player, x, y),
             Self::PlayStation(adapter) => adapter.set_stick(player, x, y),
+            Self::PlayStation2(_) => {}
             Self::Nintendo64(adapter) => adapter.set_stick(player, x, y),
             Self::GameBoy(adapter) => adapter.set_stick(player, x, y),
             Self::GameBoyAdvance(adapter) => adapter.set_stick(player, x, y),
@@ -234,6 +249,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.memory_regions(),
             Self::Pce(adapter) => adapter.memory_regions(),
             Self::PlayStation(adapter) => adapter.memory_regions(),
+            Self::PlayStation2(_) => Vec::new(),
             Self::Nintendo64(adapter) => adapter.memory_regions(),
             Self::GameBoy(adapter) => adapter.memory_regions(),
             Self::GameBoyAdvance(adapter) => adapter.memory_regions(),
@@ -249,6 +265,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.read_memory(region_id),
             Self::Pce(adapter) => adapter.read_memory(region_id),
             Self::PlayStation(adapter) => adapter.read_memory(region_id),
+            Self::PlayStation2(_) => None,
             Self::Nintendo64(adapter) => adapter.read_memory(region_id),
             Self::GameBoy(adapter) => adapter.read_memory(region_id),
             Self::GameBoyAdvance(adapter) => adapter.read_memory(region_id),
@@ -264,6 +281,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.write_memory_byte(region_id, offset, value),
             Self::Pce(adapter) => adapter.write_memory_byte(region_id, offset, value),
             Self::PlayStation(adapter) => adapter.write_memory_byte(region_id, offset, value),
+            Self::PlayStation2(_) => false,
             Self::Nintendo64(adapter) => adapter.write_memory_byte(region_id, offset, value),
             Self::GameBoy(adapter) => adapter.write_memory_byte(region_id, offset, value),
             Self::GameBoyAdvance(adapter) => adapter.write_memory_byte(region_id, offset, value),
@@ -279,6 +297,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.save_state_to_slot(slot),
             Self::Pce(adapter) => adapter.save_state_to_slot(slot),
             Self::PlayStation(adapter) => adapter.save_state_to_slot(slot),
+            Self::PlayStation2(_) => Err("PS2 save states are unavailable".into()),
             Self::Nintendo64(adapter) => adapter.save_state_to_slot(slot),
             Self::GameBoy(adapter) => adapter.save_state_to_slot(slot),
             Self::GameBoyAdvance(adapter) => adapter.save_state_to_slot(slot),
@@ -294,6 +313,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.load_state_from_slot(slot),
             Self::Pce(adapter) => adapter.load_state_from_slot(slot),
             Self::PlayStation(adapter) => adapter.load_state_from_slot(slot),
+            Self::PlayStation2(_) => Err("PS2 save states are unavailable".into()),
             Self::Nintendo64(adapter) => adapter.load_state_from_slot(slot),
             Self::GameBoy(adapter) => adapter.load_state_from_slot(slot),
             Self::GameBoyAdvance(adapter) => adapter.load_state_from_slot(slot),
@@ -309,6 +329,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.flush_persistent_save(),
             Self::Pce(adapter) => adapter.flush_persistent_save(),
             Self::PlayStation(adapter) => adapter.flush_persistent_save(),
+            Self::PlayStation2(_) => Ok(()),
             Self::Nintendo64(adapter) => adapter.flush_persistent_save(),
             Self::GameBoy(adapter) => adapter.flush_persistent_save(),
             Self::GameBoyAdvance(adapter) => adapter.flush_persistent_save(),

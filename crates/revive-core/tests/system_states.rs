@@ -93,6 +93,7 @@ fn all_system_states() {
                     SystemKind::GameBoyColor => ("gameboy", "gbc"),
                     SystemKind::GameBoyAdvance => ("gameboy", "gba"),
                     SystemKind::PlayStation => ("ps1", "zip"),
+                    SystemKind::PlayStation2 => continue, // No save states yet.
                     SystemKind::Nintendo64 => ("nintendo64", "z64"),
                 };
                 let mut sources: Vec<_> = fs::read_dir(root.join(dir))

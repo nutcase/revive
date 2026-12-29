@@ -2,11 +2,12 @@
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
+pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
 pub(super) struct Graphics {
     state: GsState,
     pub pixels: Vec<u8>,
-    field_ticks: u32,
+    pub field_ticks: u32,
     csr: u32,
     dirty: bool,
     pub frames: u64,
@@ -78,7 +79,7 @@ impl Graphics {
     // Approximate NTSC fields using one EE clock per interpreted step.
     pub fn tick(&mut self) -> bool {
         self.field_ticks += 1;
-        if self.field_ticks < 4_920_115 {
+        if self.field_ticks < FIELD_TICKS {
             return false;
         }
         self.field_ticks = 0;

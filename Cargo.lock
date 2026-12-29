@@ -2172,6 +2172,7 @@ dependencies = [
  "nes-emulator",
  "pce-core",
  "ps1-core",
+ "ps2-core",
  "sg1000-core",
  "sha2",
  "snes-core",

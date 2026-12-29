@@ -1,8 +1,9 @@
 # PS2 CPU and graphics experiment
 
-This is a standalone Rust workspace member with no dependencies. Revive's SDL
-launcher does not yet offer PS2. The Rust tests and the two synthetic demos
-run offline without firmware.
+This dependency-free Rust core also runs in the
+[Revive GUI](../../../README.md#playstation-2-experimental) for ISO files.
+Standalone probes remain available. The Rust tests and the two synthetic
+demos run offline without firmware.
 The optional BIOS and ISO regressions use a local copy of OpenPS2BIOS.
 
 ## Boot OpenPS2BIOS
