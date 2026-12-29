@@ -45,6 +45,20 @@ pub fn divide(a: f32, b: f32) -> u32 {
         finite((a / b).to_bits())
     }
 }
+
+// DIV, SQRT and RSQRT select scalar components independently of the
+// destination mask. Micro mode supplies the vectors from before the pair.
+pub(super) fn quotient(op: u32, fs: u128, ft: u128) -> u32 {
+    let s = number((fs >> (((op >> 21) & 3) * 32)) as u32);
+    let t = number((ft >> (((op >> 23) & 3) * 32)) as u32);
+    match op & 3 {
+        0 => divide(s, t),
+        1 => t.abs().sqrt().to_bits(),
+        2 => divide(s, t.abs().sqrt()),
+        _ => unreachable!(),
+    }
+}
+
 pub(super) type Control = (u32, u128, u32, u32, u16, u32);
 impl Vu0 {
     pub fn control(&self) -> Control {
@@ -114,13 +128,7 @@ impl Vu0 {
             return Ok(());
         }
         if function >= 0x3c && matches!(extended, 0x38..=0x3a) {
-            let s = number((fs >> (((op >> 21) & 3) * 32)) as u32);
-            let t = number((ft >> (((op >> 23) & 3) * 32)) as u32);
-            self.q = match extended {
-                0x38 => divide(s, t),
-                0x39 => t.abs().sqrt().to_bits(),
-                _ => divide(s, t.abs().sqrt()),
-            };
+            self.q = quotient(op, fs, ft);
             return Ok(());
         }
         if function >= 0x3c && extended == 0x40 {

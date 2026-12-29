@@ -54,6 +54,9 @@ impl Vu1 {
             let old_clip = self.vf.clip;
             let old_mac = self.vf.mac;
             let old_s = self.vf.read((lo >> 11 & 31) as usize);
+            // A paired upper instruction can overwrite the divisor while
+            // itself reading Q. Latch both inputs before committing either.
+            let old_t = self.vf.read((lo >> 16 & 31) as usize);
             self.vf
                 .execute(hi)
                 .map_err(|e| format!("VU upper at {pc:#05x}: {e}"))?;
@@ -208,11 +211,10 @@ impl Vu1 {
                         }
                         self.vf.write(t, result);
                     }
-                    0x40 if matches!(
-                        lo & 0x7ff,
-                        0x43c | 0x43d | 0x43e | 0x43f | 0x3bc | 0x3bd | 0x3be | 0x3bf | 0x33d
-                    ) =>
-                    {
+                    0x40 if matches!(lo & 0x7ff, 0x3bc..=0x3be) => {
+                        self.vf.q = crate::vu0::quotient(lo, old_s, old_t);
+                    }
+                    0x40 if matches!(lo & 0x7ff, 0x43c..=0x43f | 0x3bf | 0x33d) => {
                         self.vf.execute(lo)?
                     }
                     0x40 if lo & 0x7ff == 0x6bc => self.vi[t & 15] = self.top,
@@ -264,6 +266,29 @@ impl Vu1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_division_reads_both_old_vectors_and_preserves_q_for_upper() {
+        // MULq.xy vf2, vf3, Q writes both possible source lanes of the
+        // lower instruction. It must still multiply by the incoming Q.
+        let upper = 0x4000_0000u32 | (12 << 21) | (3 << 11) | (2 << 6) | 0x1c;
+        let xy = |x: f32, y: f32| u128::from(x.to_bits()) | (u128::from(y.to_bits()) << 32);
+        for (op, expected) in [(0x3bc, 3.0f32), (0x3bd, 2.0), (0x3be, 6.0)] {
+            let mut vu = Vu1::default();
+            vu.vf.q = 5.0f32.to_bits();
+            vu.vf.write(2, xy(12., 4.));
+            vu.vf.write(3, xy(7., 8.));
+            // DIV / SQRT / RSQRT with vf2.x and vf2.y.
+            let lower = 0x8000_0000u32 | (1 << 23) | (2 << 16) | (2 << 11) | op;
+            let mut code = vec![0; 16384];
+            code[..4].copy_from_slice(&lower.to_le_bytes());
+            code[4..8].copy_from_slice(&upper.to_le_bytes());
+            code[8..16].copy_from_slice(&0x0000_02ff_8000_03bfu64.to_le_bytes());
+            vu.run(&code, &mut Vec::new(), Some(0)).unwrap();
+            assert_eq!(vu.vf.read(2), xy(35., 40.));
+            assert_eq!(f32::from_bits(vu.vf.q), expected);
+        }
+    }
 
     #[test]
     fn vector_transfers_preserve_unselected_words_and_wrap_addresses() {
