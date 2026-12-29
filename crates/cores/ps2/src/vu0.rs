@@ -138,6 +138,17 @@ impl Vu0 {
             self.commit_result(op, function, to_acc, dest, value);
             return Ok(());
         }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if SIMD && function >= 0x3c && matches!(extended, 0x10..=0x17) {
+            // SAFETY: NEON is enabled for this target.
+            let value = unsafe { self.convert(extended, op, fs, result) };
+            self.write(dest, value);
+            return Ok(());
+        }
         // Destination mask bits 24..21 select x, y, z and w in that order.
         for lane in 0..4 {
             if op & (1 << (24 - lane)) == 0 {

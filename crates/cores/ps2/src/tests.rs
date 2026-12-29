@@ -1237,7 +1237,14 @@ fn double_resolution_uses_independent_samples_and_keeps_native_state() {
     assert_eq!(pixels[4], [255, 0, 0]);
     assert_eq!(pixels[5], [0; 3]); // sample (12,12) outside the triangle
     assert!(enhanced.save_state().unwrap() == native);
+    let frame = enhanced.enhanced_frame_id().unwrap();
+    enhanced.gs.field_ticks = gs::FIELD_TICKS - 1;
+    enhanced.tick_devices().unwrap();
+    assert_eq!(enhanced.enhanced_frame_id(), Some(frame));
+    draw(&mut enhanced);
+    assert_ne!(enhanced.enhanced_frame_id(), Some(frame));
     enhanced.load_state(&native).unwrap();
+    assert_eq!(enhanced.enhanced_frame_id(), None);
     assert_eq!(enhanced.dimensions(), (2, 2));
     assert_eq!(enhanced.rgb(), m.rgb());
     draw(&mut enhanced);

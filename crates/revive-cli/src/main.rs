@@ -287,6 +287,7 @@ fn run_sdl_loop(
     let mut ps2_status = String::new();
     let started = std::time::Instant::now();
     let mut core_changed = true;
+    let mut uploaded_ps2_frame = None;
     let mut was_paused = false;
     let mut profiler = FrameProfiler::from_env();
     let mut pending_event = None;
@@ -385,10 +386,14 @@ fn run_sdl_loop(
                     window.set_title(&format!("{window_title}{status}"))?;
                     ps2_status = status;
                 }
+                // Audio and input still advance every field. Only the
+                // completed 2x scanout is stable between GS redraws.
+                let frame = ps2.enhanced_frame_id();
+                core_changed |= frame.is_none() || frame != uploaded_ps2_frame;
             } else {
                 core.step_frame()?;
+                core_changed = true;
             }
-            core_changed = true;
         }
         core_changed |= apply_cheats(core, &cheats);
 
@@ -405,12 +410,21 @@ fn run_sdl_loop(
         redraw_requested |= core_changed;
         if core_changed && !minimized {
             render_state.upload_core_frame(core, &mut window, cheat_panel.is_visible());
+            if let CoreInstance::PlayStation2(ps2) = core {
+                uploaded_ps2_frame = ps2.enhanced_frame_id();
+            }
             cheat_panel.invalidate_memory();
             core_changed = false;
         }
 
         profiler.end(Stage::Upload, upload_started);
-        let presented = !minimized && (!paused || redraw_requested || repaint.due());
+        let presented = !minimized
+            && (redraw_requested
+                || (!paused
+                    && (uploaded_ps2_frame.is_none()
+                        || cheat_panel.is_visible()
+                        || hud_toast.is_visible()))
+                || repaint.due());
         if presented {
             redraw_requested = false;
             repaint.begin_frame();

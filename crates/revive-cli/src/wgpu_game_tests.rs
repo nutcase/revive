@@ -87,6 +87,15 @@ fn gpu_cubic_rgb_interpolates_channels_and_clamps_edges() {
             assert!(a.abs_diff(b) <= 1, "pixel {i}: {a} != {b}");
         }
     }
+    // Switching between sRGB color and the cubic RGB source at a
+    // constant size must select the right view, pipeline and row pitch.
+    let rgba = [64, 32, 192, 255].repeat(4);
+    renderer.upload_frame(&device, &queue, &rgba, 2, 2, PixelFormat::Rgba8888);
+    let other = read_pixels(&device, &queue, &mut renderer, 2, 2);
+    assert!(other.iter().zip(rgba).all(|(&a, b)| a.abs_diff(b) <= 1));
+    renderer.upload_frame(&device, &queue, &corners, 2, 2, PixelFormat::Rgb24);
+    assert_eq!(read_pixels(&device, &queue, &mut renderer, 3, 3), pixels);
+
     // A one-texel white stroke at 3x scale. The inner taps at a third
     // of a texel from its center retain 7/9 of the peak intensity.
     let mut line = [0; 5 * 3];
@@ -214,9 +223,14 @@ fn benchmark_rgb_upload_and_render() {
     eprintln!("GPU: {:?}", adapter.get_info());
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-    let rgb: Vec<u8> = (0..320 * 240 * 3).map(|i| (i * 37) as u8).collect();
-    let mut rgba = vec![0u8; 320 * 240 * 4];
-    for (width, height) in [(320, 240), (1280, 960)] {
+    for (src_w, src_h, width, height) in [
+        (320, 240, 320, 240),
+        (320, 240, 1280, 960),
+        (1024, 894, 960, 720),
+        (1024, 894, 1920, 1440),
+    ] {
+        let rgb: Vec<u8> = (0..src_w * src_h * 3).map(|i| (i * 37) as u8).collect();
+        let mut rgba = vec![0u8; src_w * src_h * 4];
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rgb_benchmark"),
             size: wgpu::Extent3d {
@@ -248,8 +262,8 @@ fn benchmark_rgb_upload_and_render() {
                         &device,
                         &queue,
                         black_box(&rgb),
-                        320,
-                        240,
+                        src_w,
+                        src_h,
                         PixelFormat::Rgb24,
                     );
                 } else {
@@ -262,7 +276,14 @@ fn benchmark_rgb_upload_and_render() {
                         dst[..3].copy_from_slice(src);
                         dst[3] = 255;
                     }
-                    renderer.upload_frame(&device, &queue, &rgba, 320, 240, PixelFormat::Rgba8888);
+                    renderer.upload_frame(
+                        &device,
+                        &queue,
+                        &rgba,
+                        src_w,
+                        src_h,
+                        PixelFormat::Rgba8888,
+                    );
                 }
                 let uploaded = start.elapsed();
                 let mut encoder = device.create_command_encoder(&Default::default());
@@ -293,7 +314,7 @@ fn benchmark_rgb_upload_and_render() {
                     total_time += start.elapsed();
                 }
             }
-            eprintln!("RGB target={width}x{height} packed={packed} filter={filter:?}: upload={:?}/frame synchronized_total={:?}/frame", upload_time/100, total_time/100);
+            eprintln!("RGB source={src_w}x{src_h} target={width}x{height} packed={packed} filter={filter:?}: upload={:?}/frame synchronized_total={:?}/frame", upload_time/100, total_time/100);
         }
     }
 }

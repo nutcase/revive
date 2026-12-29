@@ -61,14 +61,20 @@ fn cubic_weights(t: f32) -> vec4<f32> {
                            t + 4.0*t2 - 3.0*t3, -t2 + t3);
 }
 
+// The 16-tap cubic kernel reads one linear UNORM texel for each
+// RGB triple. Keep the original sRGB transfer after interpolation.
+fn cubic_texel(x: i32, y: i32) -> vec3<f32> {
+    return textureLoad(game_texture, vec2<i32>(x, y), 0).rgb;
+}
+
 fn rgb_row(x: vec4<i32>, y: i32, w: vec4<f32>) -> vec3<f32> {
-    return load_rgb(vec2<i32>(x.x,y)) * w.x + load_rgb(vec2<i32>(x.y,y)) * w.y
-         + load_rgb(vec2<i32>(x.z,y)) * w.z + load_rgb(vec2<i32>(x.w,y)) * w.w;
+    return cubic_texel(x.x,y) * w.x + cubic_texel(x.y,y) * w.y
+         + cubic_texel(x.z,y) * w.z + cubic_texel(x.w,y) * w.w;
 }
 
 @fragment
 fn fs_rgb_cubic(in: VertexOut) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(game_texture)) / vec2<i32>(3, 1);
+    let size = vec2<i32>(textureDimensions(game_texture));
     let pos = clamp(in.uv * vec2<f32>(size) - vec2<f32>(0.5),
                     vec2<f32>(0.0), vec2<f32>(size) - vec2<f32>(1.0));
     let base = vec2<i32>(floor(pos));
@@ -109,6 +115,7 @@ pub(crate) struct WgpuGameRenderer {
     texture_size: (usize, usize),
     texture_format: wgpu::TextureFormat,
     rgb_pipeline: wgpu::RenderPipeline,
+    cubic_rgba: Option<Vec<u8>>,
     display_aspect: Option<(u32, u32)>,
 }
 
@@ -219,6 +226,7 @@ impl WgpuGameRenderer {
             texture_size: (0, 0),
             texture_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             rgb_pipeline,
+            cubic_rgba: matches!(rgb_filter, RgbFilter::Cubic).then(Vec::new),
             display_aspect: None,
         }
     }
@@ -238,6 +246,7 @@ impl WgpuGameRenderer {
     ) {
         let texture_format = match format {
             PixelFormat::Bgra8888 => wgpu::TextureFormat::Bgra8UnormSrgb,
+            PixelFormat::Rgb24 if self.cubic_rgba.is_some() => wgpu::TextureFormat::Rgba8Unorm,
             PixelFormat::Rgb24 => wgpu::TextureFormat::R8Unorm,
             PixelFormat::Rgba8888 => wgpu::TextureFormat::Rgba8UnormSrgb,
         };
@@ -245,9 +254,24 @@ impl WgpuGameRenderer {
             self.create_texture(device, width, height, texture_format);
         }
 
-        // Packed RGB bytes are uploaded directly. Unpack and sRGB decoding
-        // happen in the fragment shader, without changing core/state layouts.
-        let packed_rgb = format == PixelFormat::Rgb24;
+        // Nearest sampling needs just three byte reads. For cubic, expand
+        // once per source pixel instead of three loads per tap per output.
+        let data = if texture_format == wgpu::TextureFormat::Rgba8Unorm {
+            let rgba = self.cubic_rgba.as_mut().unwrap();
+            rgba.resize(width * height * 4, 0);
+            for (src, dst) in data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[0], src[1], src[2], 255];
+            }
+            &rgba[..]
+        } else {
+            data
+        };
+        let packed_rgb = texture_format == wgpu::TextureFormat::R8Unorm;
         let upload_width = width * if packed_rgb { 3 } else { 1 };
         let bytes_per_row = width * if packed_rgb { 3 } else { 4 };
 
@@ -302,11 +326,16 @@ impl WgpuGameRenderer {
         );
         queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
 
-        render_pass.set_pipeline(if self.texture_format == wgpu::TextureFormat::R8Unorm {
-            &self.rgb_pipeline
-        } else {
-            &self.pipeline
-        });
+        render_pass.set_pipeline(
+            if matches!(
+                self.texture_format,
+                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            ) {
+                &self.rgb_pipeline
+            } else {
+                &self.pipeline
+            },
+        );
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         render_pass.draw(0..6, 0..1);

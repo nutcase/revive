@@ -23,6 +23,23 @@ fn lanes(bits: u128) -> uint32x4_t {
 
 impl Vu0 {
     #[target_feature(enable = "neon")]
+    pub(super) fn convert(&self, ext: u32, op: u32, fs: u128, old: u128) -> u128 {
+        let scale = [1., 16., 4096., 32768.][(ext & 3) as usize];
+        let src = lanes(fs);
+        let value = if ext < 0x14 {
+            // All four divisors are powers of two. Nonzero results are normal.
+            vreinterpretq_u32_f32(vmulq_n_f32(
+                vcvtq_f32_s32(vreinterpretq_s32_u32(src)),
+                1. / scale,
+            ))
+        } else {
+            let scaled = vmulq_n_f32(vreinterpretq_f32_u32(finite(src)), scale);
+            vreinterpretq_u32_s32(vcvtq_s32_f32(scaled))
+        };
+        masked(value, op, old)
+    }
+
+    #[target_feature(enable = "neon")]
     pub(super) fn arithmetic(&self, function: u32, op: u32, fs: u128, ft: u128, old: u128) -> u128 {
         let a = vreinterpretq_f32_u32(finite(lanes(fs)));
         let rhs = match function {
@@ -42,13 +59,50 @@ impl Vu0 {
             0x18..=0x1c | 0x1e | 0x2a => vmulq_f32(a, b),
             _ => unreachable!(),
         };
-        let mask = vtstq_u32(
-            vdupq_n_u32(op >> 21),
-            lanes(0x00000001_00000002_00000004_00000008),
-        );
-        let bits = vbslq_u32(mask, finite(vreinterpretq_u32_f32(result)), lanes(old));
-        let halves = vreinterpretq_u64_u32(bits);
-        u128::from(vgetq_lane_u64::<0>(halves)) | (u128::from(vgetq_lane_u64::<1>(halves)) << 64)
+        masked(finite(vreinterpretq_u32_f32(result)), op, old)
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn masked(value: uint32x4_t, op: u32, old: u128) -> u128 {
+    let mask = vtstq_u32(
+        vdupq_n_u32(op >> 21),
+        lanes(0x00000001_00000002_00000004_00000008),
+    );
+    let bits = vbslq_u32(mask, value, lanes(old));
+    let halves = vreinterpretq_u64_u32(bits);
+    u128::from(vgetq_lane_u64::<0>(halves)) | (u128::from(vgetq_lane_u64::<1>(halves)) << 64)
+}
+
+#[test]
+fn conversions_match_scalar_for_every_mask_and_scale() {
+    for src in [
+        0x8000_0000_0000_0000_8000_0001_007f_ffff,
+        0x7f80_0000_ff80_0000_7fc0_0000_ff7f_ffff,
+        0x4eff_ffff_cf00_0000_bfc0_0000_3fff_ffff,
+        0x0000_0001_ffff_ffff_0100_0003_7fff_ffff,
+    ] {
+        for ext in 0x10..=0x17 {
+            for mask in 0..16 {
+                for dst in [0, 1, 2] {
+                    let op = (mask << 21)
+                        | (dst << 16)
+                        | (1 << 11)
+                        | ((ext >> 2) << 6)
+                        | 0x3c
+                        | (ext & 3);
+                    let mut scalar = Vu0::default();
+                    let mut simd = Vu0::default();
+                    for vu in [&mut scalar, &mut simd] {
+                        vu.write(1, src);
+                        vu.write(2, !src);
+                    }
+                    scalar.execute_lanes::<false>(op).unwrap();
+                    simd.execute(op).unwrap();
+                    assert_eq!(scalar.registers, simd.registers, "op={op:#x}");
+                }
+            }
+        }
     }
 }
 

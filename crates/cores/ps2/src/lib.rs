@@ -179,6 +179,12 @@ impl Machine {
         self.display_2x.as_ref().filter(|d| d.width != 0)
     }
 
+    /// Only a completed 2x frame is immutable across fields. Native RGB
+    /// can also change during a partial GIF packet. Reset on state load.
+    pub fn enhanced_frame_id(&self) -> Option<u64> {
+        self.enhanced().map(|display| display.generation)
+    }
+
     pub fn dimensions(&self) -> (usize, usize) {
         if let Some(d) = self.enhanced() {
             return (d.width, d.rgb.len() / 3 / d.width);

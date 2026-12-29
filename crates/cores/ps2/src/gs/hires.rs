@@ -18,6 +18,9 @@ pub(super) enum Command {
 
 type Batch = Arc<Vec<Command>>;
 const BATCH_SIZE: usize = 2048;
+// Let the EE finish bursts of GIF DMA while workers process a large
+// primitive. The shared queue holds at most 2 MiB of command payload.
+const QUEUE_BATCHES: usize = 32;
 
 #[derive(Clone, Default)]
 pub(crate) struct Feed {
@@ -76,6 +79,7 @@ pub(crate) struct Display2x {
     outputs: Vec<Receiver<Vec<u8>>>,
     pub rgb: Vec<u8>,
     pub width: usize,
+    pub generation: u64,
 }
 
 impl Display2x {
@@ -86,7 +90,7 @@ impl Display2x {
         for offset in [(-4, -4), (4, -4), (-4, 4), (4, 4)] {
             let mut gs = native.clone();
             gs.sample_offset = offset;
-            let (send, input) = mpsc::sync_channel(4);
+            let (send, input) = mpsc::sync_channel(QUEUE_BATCHES);
             let (output, recv) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name("ps2-gs".into())
@@ -103,6 +107,7 @@ impl Display2x {
             outputs,
             rgb: Vec::new(),
             width: 0,
+            generation: 0,
         })
     }
 
@@ -135,6 +140,7 @@ impl Display2x {
                 }
             }
         }
+        self.generation = self.generation.wrapping_add(1);
         Some(())
     }
 }

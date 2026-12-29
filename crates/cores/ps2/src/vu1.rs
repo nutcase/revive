@@ -92,21 +92,32 @@ impl Vu1 {
                             }
                         }
                         let off = addr(ptr);
-                        let mut bits = (if load { self.vf.read(t) } else { old_s }).to_le_bytes();
-                        for i in 0..4 {
-                            if lo & (1 << (24 - i)) == 0 {
-                                continue;
-                            }
-                            let a = &mut bits[i * 4..i * 4 + 4];
-                            let b = &mut data[off + i * 4..off + i * 4 + 4];
+                        let block = &mut data[off..off + 16];
+                        if (lo >> 21) & 15 == 15 {
                             if load {
-                                a.copy_from_slice(b)
+                                self.vf
+                                    .write(t, u128::from_le_bytes(block.try_into().unwrap()));
                             } else {
-                                b.copy_from_slice(a)
+                                block.copy_from_slice(&old_s.to_le_bytes());
                             }
-                        }
-                        if load {
-                            self.vf.write(t, u128::from_le_bytes(bits));
+                        } else {
+                            let mut bits =
+                                (if load { self.vf.read(t) } else { old_s }).to_le_bytes();
+                            for i in 0..4 {
+                                if lo & (1 << (24 - i)) == 0 {
+                                    continue;
+                                }
+                                let a = &mut bits[i * 4..i * 4 + 4];
+                                let b = &mut block[i * 4..i * 4 + 4];
+                                if load {
+                                    a.copy_from_slice(b)
+                                } else {
+                                    b.copy_from_slice(a)
+                                }
+                            }
+                            if load {
+                                self.vf.write(t, u128::from_le_bytes(bits));
+                            }
                         }
                     }
                     8 | 9 => {
@@ -253,6 +264,24 @@ impl Vu1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_transfers_preserve_unselected_words_and_wrap_addresses() {
+        let mut vu = Vu1::default();
+        let mut data = vec![0xff; 4096];
+        let mut code = vec![0; 4096];
+        vu.vi[1] = 255;
+        vu.vf.write(2, 0x00000004_00000003_00000002_00000001);
+        // SQ.xyzw vf2, 1(vi1), then LQ.xz vf3, 1(vi1).
+        code[..8].copy_from_slice(&0x4000_02ff_03e1_1001u64.to_le_bytes());
+        code[8..16].copy_from_slice(&0x0000_02ff_0143_0801u64.to_le_bytes());
+        vu.run(&code, &mut data, Some(0)).unwrap();
+        assert_eq!(&data[..16], &vu.vf.read(2).to_le_bytes());
+        assert_eq!(vu.vf.read(3), 0x00000000_00000003_00000000_00000001);
+        code[8..16].copy_from_slice(&0x0000_02ff_01e3_0801u64.to_le_bytes());
+        vu.run(&code, &mut data, Some(0)).unwrap();
+        assert_eq!(vu.vf.read(3), vu.vf.read(2));
+    }
 
     #[test]
     fn mtir_reads_selected_word_and_mfir_sign_extends_into_masked_lanes() {

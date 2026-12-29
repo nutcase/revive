@@ -101,13 +101,8 @@ pub(super) struct Depth {
     data: Vec<u8>,
 }
 impl Depth {
-    // None rejects the fragment. On a pass, defer the optional write
-    // until after the alpha test.
-    fn check(&self, ctx: usize, pos: usize, z: u32) -> Option<Option<(usize, u32)>> {
-        let test = self.test[ctx];
-        if test & (1 << 16) == 0 {
-            return Some(None);
-        }
+    #[inline]
+    fn address(&self, ctx: usize, pos: usize, z: u32) -> (usize, u32) {
         let buf = self.buffer[ctx];
         let z = z & match buf >> 24 & 15 {
             1 => 0xffffff,
@@ -115,6 +110,37 @@ impl Depth {
             _ => u32::MAX,
         };
         let at = (((buf as usize & 511) * 2048 + pos) & 0xfffff) * 4;
+        (at, z)
+    }
+
+    // Flat clears with ZTST=ALWAYS can overwrite the entire span at once.
+    fn fill(&mut self, ctx: usize, pos: usize, z: u32, mut count: usize) {
+        let (mut start, z) = self.address(ctx, pos, z);
+        while count != 0 {
+            let len = count.min((4194304 - start) / 4);
+            let end = start + len * 4;
+            if self.data.len() < end {
+                self.data.resize(end.next_multiple_of(8192), 0);
+            }
+            self.data[start..end]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(z.to_le_bytes());
+            count -= len;
+            start = 0;
+        }
+    }
+
+    // None rejects the fragment. On a pass, defer the optional write
+    // until after the alpha test.
+    #[inline(always)]
+    fn check(&self, ctx: usize, pos: usize, z: u32) -> Option<Option<(usize, u32)>> {
+        let test = self.test[ctx];
+        if test & (1 << 16) == 0 {
+            return Some(None);
+        }
+        let buf = self.buffer[ctx];
+        let (at, z) = self.address(ctx, pos, z);
         let old = self
             .data
             .get(at..at + 4)
@@ -139,6 +165,7 @@ impl Depth {
 // Resolve an indexed texel into the linear PSMCT32 upload that filled
 // its page. The two formats share physical 256-byte blocks and columns.
 // See GS User Manual section 8.3, page and column layouts.
+#[inline(always)]
 fn indexed_word(x: usize, y: usize, pitch: usize, four: bool) -> (usize, usize) {
     let page = (y >> if four { 7 } else { 6 }) * (pitch / 128).max(1) + (x >> 7);
     let (bx, by) = if four {
@@ -161,6 +188,19 @@ fn indexed_word(x: usize, y: usize, pitch: usize, four: bool) -> (usize, usize) 
     };
     (at * 4 + shift / 8, shift % 8)
 }
+
+// For a complete row of PSMT8 pages the page and block terms collapse
+// into the word coordinates. Keep the general mapping for row overflow.
+#[inline(always)]
+fn indexed8_offset(u: usize, v: usize, stride: usize) -> usize {
+    if u >= stride || !stride.is_multiple_of(128) {
+        return indexed_word(u, v, stride, false).0;
+    }
+    let word_y = (v >> 2) * 2 + (v & 1);
+    let word_x = (u >> 4) * 8 + ((u & 7) ^ (((v >> 1 ^ v >> 2) & 1) << 2));
+    (word_y * (stride / 2) + word_x) * 4 + (u >> 3 & 1) * 2 + (v >> 1 & 1)
+}
+
 impl GsState {
     fn drawable(&self) -> bool {
         if self.prim & 16 == 0 {
@@ -229,14 +269,17 @@ impl GsState {
         let vram = &mut self.vram;
         let at = base / 4 + offset;
         let mut dst = vram.as_chunks::<4>().0[at];
-        let tex = if MODE == INDEXED_ADD {
-            let u = u as usize & ((1 << (raster.tex >> 26 & 15)) - 1);
-            let v = v as usize & ((1 << (raster.tex >> 30 & 15)) - 1);
-            let i = vram
-                .get(raster.base + v * raster.stride + u)
-                .copied()
-                .unwrap_or(0) as usize;
-            let addr = ((raster.tex >> 37) & 0x3fff) as usize * 64 + palette_entry(i, true);
+        let tex = if MODE != RGBA_OVER {
+            let offset = if MODE == INDEXED_OVER {
+                indexed8_offset(raster.coord(u, 0), raster.coord(v, 1), raster.stride)
+            } else {
+                let u = u as usize & ((1 << (raster.tex >> 26 & 15)) - 1);
+                let v = v as usize & ((1 << (raster.tex >> 30 & 15)) - 1);
+                v * raster.stride + u
+            };
+            let index = vram.get(raster.base + offset).copied().unwrap_or(0);
+            let addr =
+                ((raster.tex >> 37) & 0x3fff) as usize * 64 + palette_entry(index as usize, true);
             vram.as_chunks::<4>()
                 .0
                 .get(addr)
@@ -256,18 +299,26 @@ impl GsState {
                 .copied()
                 .unwrap_or_default()
         };
-        let alpha = if MODE == INDEXED_ADD {
+        let alpha = if MODE != RGBA_OVER {
             ((tex[3] as u32 * color[3] as u32) >> 7).min(255)
         } else {
             u32::from(tex[3])
         };
         if alpha != 0 {
-            if MODE == INDEXED_ADD {
-                for k in 0..3 {
-                    let src = ((tex[k] as u32 * color[k] as u32) >> 7).min(255);
-                    dst[k] = (u32::from(dst[k]) + ((src * alpha) >> 7)).min(255) as u8;
+            if MODE != RGBA_OVER {
+                let mut src = std::array::from_fn(|k| {
+                    ((tex[k] as u32 * color[k] as u32) >> 7).min(255) as u8
+                });
+                src[3] = alpha as u8;
+                if MODE == INDEXED_ADD {
+                    for k in 0..3 {
+                        dst[k] =
+                            (u32::from(dst[k]) + ((u32::from(src[k]) * alpha) >> 7)).min(255) as u8;
+                    }
+                    dst[3] = alpha as u8;
+                } else {
+                    blend_pixel(&mut dst, src);
                 }
-                dst[3] = alpha as u8;
             } else {
                 blend_pixel(&mut dst, tex);
             }
@@ -650,6 +701,7 @@ fn blend_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
 const GENERAL: u8 = 0;
 const INDEXED_ADD: u8 = 1;
 const RGBA_OVER: u8 = 2;
+const INDEXED_OVER: u8 = 3;
 
 struct Triangle {
     a: Vertex,
@@ -1309,8 +1361,8 @@ impl Graphics {
             area = -area;
         }
         // A zero-alpha fragment is discarded for both blending and
-        // the GREATER 0 alpha test. These paths share coverage and depth
-        // interpolation with the full shader.
+        // the GREATER 0 alpha test. As in shade(), a nonzero AFAIL
+        // currently allows writes even when the alpha test fails.
         let flat = self.state.prim & 8 == 0 || (a.color == b.color && b.color == c.color);
         let tri = Triangle {
             a,
@@ -1322,9 +1374,12 @@ impl Graphics {
         };
         if let Some((_, _, 0)) = target
             && raster.prim & 0x150 == 0x50
-            && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd)
+            && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0)
         {
             let format = raster.tex >> 20 & 63;
+            if format == 0x13 && raster.layout & 0x8000 != 0 && raster.blend != 0x48 {
+                return self.rasterize::<INDEXED_OVER>(tri, &raster);
+            }
             if format == 0x13
                 && raster.layout & 0x8000 == 0
                 && raster.clamp & 15 == 0
@@ -1535,15 +1590,12 @@ impl Graphics {
                     && self.state.depth.buffer[ctx] >> 32 == 0
                     && let Some((_, stride, _)) = target
                 {
-                    for x in x0_px..x1_px {
-                        if let Some(write) =
-                            self.state
-                                .depth
-                                .check(ctx, y as usize * stride + x as usize, z)
-                        {
-                            self.state.depth.store(write);
-                        }
-                    }
+                    self.state.depth.fill(
+                        ctx,
+                        y as usize * stride + x0_px as usize,
+                        z,
+                        pixels.len(),
+                    );
                 }
                 let mask = (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) as u32;
                 if mask & 0xffffff == 0 {
@@ -1661,8 +1713,40 @@ mod tests {
     }
 
     #[test]
+    fn tiled_indices_match_page_mapping() {
+        for pitch in [64, 128, 192, 256, 384, 512] {
+            for y in 0..140 {
+                for x in 0..pitch + 32 {
+                    assert_eq!(
+                        indexed8_offset(x, y, pitch),
+                        indexed_word(x, y, pitch, false).0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depth_clear_matches_individual_writes_including_wraparound() {
+        for format in [0, 1, 2, 10] {
+            let mut fast = Depth::default();
+            fast.buffer[1] = (format << 24) | 511;
+            fast.test[1] = 3 << 16;
+            let mut reference = fast.clone();
+            let z = 0x76543210;
+            fast.fill(1, 2027, z, 64);
+            for pos in 2027..2091 {
+                let write = reference.check(1, pos, z).unwrap();
+                reference.store(write);
+            }
+            assert!(fast.data == reference.data);
+        }
+    }
+
+    #[test]
     fn blended_triangles_match_general_shader_and_depth() {
-        for indexed in [true, false] {
+        for mode in [INDEXED_ADD, RGBA_OVER, INDEXED_OVER] {
+            let indexed = mode != RGBA_OVER;
             let make = || {
                 let mut gs = Graphics::new();
                 gs.frame[0] = 1 | (1 << 16);
@@ -1672,11 +1756,17 @@ mod tests {
                 st.tex0 = (3 << 26) | (3 << 30) | (1 << 34);
                 if indexed {
                     st.tex0 |= (0x13 << 20) | (1 << 37);
-                    st.blend[0] = 0x48;
+                    if mode == INDEXED_OVER {
+                        st.tex0 |= 2 << 14;
+                        st.pitches.insert(0, 0x8000);
+                        st.clamp[0] = 15 | (127 << 4) | (63 << 24);
+                    } else {
+                        st.blend[0] = 0x48;
+                    }
                 } else {
                     st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                 }
-                st.depth.test[0] = (7 << 16) | 0xd;
+                st.depth.test[0] = (7 << 16) | if mode == INDEXED_OVER { 0x1001 } else { 0xd };
                 st.vram = (0..16384).map(|i| (i * 37 + i / 4) as u8).collect();
                 gs
             };

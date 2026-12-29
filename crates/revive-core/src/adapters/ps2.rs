@@ -111,6 +111,9 @@ impl Ps2Adapter {
     pub fn set_double_resolution(&mut self, enabled: bool) {
         self.machine.set_double_resolution(enabled);
     }
+    pub fn enhanced_frame_id(&self) -> Option<u64> {
+        self.machine.enhanced_frame_id()
+    }
     pub fn waiting_for_video(&self) -> bool {
         self.machine.drawn_fields() < 2
     }
