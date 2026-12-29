@@ -4,7 +4,13 @@ use crate::{Machine, timer::Timer};
 pub const GIF_FIFO: u32 = 0x1000_6000;
 const DMA_START: u32 = 1 << 8;
 const D2_DONE: u32 = 1 << 2;
-const UART_LIMIT: usize = 64 * 1024;
+
+// Host diagnostics must not stop guest execution when the capture fills.
+pub(super) fn capture_console(output: &mut Vec<u8>, value: u32) {
+    if output.len() < 64 * 1024 {
+        output.push(value as u8);
+    }
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Io {
@@ -640,12 +646,7 @@ impl Io {
             }
             0x1000_f000 => self.status &= !value,
             0x1000_f010 => self.mask ^= value & 0x7fff,
-            0x1000_f180 => {
-                if self.console.len() >= UART_LIMIT {
-                    return Err("console capture limit reached".into());
-                }
-                self.console.push(value as u8);
-            }
+            0x1000_f180 => capture_console(&mut self.console, value),
             0x1000_f430 => {
                 if (value >> 16) & 0xfff == 0x21
                     && value & 0x3c0 == 0x40

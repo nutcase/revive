@@ -674,27 +674,23 @@ REVIVE_PS1_TEST_ROM="roms/ps1/Momotarou Densetsu (Japan).zip" \
 ## PlayStation 2 (experimental)
 
 Use the [Revive OpenPS2BIOS build instructions](crates/cores/ps2/README.md#digital-pad-and-diagnostic-menu).
-Keep `OpenPS2BIOS-0.8-revive.bin` next to the ISO or in `roms/ps2/` under the
-working directory. The adjacent file has priority. `REVIVE_PS2_BIOS` overrides
-both locations with a path to a raw 4 MiB ROM0. The older
-`OpenPS2BIOS-0.8-pad.bin` is a fallback with pad support only. The stock
-v0.8 image lacks these services. Neither firmware nor disc images ship with Revive.
+Name the current build `OpenPS2BIOS-0.8-revive-v2.bin`. Revive looks for
+this file next to the ISO first, then in `roms/ps2/` under the working
+directory. Rebuild older firmware with the current patch so discs can
+load their own sound driver. Renaming the older file will not update it.
+Neither firmware nor disc images ship with Revive.
 
-Select an ISO in the file picker or run the release build directly.
+Extract compressed discs to ISO first. Select the ISO in the file picker
+or run the release build directly.
 
 ```sh
 cargo run --release -- "roms/ps2/RetroRegen-0.1.10.iso"
+cargo run --release -- "roms/ps2/Kingdom Hearts - Final Mix (Japan).iso"
 ```
 
-Extract compressed discs to ISO first. For discs that supply their own
-sound driver, rebuild the Revive firmware with the current patch. To keep
-older save states usable, leave the original BIOS in place and select the
-new build explicitly, for example with this filename.
-
-```sh
-REVIVE_PS2_BIOS="roms/ps2/OpenPS2BIOS-0.8-revive-v2.bin" \
-  cargo run --release -- "roms/ps2/game.iso"
-```
+Save states require the exact BIOS used to create them. Set
+`REVIVE_PS2_BIOS` to the path of a raw 4 MiB ROM0 to override automatic
+selection when loading a state made with a different build.
 
 Kingdom Hearts Final Mix (Japan) has been tested through New Game,
 the opening movie and the first movement tutorial with this BIOS.

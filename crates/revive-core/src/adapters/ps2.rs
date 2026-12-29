@@ -13,8 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MEDIA_BIOS: &str = "OpenPS2BIOS-0.8-revive.bin";
-const PAD_BIOS: &str = "OpenPS2BIOS-0.8-pad.bin";
+const MEDIA_BIOS: &str = "OpenPS2BIOS-0.8-revive-v2.bin";
 
 pub struct Ps2Adapter {
     machine: Machine,
@@ -31,22 +30,25 @@ pub struct Ps2Adapter {
     fault: Option<String>,
 }
 
+fn resolve_bios(iso: &Path, shared: &Path, explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let adjacent = iso.with_file_name(MEDIA_BIOS);
+    if adjacent.is_file() {
+        adjacent
+    } else {
+        shared.join(MEDIA_BIOS)
+    }
+}
+
 impl Ps2Adapter {
     pub fn load(path: &Path) -> Result<Self> {
-        let bios = std::env::var_os("REVIVE_PS2_BIOS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let dir = Path::new("roms/ps2");
-                [
-                    path.with_file_name(MEDIA_BIOS),
-                    dir.join(MEDIA_BIOS),
-                    path.with_file_name(PAD_BIOS),
-                    dir.join(PAD_BIOS),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
-                .unwrap_or_else(|| dir.join(MEDIA_BIOS))
-            });
+        let bios = resolve_bios(
+            path,
+            Path::new("roms/ps2"),
+            std::env::var_os("REVIVE_PS2_BIOS").map(PathBuf::from),
+        );
         Self::load_with_bios(path, bios)
     }
 
@@ -299,6 +301,27 @@ mod tests {
         assert!(SystemKind::PlayStation2.supports_save_state());
     }
 
+    #[test]
+    fn auto_detects_only_v2_and_respects_explicit_bios_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let iso = tmp.path().join("disc.iso");
+        let selected = || resolve_bios(&iso, &shared, None);
+        let legacy = iso.with_file_name("OpenPS2BIOS-0.8-revive.bin");
+        fs::write(&legacy, []).unwrap();
+        fs::write(iso.with_file_name("OpenPS2BIOS-0.8-pad.bin"), []).unwrap();
+        assert_eq!(selected(), shared.join(MEDIA_BIOS));
+        fs::write(shared.join(MEDIA_BIOS), []).unwrap();
+        assert_eq!(selected(), shared.join(MEDIA_BIOS));
+        let adjacent = iso.with_file_name(MEDIA_BIOS);
+        fs::write(&adjacent, []).unwrap();
+        assert_eq!(selected(), adjacent);
+        for path in [legacy, tmp.path().join("missing.bin")] {
+            assert_eq!(resolve_bios(&iso, &shared, Some(path.clone())), path);
+        }
+    }
+
     fn test_disc() -> Vec<u8> {
         let mut disc = vec![0; 17 * 2048];
         let pvd = &mut disc[16 * 2048..];
@@ -312,7 +335,7 @@ mod tests {
     #[test]
     fn bounded_bios_load_and_break_keeps_last_display() {
         let tmp = tempfile::tempdir().unwrap();
-        let bios = tmp.path().join(PAD_BIOS);
+        let bios = tmp.path().join(MEDIA_BIOS);
         let iso = tmp.path().join("test.iso");
         let load = || Ps2Adapter::load_with_bios(&iso, bios.clone());
         assert!(load().err().unwrap().contains("REVIVE_PS2_BIOS"));

@@ -90,7 +90,7 @@ crates/cores/ps2/examples/openbios-pad/build.sh /path/to/OpenPS2BIOS-0.8
 ```
 
 Copy the output named on the last line to
-`roms/ps2/OpenPS2BIOS-0.8-revive.bin`. Keep the stock ROM for the other
+`roms/ps2/OpenPS2BIOS-0.8-revive-v2.bin`. Keep the stock ROM for the other
 regressions. The patch adds a resident digital pad service to the IOP,
 using the old PADMAN RPC IDs and a 64-byte double-buffered report.
 The guest polls SIO2 over programmed I/O and sends samples to the EE over
@@ -109,7 +109,7 @@ For example, with a local RetroRegen 0.1.10 ISO, run
 cargo run --release --locked -p ps2-core --example boot -- \
   --iso roms/ps2/RetroRegen-0.1.10.iso \
   --pad 1290000000:8 --pad 1310000000:0 --field 24 \
-  roms/ps2/OpenPS2BIOS-0.8-revive.bin 1500000000 menu.ppm
+  roms/ps2/OpenPS2BIOS-0.8-revive-v2.bin 1500000000 menu.ppm
 ```
 
 The optional regression runs three full boots in parallel, checks the
@@ -126,7 +126,8 @@ crates/cores/ps2/examples/openbios-pad/check.sh
 The same firmware patch adds a LIBSD subset and MCMAN/MCSERV services.
 The current build registers the LIBSD exports only when the guest loads
 `rom0:LIBSD`. This leaves discs free to load their own sound driver.
-Use `REVIVE_PS2_BIOS` to select the rebuilt ROM if keeping older builds.
+Revive automatically selects the v2 filename. Use `REVIVE_PS2_BIOS` to
+select an earlier build for a save state created with that build.
 The original pad-only ROM lacks these extensions. The IOP still probes
 an unsupported CDVD subcommand and the newer pad service ID before fallback.
 

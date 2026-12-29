@@ -155,12 +155,7 @@ impl Iop {
                 }
             }
             0x1f801680 if n == 4 => self.usb_extension = value,
-            0x1f802080 => {
-                if self.output.len() >= 65536 {
-                    return Err("console capture limit reached".into());
-                }
-                self.output.push(value as u8);
-            }
+            0x1f802080 => crate::io::capture_console(&mut self.output, value),
             0x1f801070 => self.control[0] &= value,
             0x1f801074 | 0x1f801078 => self.control[((p >> 2) & 3) as usize] = value,
             0x1f8010f0 => self.dma[0] = value,
@@ -545,6 +540,21 @@ impl Iop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_console_captures_do_not_fault_either_cpu() {
+        let mut io = Io::new();
+        let mut iop = Iop::reset();
+        let mut mem = Memory::new(vec![], vec![]);
+        for value in 0..=65536 {
+            io.write(0x1000_f180, value).unwrap();
+            iop.write(&mut mem, &mut io, 0x1f802080, value, 1).unwrap();
+        }
+        assert_eq!(io.console.len(), 65536);
+        assert_eq!(io.console.last(), Some(&255));
+        assert_eq!(iop.output, io.console);
+    }
+
     #[test]
     fn load_delay_and_syscall_in_branch_delay_slot() {
         let words = [
