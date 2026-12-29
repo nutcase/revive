@@ -195,8 +195,10 @@ On little-endian AArch64 builds with NEON, VU0 and VU1 share a four-lane
 path for add, subtract, multiply and multiply-add/subtract. It preserves
 masked lanes and rounds products separately. Other targets use the scalar
 interpreter. The GS resolves texture layout per primitive, clips wide
-triangles by scanline and copies eligible sprite rows in bulk. Overlapping
-rows use ordered pixel reads and writes.
+triangles by scanline and specializes common additive indexed and
+alpha-blended RGBA triangles. Gouraud color interpolation uses an exact
+integer reciprocal where the area permits it. Eligible sprites use row
+copies or row blending. Overlapping rows preserve pixel read/write order.
 
 Run `cargo test --release -p ps2-core batch` to compare batched execution
 with single steps and check timer reads, interrupts and DMA replacing code.
@@ -267,8 +269,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - VIF0 and VIF1 handle MPG and unmasked V2-16 and V4-32/16/8 UNPACK
   with sign extension and destination skipping. VIF1 MSCAL, MSCALF and
   MSCNT run microcode synchronously. The interpreter handles a subset
-  of vector pairs, integer branches, delay slots, double buffering and
-  XGKICK. It has an instruction limit and no pipeline timing model.
+  of vector pairs, MTIR and MFIR register transfers, integer branches,
+  delay slots, double buffering and XGKICK. It has an instruction limit
+  and no pipeline timing model.
   VU0 can also run uploaded code through VCALLMS.
 - Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
   a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
