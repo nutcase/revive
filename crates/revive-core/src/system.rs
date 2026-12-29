@@ -133,7 +133,7 @@ const PLAYSTATION2_INFO: SystemInfo = SystemInfo {
     kind: SystemKind::PlayStation2,
     label: "PlayStation 2",
     storage_dir: "ps2",
-    state_extension: "",
+    state_extension: "ps2st",
     rom_extensions: &["iso"],
     dialog_extensions: &["iso"],
     frame_rate_hz: 60_000.0 / 1_001.0,

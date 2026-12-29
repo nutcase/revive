@@ -259,7 +259,7 @@ fn run_sdl_loop(
     }
     render_state.resize_window_for_panel(&mut window, false);
 
-    let audio_output = if options.no_audio || core.system() == SystemKind::PlayStation2 {
+    let audio_output = if options.no_audio {
         None
     } else {
         Some(open_audio_output(&sdl, core)?)
@@ -337,6 +337,13 @@ fn run_sdl_loop(
             input::release_input(core);
         } else {
             game_input.sync(core, &event_pump, &mut input_state, &cheat_panel.controls);
+        }
+        if let CoreInstance::PlayStation2(ps2) = core {
+            if ps2.take_audio_reset() {
+                if let Some(output) = audio_output.as_mut() {
+                    output.clear();
+                }
+            }
         }
         let core_started = profiler.start();
         core_changed |= apply_cheats(core, &cheats);

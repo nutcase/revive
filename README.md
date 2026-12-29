@@ -30,7 +30,7 @@ mappers, PPU/video timing, APU/audio timing, and cheat or RAM search tools.
 | Game Boy Advance | `gba`, `gameboyadvance`, `game-boy-advance`, `gameboy-advance` | `.gba` |
 | Nintendo 64 | `n64`, `nintendo64`, `nintendo-64` | `.z64`, `.n64`, `.v64` |
 | PlayStation | `ps1`, `psx`, `playstation` | `.cue`, `.zip` containing one CUE and its tracks; raw `.bin` requires `--system ps1` |
-| PlayStation 2 (experimental) | `ps2`, `playstation2`, `playstation-2` | `.iso` with a [local pad-enabled BIOS](#playstation-2-experimental) |
+| PlayStation 2 (experimental) | `ps2`, `playstation2`, `playstation-2` | `.iso` with a [local Revive BIOS](#playstation-2-experimental) |
 
 NES / Famicom games use FirebrandX's [Smooth V2 (FBX)](https://www.firebrandx.com/nespalettes.html)
 palette by default. The 64 colors are built into the NES core.
@@ -437,8 +437,9 @@ backup RAM.
 
 Each game has a directory under the current working directory. The SHA-256
 digest separates different games with the same filename. Revive uses the
-cartridge contents (normalized byte order on N64 and no copier header on SNES)
-or the disc layout and ordered track contents for a PS1 CUE or ZIP.
+cartridge contents (normalized byte order on N64 and no copier header on SNES),
+the disc layout and ordered track contents for a PS1 CUE or ZIP,
+or the complete ISO for PS2.
 
 ```text
 states/<system>/<rom-stem>/<sha256>/slot<N>.<ext>
@@ -456,13 +457,14 @@ states/<system>/<rom-stem>/<sha256>/slot<N>.<ext>
 | gbc | .gbcst |
 | gba | .gbas |
 | ps1 | .psst |
+| ps2 | .ps2st |
 | n64 | .n64st |
 
 Revive writes slots atomically and checks the game identity and checksum
 before restoring a new-format slot. Loading while paused restores the saved
 image. Older builds cannot read the new format.
 
-If the new slot is missing, Revive looks for older files in these locations.
+Except on PS2, Revive also checks these older locations for missing slots.
 Saving again writes to the new directory and keeps the old file intact.
 
 ```text
@@ -481,9 +483,10 @@ Older PC Engine snapshots omit BRAM, so loading one preserves the current BRAM.
 NES, GB, GBC and GBA use a sibling `.sav` when the cartridge has backup
 storage. SNES uses `.srm` and PC Engine HuCards use `.sav` and `.brm`.
 If another cartridge owns that file, Revive uses `cartridge.<ext>` in
-the game's slot directory. PS1 uses `memory-card.mcd` and N64 uses
-`cartridge.srm` in their slot directories. Changes to those two files are
-flushed every 60 emulated frames. Exit normally to flush pending saves.
+the game's slot directory. PS1 uses `memory-card.mcd`, PS2 uses
+`memory-card.ps2mc` and N64 uses `cartridge.srm` in their slot directories.
+Revive flushes changes every 60 emulated frames (fields for PS2). Exit
+normally to flush pending saves.
 
 **When upgrading games with duplicate names**, open the game that owns each
 older battery save or memory card first. Load its old slots first as well.
@@ -663,11 +666,12 @@ REVIVE_PS1_TEST_ROM="roms/ps1/Momotarou Densetsu (Japan).zip" \
 
 ## PlayStation 2 (experimental)
 
-Use the [pad-enabled OpenPS2BIOS build instructions](crates/cores/ps2/README.md#digital-pad-and-diagnostic-menu).
-Keep `OpenPS2BIOS-0.8-pad.bin` next to the ISO or in `roms/ps2/` under the
+Use the [Revive OpenPS2BIOS build instructions](crates/cores/ps2/README.md#digital-pad-and-diagnostic-menu).
+Keep `OpenPS2BIOS-0.8-revive.bin` next to the ISO or in `roms/ps2/` under the
 working directory. The adjacent file has priority. `REVIVE_PS2_BIOS` overrides
-both locations with a path to a raw 4 MiB ROM0. The stock v0.8 image lacks
-the digital pad service. Neither firmware nor disc images ship with Revive.
+both locations with a path to a raw 4 MiB ROM0. The older
+`OpenPS2BIOS-0.8-pad.bin` is a fallback with pad support only. The stock
+v0.8 image lacks these services. Neither firmware nor disc images ship with Revive.
 
 Select an ISO in the file picker or run the release build directly.
 
@@ -691,12 +695,30 @@ output at 4:3 and polls input between short batches of instructions.
 
 Use F2 or Tab to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
-Only one digital pad is emulated. Analog reports, pressure buttons, PS2 audio,
-memory cards, save states and cheats are unavailable. The target is homebrew
-diagnostics. Commercial games and the full diagnostic suite are unverified.
+Only one digital pad is emulated. Analog reports, pressure buttons and
+cheats are unavailable. The target is homebrew diagnostics. Commercial
+games and the full diagnostic suite are unverified.
 
-For an optional local regression, put the ISO and pad BIOS at the paths
-above and disconnect other gamepads. This boots the disc, checks automatic
+- **Audio** streams 48 kHz stereo PCM to SDL. The slow interpreter can
+  cause audible gaps. Use `--no-audio` to mute playback. SPU2 voices,
+  effects and disc audio are unsupported.
+- **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
+  is empty. Revive creates `memory-card.ps2mc` on the first flush after a
+  write. It uses Revive's own file-level format without raw card import.
+- **Save states** use **Cmd+Shift+1–9** to save and **Cmd+1–9** to load
+  on macOS (Ctrl on Windows/Linux). Save at the menu to skip the next
+  boot. A slot requires the same ISO and BIOS. Saving flushes the card.
+  Restoring a slot keeps the current card contents.
+
+To check sound, card writes and state loading after reopening the ISO, put
+the ISO and Revive BIOS at the paths above and run the local regression.
+It uses a temporary directory for the card and slots.
+
+```sh
+cargo test --release -p revive-core --test ps2_local_disc -- --ignored
+```
+
+For the input regression, disconnect other gamepads. It checks automatic
 SDL virtual pad selection and compares guest frames after moving, opening
 System Info and returning to the menu.
 

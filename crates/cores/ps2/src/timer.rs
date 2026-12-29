@@ -1,5 +1,5 @@
 //! Four ungated EE timers. HBLANK cadence is an approximate NTSC line.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Timer {
     count: u16,
     mode: u16,

@@ -16,10 +16,15 @@ pub(super) fn physical(addr: u32) -> u32 {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Memory {
-    iop_ram: Vec<u8>,
+    #[serde(with = "crate::state::bytes")]
+    pub iop_ram: Vec<u8>,
+    #[serde(with = "crate::state::bytes")]
     pub ram: Vec<u8>,
+    #[serde(skip)]
     pub rom: Vec<u8>,
+    #[serde(with = "crate::state::bytes")]
     pub scratch: Vec<u8>,
 }
 

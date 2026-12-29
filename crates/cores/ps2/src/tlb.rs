@@ -4,7 +4,7 @@ use crate::memory::physical;
 
 pub(super) const ENTRIES: usize = 48;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Entry {
     mask: u32,
     hi: u32,
@@ -35,15 +35,20 @@ impl Entry {
     }
 }
 
-pub(super) struct Tlb([Option<Entry>; ENTRIES]);
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Tlb(Vec<Option<Entry>>);
 
 impl Default for Tlb {
     fn default() -> Self {
-        Self([None; ENTRIES])
+        Self(vec![None; ENTRIES])
     }
 }
 
 impl Tlb {
+    pub fn valid(&self) -> bool {
+        self.0.len() == ENTRIES && self.0.iter().flatten().all(|e| e.mask <= 0x01ffe000)
+    }
+
     pub fn translate(&self, addr: u32, asid: u8, store: bool) -> Result<u32, String> {
         if !(0x8000_0000..=0xbfff_ffff).contains(&addr)
             && let Some(entry) = self.0.iter().flatten().find(|e| e.matches(addr, asid))

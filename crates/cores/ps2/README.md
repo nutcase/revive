@@ -1,6 +1,6 @@
 # PS2 CPU and graphics experiment
 
-This dependency-free Rust core also runs in the
+This Rust core also runs in the
 [Revive GUI](../../../README.md#playstation-2-experimental) for ISO files.
 Standalone probes remain available. The Rust tests and the two synthetic
 demos run offline without firmware.
@@ -90,7 +90,7 @@ crates/cores/ps2/examples/openbios-pad/build.sh /path/to/OpenPS2BIOS-0.8
 ```
 
 Copy the output named on the last line to
-`roms/ps2/OpenPS2BIOS-0.8-pad.bin`. Keep the stock ROM for the other
+`roms/ps2/OpenPS2BIOS-0.8-revive.bin`. Keep the stock ROM for the other
 regressions. The patch adds a resident digital pad service to the IOP,
 using the old PADMAN RPC IDs and a 64-byte double-buffered report.
 The guest polls SIO2 over programmed I/O and sends samples to the EE over
@@ -109,7 +109,7 @@ For example, with a local RetroRegen 0.1.10 ISO, run
 cargo run --release --locked -p ps2-core --example boot -- \
   --iso roms/ps2/RetroRegen-0.1.10.iso \
   --pad 1290000000:8 --pad 1310000000:0 --field 24 \
-  roms/ps2/OpenPS2BIOS-0.8-pad.bin 1500000000 menu.ppm
+  roms/ps2/OpenPS2BIOS-0.8-revive.bin 1500000000 menu.ppm
 ```
 
 The optional regression runs three full boots in parallel, checks the
@@ -121,9 +121,28 @@ SYSTEM INFO. The checks are specific to these local inputs and timing.
 crates/cores/ps2/examples/openbios-pad/check.sh
 ```
 
-Reaching the menu does not verify the diagnostic tests. The IOP log
-still reports missing MCMAN, MCSERV and LIBSD, an unsupported CDVD
-subcommand and a probe for the newer pad service ID before fallback.
+## Audio, memory card and snapshots
+
+The same firmware patch adds a LIBSD subset and MCMAN/MCSERV services.
+The original pad-only ROM lacks these extensions. The IOP still probes
+an unsupported CDVD subcommand and the newer pad service ID before fallback.
+
+- The guest streaming driver supplies stereo PCM through SPU2 core 1
+  AutoDMA. DMA7 alternates buffers on completion interrupts. The core
+  emits a signed 16-bit stereo pair every 768 IOP ticks (48 kHz).
+  RetroRegen's SOUND TEST exercises this path. The interpreter runs
+  below real time, so host playback can have gaps.
+- The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
+  implements file operations on a private 8 MiB volume in slot 1.
+  Names stay inside the volume. Capacity is approximate, with one KiB
+  clusters and up to 1,024 entries. There is no raw flash, ECC, card
+  authentication, formatting or exchange with native card images.
+- Revive stores the checksummed card separately from the compressed
+  machine state. The latter includes both CPUs, RAM, GS pixels, DMA
+  progress, open card handles and audio timing. Loading keeps the
+  mounted ISO, BIOS and current card and discards queued host audio.
+  The frontend checks ISO identity and the core checks the BIOS digest.
+  The standalone probe has no automatic on-disk card storage.
 
 ## Synthetic probes on macOS
 
@@ -188,7 +207,7 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   blending to one RGB surface. Texture uploads use a linear representation
   of PSMT8 and PSMCT32 with CSM1 palette lookup. Display timing, clipping
   and FINISH are approximate. Full VRAM scanout, depth testing, context
-  switching, VU execution and audio are still missing.
+  switching, VU execution, ADPCM voices and effects are still missing.
 
 Hardware references used for this experiment include
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
@@ -201,6 +220,8 @@ Hardware references used for this experiment include
 [PS2 USB](https://www.psdevwiki.com/ps2/index.php?section=1&title=USB),
 [SIO2 registers](https://israpps.github.io/ps2tek/#sio2registers),
 [PS2SDK pad RPC layout](https://github.com/ps2dev/ps2sdk/blob/master/ee/rpc/pad/src/libpad.c),
+[PS2SDK memory card RPC](https://github.com/ps2dev/ps2sdk/blob/master/ee/rpc/memorycard/src/libmc.c),
+[PS2SDK audio streaming](https://github.com/ps2dev/ps2sdk/blob/master/iop/sound/audsrv/src/audsrv.c),
 [IOP timers](https://israpps.github.io/ps2tek/#ioptimers),
 [EE instruction decoding](https://israpps.github.io/ps2tek/PS2/EE/instruction_decoding.html),
 [GIF tags](https://israpps.github.io/ps2tek/PS2/GIF/GIFtags.html),

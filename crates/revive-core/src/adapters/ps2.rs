@@ -1,17 +1,26 @@
 //! PS2 ISO boot and one digital pad. The interpreter runs on the SDL thread
 //! in short slices so even a guest waiting for hardware cannot block input.
-use crate::{paths::rom_stem, FrameView, PixelFormat, Result, VirtualButton};
+use crate::{
+    paths::rom_stem,
+    slots::{atomic_write, Slots},
+    FrameView, PixelFormat, Result, SystemKind, VirtualButton,
+};
 use ps2_core::{Machine, SliceResult, ROM_BYTES};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
 
+const MEDIA_BIOS: &str = "OpenPS2BIOS-0.8-revive.bin";
 const PAD_BIOS: &str = "OpenPS2BIOS-0.8-pad.bin";
 
 pub struct Ps2Adapter {
     machine: Machine,
+    slots: Slots,
+    audio_reset: bool,
+    fields_since_save: u8,
     title: String,
     bios: PathBuf,
     buttons: u16,
@@ -25,12 +34,16 @@ impl Ps2Adapter {
         let bios = std::env::var_os("REVIVE_PS2_BIOS")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let sibling = path.with_file_name(PAD_BIOS);
-                if sibling.is_file() {
-                    sibling
-                } else {
-                    Path::new("roms/ps2").join(PAD_BIOS)
-                }
+                let dir = Path::new("roms/ps2");
+                [
+                    path.with_file_name(MEDIA_BIOS),
+                    dir.join(MEDIA_BIOS),
+                    path.with_file_name(PAD_BIOS),
+                    dir.join(PAD_BIOS),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| dir.join(MEDIA_BIOS))
             });
         Self::load_with_bios(path, bios)
     }
@@ -41,7 +54,7 @@ impl Ps2Adapter {
             .and_then(|file| file.take(ROM_BYTES as u64 + 1).read_to_end(&mut bytes))
             .map_err(|err| {
                 format!(
-                    "Cannot read PS2 BIOS {}: {err}. Build {PAD_BIOS} (see crates/cores/ps2/README.md) or set REVIVE_PS2_BIOS.",
+                    "Cannot read PS2 BIOS {}: {err}. Build {MEDIA_BIOS} (see crates/cores/ps2/README.md) or set REVIVE_PS2_BIOS.",
                     bios.display()
                 )
             })?;
@@ -51,9 +64,31 @@ impl Ps2Adapter {
                 bios.display()
             ));
         }
-        let machine = Machine::from_iso(&bytes, path, None)?;
+        let mut machine = Machine::from_iso(&bytes, path, None)?;
+        // Hash in bounded chunks. A DVD can be several GiB.
+        let mut hash = Sha256::new();
+        let mut iso = File::open(path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut iso, &mut hash).map_err(|e| e.to_string())?;
+        let slots = Slots::with_digest(SystemKind::PlayStation2, path, hash.finalize().into());
+        let card = slots.dir.join("memory-card.ps2mc");
+        match File::open(&card) {
+            Ok(file) => {
+                let mut data = Vec::new();
+                file.take(ps2_core::CARD_LIMIT + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|e| e.to_string())?;
+                machine
+                    .import_card(&data)
+                    .map_err(|e| format!("{}: {e}", card.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("{}: {e}", card.display())),
+        }
         Ok(Self {
             machine,
+            slots,
+            audio_reset: false,
+            fields_since_save: 0,
             title: rom_stem(path),
             bios,
             buttons: 0,
@@ -92,6 +127,12 @@ impl Ps2Adapter {
         let result = self.machine.run_slice(350_000)?;
         self.halted = result == SliceResult::Break;
         self.field_start = result != SliceResult::Yield;
+        if self.field_start {
+            self.fields_since_save += 1;
+            if self.fields_since_save >= 60 || self.halted {
+                self.flush_persistent_save()?;
+            }
+        }
         Ok(self.field_start)
     }
 
@@ -103,6 +144,49 @@ impl Ps2Adapter {
             }
         }
         Err("PS2 did not reach a field boundary".into())
+    }
+
+    pub(super) fn set_audio_output_enabled(&mut self, enabled: bool) {
+        self.machine.set_audio_output_enabled(enabled);
+    }
+
+    pub fn drain_audio_i16(&mut self, out: &mut Vec<i16>) {
+        self.machine.drain_audio(out);
+    }
+
+    pub fn take_audio_reset(&mut self) -> bool {
+        std::mem::take(&mut self.audio_reset)
+    }
+
+    pub fn flush_persistent_save(&mut self) -> Result<()> {
+        self.fields_since_save = 0;
+        if self.machine.card_dirty() {
+            let bytes = self.machine.export_card()?;
+            atomic_write(&self.slots.dir.join("memory-card.ps2mc"), &bytes)?;
+            self.machine.card_flushed();
+        }
+        Ok(())
+    }
+
+    pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
+        self.flush_persistent_save()?;
+        let mut data = vec![self.halted as u8, self.field_start as u8];
+        data.extend(self.machine.save_state()?);
+        self.slots.save(slot, &data, None)
+    }
+
+    pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
+        self.slots.load(slot, |data| {
+            let [halted @ 0..=1, start @ 0..=1, raw @ ..] = data else {
+                return Err("Invalid PS2 state header".into());
+            };
+            self.machine.load_state(raw)?;
+            self.halted = *halted != 0;
+            self.field_start = *start != 0;
+            self.taps = 0;
+            self.audio_reset = true;
+            Ok(())
+        })
     }
 
     pub fn frame(&self) -> FrameView<'_> {
@@ -160,7 +244,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn iso_detection_does_not_claim_ps1_or_enable_state_slots() {
+    fn iso_detection_keeps_ps1_separate_and_supports_slots() {
         for alias in ["PS2", "playstation2", "playstation-2"] {
             assert_eq!(SystemKind::parse(alias), Some(SystemKind::PlayStation2));
         }
@@ -174,7 +258,7 @@ mod tests {
         );
         assert!(ROM_EXTENSIONS.contains(&"iso"));
         assert_eq!(SystemKind::PlayStation2.dialog_extensions(), &["iso"]);
-        assert!(!SystemKind::PlayStation2.supports_save_state());
+        assert!(SystemKind::PlayStation2.supports_save_state());
     }
 
     #[test]
@@ -197,8 +281,10 @@ mod tests {
         pvd[80] = 17;
         pvd[87] = 17;
         pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
-        fs::write(&iso, disc).unwrap();
+        fs::write(&iso, &disc).unwrap();
         let mut adapter = load().unwrap();
+        adapter.slots.dir = tmp.path().join("slots");
+        adapter.save_state_to_slot(1).unwrap();
         assert_eq!(adapter.title(), "test");
         assert_eq!(adapter.bios_path(), bios);
         adapter.step_frame().unwrap();
@@ -207,12 +293,38 @@ mod tests {
         let frame = adapter.frame();
         assert_eq!(frame.format, PixelFormat::Rgb24);
         assert_eq!(frame.data.len(), frame.width * frame.height * 3);
+        adapter.save_state_to_slot(2).unwrap();
+        adapter.load_state_from_slot(1).unwrap();
+        assert!(!adapter.halted());
+        assert!(adapter.take_audio_reset());
+        assert!(!adapter.take_audio_reset());
+        let mut fresh = load().unwrap();
+        fresh.slots.dir = adapter.slots.dir.clone();
+        fresh.load_state_from_slot(2).unwrap();
+        assert!(fresh.halted());
+        disc[0] ^= 1;
+        fs::write(&iso, disc).unwrap();
+        let mut other = load().unwrap();
+        assert_ne!(other.slots.dir, adapter.slots.dir);
+        other.slots.dir = adapter.slots.dir.clone();
+        assert!(other.load_state_from_slot(2).is_err());
+        assert!(!other.halted());
+
+        let path = fresh.slots.dir.join("slot1.ps2st");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[90] ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert!(fresh.load_state_from_slot(1).is_err());
+        assert!(fresh.halted());
     }
 
     #[test]
     fn port_one_buttons_tap_release_and_focus_loss() {
         use VirtualButton::*;
         let mut adapter = Ps2Adapter {
+            slots: Slots::new(SystemKind::PlayStation2, Path::new("test.iso"), b"test"),
+            audio_reset: false,
+            fields_since_save: 0,
             machine: Machine::from_bios(&vec![0; ROM_BYTES]).unwrap(),
             bios: PathBuf::new(),
             title: String::new(),

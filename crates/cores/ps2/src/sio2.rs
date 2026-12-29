@@ -1,7 +1,7 @@
 //! SIO2 PIO subset. A single digital controller occupies port 0.
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Sio2 {
     pub buttons: u16,
     send: [u32; 24],

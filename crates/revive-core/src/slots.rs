@@ -112,6 +112,9 @@ impl Slots {
         let (file, legacy) = match fs::File::open(&path) {
             Ok(f) => (f, None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.system == SystemKind::PlayStation2 {
+                    return Err(format!("no saved state file found for slot {slot}"));
+                }
                 let old = readable_state_path(
                     self.system,
                     &self.rom,

@@ -84,7 +84,7 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
     }
     if let CoreInstance::PlayStation2(ps2) = core {
         println!("PS2 BIOS    : {}", ps2.bios_path().display());
-        println!("PS2         : experimental, digital pad, no audio. Boot may take a minute.");
+        println!("PS2         : experimental, digital pad, PCM streaming, virtual card 1. Boot may take a minute.");
         println!("Buttons     : Z=Cross X=Circle A=Square S=Triangle Q/W=L1/R1 E/R=L2/R2");
     }
     if core.system() == SystemKind::Nintendo64 {

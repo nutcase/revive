@@ -6,7 +6,7 @@ const EE_START: u32 = 1 << 8;
 const IOP_START: u32 = 1 << 24;
 const IOP_RAM: u32 = 0x1c00_0000;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Link {
     // EE CHCR, MADR, QWC, TADR. IOP MADR, BCR, CHCR, TADR.
     pub ee: [u32; 4],

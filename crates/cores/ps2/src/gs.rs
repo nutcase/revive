@@ -4,8 +4,10 @@ pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Graphics {
     state: GsState,
+    #[serde(with = "crate::state::bytes")]
     pub pixels: Vec<u8>,
     pub field_ticks: u32,
     csr: u32,
@@ -21,7 +23,7 @@ pub(super) struct Graphics {
     first: Option<(i32, i32)>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct GsState {
     imr: u64,
     format: u8,
@@ -37,6 +39,7 @@ struct GsState {
     extent: u64,
     cursor: usize,
     end: usize,
+    #[serde(with = "crate::state::bytes")]
     vram: Vec<u8>,
 }
 impl GsState {
@@ -57,6 +60,19 @@ impl GsState {
     }
 }
 impl Graphics {
+    pub fn valid(&self) -> bool {
+        (1..=2048).contains(&self.width)
+            && self.pixels.len().is_multiple_of(self.width * 3)
+            && (1..=2048).contains(&(self.pixels.len() / self.width / 3))
+            && self.field_ticks < FIELD_TICKS
+            && self.state.index < 16
+            && self.state.count <= 16
+            && self.state.cursor <= self.state.end
+            && self.state.end <= self.state.vram.len()
+            && self.state.vram.len() <= 4 * 1024 * 1024
+            && self.scissor.iter().all(|&v| (0..=2047).contains(&v))
+    }
+
     pub fn new() -> Self {
         Self {
             state: GsState::default(),

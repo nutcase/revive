@@ -23,13 +23,17 @@ const BEV: u32 = 1 << 22;
 const TIMER: u32 = 1 << 15;
 const BD: u32 = 1 << 31;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Cop0 {
     regs: [u32; 32],
     tlb: Tlb,
 }
 
 impl Cop0 {
+    pub fn valid(&self) -> bool {
+        self.tlb.valid()
+    }
+
     pub fn reset() -> Self {
         let mut cpu = Self::default();
         cpu.regs[RANDOM] = ENTRIES as u32 - 1;

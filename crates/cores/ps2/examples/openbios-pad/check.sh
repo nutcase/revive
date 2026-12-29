@@ -2,7 +2,7 @@
 # Optional local fixture. No downloads, firmware or disc content in the repo.
 set -eu
 cd "$(dirname "$0")/../../../../.."
-rom=roms/ps2/OpenPS2BIOS-0.8-pad.bin
+rom=roms/ps2/OpenPS2BIOS-0.8-revive.bin
 iso=roms/ps2/RetroRegen-0.1.10.iso
 mkdir -p target
 out=$(mktemp -d target/ps2-menu.XXXXXX)

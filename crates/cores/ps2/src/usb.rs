@@ -9,6 +9,7 @@ const POWER: u32 = 1 << 8;
 const IOP_HZ: u64 = 36_864_000;
 const USB_HZ: u64 = 12_000_000;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Ohci {
     control: u32,
     status: u32,

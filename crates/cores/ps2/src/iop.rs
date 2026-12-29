@@ -7,8 +7,10 @@ use crate::{
 };
 
 const RAM: u32 = 0x1c00_0000;
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Iop {
+    pub card: crate::card::Card,
+    pub sound: crate::sound::Sound,
     pub sio2: crate::sio2::Sio2,
     // IOP USB extension at +0x80. Only register storage is modeled.
     usb_extension: u32,
@@ -29,6 +31,10 @@ pub(super) struct Iop {
     timer: [u32; 3],
 }
 impl Iop {
+    pub fn valid(&self) -> bool {
+        self.pending.0 < 32 && self.drive.valid() && self.sound.valid() && self.card.valid()
+    }
+
     pub fn reset() -> Self {
         let mut cpu = Self {
             pc: RESET_VECTOR,
@@ -55,6 +61,8 @@ impl Iop {
                 });
             }
             0x1d000000 | 0x1d000010 | 0x1d000020 | 0x1d000030 => io.sif[((p >> 4) & 3) as usize],
+            0x1f808408 if n == 4 => self.card.result,
+            0x1f801500..=0x1f801508 | 0x1f9005b0 | 0x1f900760..=0x1f900796 => self.sound.read(p),
             0x1f808200..=0x1f808280 => self.sio2.read(p - 0x1f808200, n)?,
             0x1f801680 if n == 4 => self.usb_extension,
             0x1f801600..=0x1f80165c if n == 4 => self.usb.read(p - 0x1f801600)?,
@@ -93,6 +101,12 @@ impl Iop {
             0x1f402000..=0x1f40203f if n == 1 => self.drive.write(p, value)?,
             0x1f8010b0..=0x1f8010b8 if n == 4 => self.drive.write(p, value)?,
             0x1f801600..=0x1f80165c if n == 4 => self.usb.write(p - 0x1f801600, value)?,
+            0x1f808400 if n == 4 => self.card.addr = value,
+            0x1f808404 if n == 4 => self.card.len = value,
+            0x1f808408 if n == 4 => self.card.command(mem, value),
+            0x1f801500..=0x1f801508 | 0x1f9005b0 | 0x1f900760..=0x1f900796 => {
+                self.sound.write(p, value)?
+            }
             0x1f808200..=0x1f808280 => {
                 if self.sio2.write(p - 0x1f808200, value, n)? {
                     self.control[0] |= 1 << 17;
@@ -172,6 +186,9 @@ impl Iop {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
         self.tick_dma(mem, io)?;
+        if self.sound.tick(mem)? && self.dma[5] & 0x10000 != 0 {
+            self.dma[5] |= 1 << 24;
+        }
         if self.usb.tick(mem)? {
             self.control[0] |= 1 << 22;
         }

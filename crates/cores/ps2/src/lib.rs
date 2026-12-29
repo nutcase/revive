@@ -1,4 +1,5 @@
 //! Experimental PS2 EE and IOP interpreters for standalone ELF and ROM0 boot probes.
+mod card;
 mod cdvd;
 mod cop0;
 mod cpu;
@@ -10,6 +11,9 @@ mod iop;
 mod memory;
 mod sif;
 mod sio2;
+mod sound;
+mod state;
+pub use state::CARD_LIMIT;
 mod timer;
 mod tlb;
 mod usb;
@@ -27,6 +31,7 @@ pub enum SliceResult {
     Break,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Machine {
     mem: memory::Memory,
     regs: [u128; 32],
@@ -74,6 +79,17 @@ impl Machine {
             .drive
             .insert(disc::Disc::open(path.as_ref(), media)?);
         Ok(machine)
+    }
+    pub fn set_audio_output_enabled(&mut self, enabled: bool) {
+        if let Some(iop) = self.iop.as_mut() {
+            iop.sound.set_muted(!enabled);
+        }
+    }
+    pub fn drain_audio(&mut self, out: &mut Vec<i16>) {
+        out.clear();
+        if let Some(iop) = self.iop.as_mut() {
+            iop.sound.drain(out);
+        }
     }
     pub fn sectors_read(&self) -> u64 {
         self.iop.as_ref().map_or(0, |i| i.drive.sectors_read)

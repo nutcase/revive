@@ -6,7 +6,7 @@ const D2_START: u32 = 1 << 8;
 const D2_DONE: u32 = 1 << 2;
 const UART_LIMIT: usize = 64 * 1024;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Io {
     vif: [[u32; 2]; 2],
     pub links: [crate::sif::Link; 2],

@@ -11,9 +11,10 @@ const BAD_ARGUMENT: u8 = 0x22;
 const NO_DISC: u8 = 0x12;
 const OUT_OF_RANGE: u8 = 0x30;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Drive {
-    disc: Option<Disc>,
+    #[serde(skip)]
+    pub disc: Option<Disc>,
     pub sectors_read: u64,
     command: u8,
     params: [u8; 16],
@@ -32,6 +33,10 @@ pub(super) struct Drive {
     dma_left: u64,
 }
 impl Drive {
+    pub fn valid(&self) -> bool {
+        self.offset <= self.data.len() && self.data.len() <= 2064 && self.madr <= 0xffffff
+    }
+
     pub fn insert(&mut self, disc: Disc) {
         self.disc = Some(disc);
         self.set_status(PAUSED);
