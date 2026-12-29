@@ -12,6 +12,10 @@ pub(super) use hires::{Display2x, Feed};
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
+// A compact PSMCT32 upload stores the second row of a 16-color
+// CSM1 palette at word 8. A full 16x16 palette stores it at word 16.
+// Keep the marker outside the pitch range and distinct from tiled pages.
+const CLUT_8X2: u16 = 0x4000;
 const FGE: u64 = 1 << 5;
 const SUBTRACT_SOURCE: u64 = 0x42; // (0 - Cs) * As / 128 + Cd
 pub(super) const BLANK_END: u32 = 22 * 18743;
@@ -389,6 +393,7 @@ struct Raster {
     base: usize,
     stride: usize,
     layout: u16,
+    swap_palette: bool,
 }
 impl Raster {
     fn new(st: &GsState, target: Option<(usize, usize, u32)>) -> Self {
@@ -399,6 +404,16 @@ impl Raster {
             st.pitches.get(&(tex as u16 & 0x3fff)).copied().unwrap_or(0)
         } else {
             0
+        };
+        // CLD=0 reuses the palette. A TEX2 PSMT8 load followed by PSMT4
+        // can still reference a compact 8x2 upload for the first bank.
+        let swap_palette = match tex >> 20 & 63 {
+            0x13 | 0x1b => true,
+            0x14 | 0x24 | 0x2c if tex >> 61 == 0 => {
+                let cbp = (tex >> 37 & 0x3fff) as u16;
+                tex >> 56 & 15 != 0 || st.pitches.get(&cbp) != Some(&CLUT_8X2)
+            }
+            _ => false,
         };
         let stride = if layout != 0 && layout < 4096 {
             layout as usize
@@ -417,6 +432,7 @@ impl Raster {
             base,
             stride,
             layout,
+            swap_palette,
         }
     }
     #[inline(always)]
@@ -430,7 +446,7 @@ impl Raster {
         if self.tex >> 20 & 63 == 0x14 {
             palette_entry(
                 ((self.tex >> 56 & 15) as usize) * 16 + ((byte >> shift) & 15),
-                self.tex >> 61 == 0,
+                self.swap_palette,
             )
         } else {
             palette_entry(byte, true)
@@ -620,7 +636,7 @@ impl Raster {
             let four = format == 0x14;
             let palette = ((self.tex >> 37) & 0x3fff) as usize * 256;
             let bank = ((self.tex >> 56) & 15) as usize * 16;
-            let swap = !four || self.tex >> 61 == 0;
+            let swap = self.swap_palette;
             let vram = &mut st.vram;
             for (i, pixel) in pixels.iter_mut().enumerate() {
                 let p = pos + i;
@@ -778,12 +794,7 @@ impl Raster {
             0x1b => vram.get(base + pos * 4 + 3).copied().unwrap_or(0) as usize,
             _ => vram.get(base + pos).copied().unwrap_or(0) as usize,
         };
-        // Approximate the CSM1 palette cache. An 8-bit load swaps entry
-        // bits 3 and 4, including when CLD=0 reuses it for a 4-bit texture.
-        let entry = palette_entry(
-            index,
-            matches!((tex >> 20) & 63, 0x13 | 0x1b) || (tex >> 61) == 0,
-        );
+        let entry = palette_entry(index, self.swap_palette);
         let offset = ((tex >> 37) & 0x3fff) as usize * 256 + 4 * entry;
         vram.get(offset..offset + 4)
             .map_or([0; 4], |p| p.try_into().unwrap())
@@ -1509,6 +1520,18 @@ impl Graphics {
                     let base = buffer as u16 & 0x3fff;
                     // A contiguous linear upload replaces tiled views inside
                     // its range too. Leave gaps in strided transfers alone.
+                    if st.end > st.cursor && (size != 1 || width >= stride) {
+                        // A larger upload may cover a former palette even
+                        // when its destination base precedes the CLUT.
+                        for (_, layout) in st
+                            .pitches
+                            .range_mut((st.cursor / 256) as u16..st.end.div_ceil(256) as u16)
+                        {
+                            if *layout == CLUT_8X2 {
+                                *layout = 0;
+                            }
+                        }
+                    }
                     if size <= 1 && width >= stride {
                         let first = st.cursor.div_ceil(256) as u16;
                         let end = (st.end / 256) as u16;
@@ -1520,7 +1543,9 @@ impl Graphics {
                             }
                         }
                     }
-                    if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
+                    if buffer >> 24 & 63 == 0 && skip == 0 && (width, height) == (8, 2) {
+                        st.pitches.insert(base, CLUT_8X2);
+                    } else if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
                         st.pitches.insert(base, 0x8000);
                         // TEX0 can start on a later row of PSMCT32 pages.
                         // At each full-width row boundary the linear backing
@@ -2647,6 +2672,38 @@ mod tests {
             );
         }
         assert!(gs.read_image().is_err());
+    }
+
+    #[test]
+    fn tex2_reuses_compact_palette_until_a_full_palette_replaces_it() {
+        let mut gs = Graphics::new();
+        let cbp = 1 << 37;
+        gs.register(0x50, (1 << 48) | (1 << 32)).unwrap();
+        gs.register(0x52, (2 << 32) | 8).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 4).unwrap();
+        for i in 0..4 {
+            gs.push(if i == 3 { 0x80808080 << 64 } else { 0 }).unwrap();
+        }
+        gs.state.vram[0] = 14;
+        gs.register(6, cbp | (1 << 61) | (0x14 << 20) | (1 << 14))
+            .unwrap();
+        gs.register(0x16, cbp | (2 << 61) | (0x13 << 20)).unwrap();
+        gs.register(0x16, cbp | (0x14 << 20)).unwrap();
+        assert_eq!(gs.state.sample(0, 0), [128; 4]);
+        assert_eq!(
+            Raster::new(&gs.state, None).linear_entry(&gs.state.vram, 0),
+            14
+        );
+
+        // In a 16x16 CSM1 upload, index 14 is stored at word 22.
+        gs.register(0x52, (16 << 32) | 16).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 64).unwrap();
+        for i in 0..64 {
+            gs.push(if i == 5 { 0x40404040 << 64 } else { 0 }).unwrap();
+        }
+        assert_eq!(gs.state.sample(0, 0), [64; 4]);
     }
 
     #[test]
