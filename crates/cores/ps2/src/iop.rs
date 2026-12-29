@@ -289,6 +289,34 @@ impl Iop {
         code[..4] == [0; 4] && code[4..8] == jump.to_le_bytes() && code[8..] == [0; 4]
     }
 
+    // Only called with SIF idle. No device can observe the IOP registers
+    // before the first event, and the scheduler fences EE writes to IOP RAM.
+    pub fn idle_ticks(&self, mem: &Memory, limit: u32) -> u32 {
+        if limit >= 3 && self.idle_loop(mem) {
+            self.quiet_ticks(limit)
+        } else {
+            0
+        }
+    }
+
+    pub fn advance_idle_loop(&mut self, ticks: u32) {
+        self.advance_devices(ticks);
+        // The EE can stop on any instruction, including the jump delay slot.
+        let start = self.pc;
+        match ticks % 3 {
+            1 => {
+                self.pc = start + 4;
+                self.next = start + 8;
+            }
+            2 => {
+                self.pc = start + 8;
+                self.next = start;
+                self.delay = true;
+            }
+            _ => {}
+        }
+    }
+
     // While the EE waits, execute RAM instructions up to the next device
     // event. Leave MMIO, COP0 and event cycles to step() with clocks current.
     pub fn run_quiet(&mut self, mem: &mut Memory, io: &mut Io, limit: u32) -> Result<u32, String> {
@@ -297,9 +325,8 @@ impl Iop {
             return Ok(0);
         }
         if self.idle_loop(mem) {
-            let ticks = bound - bound % 3;
-            self.advance_devices(ticks);
-            return Ok(ticks);
+            self.advance_idle_loop(bound);
+            return Ok(bound);
         }
         let mut ticks = 0;
         while ticks < bound {

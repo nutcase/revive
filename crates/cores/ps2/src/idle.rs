@@ -33,31 +33,64 @@ impl Machine {
         }
     }
 
-    // Execute every instruction, including IOP ticks and live memory reads.
-    // Only the EE clocks can be advanced together until the next event.
+    // Each IOP tick precedes the eighth EE instruction. An idle loop lets
+    // us defer those ticks up to the next event, then retire only the ticks
+    // actually used before MMIO, a shared RAM write, or a branch to idle.
     pub(super) fn run_quiet(&mut self, limit: u32) -> Result<(u32, bool), String> {
+        let mut code = crate::cpu::InstructionCache::new();
+        let mut elapsed = 0;
         let mut ticks = 0;
-        for elapsed in 1..=limit {
-            self.tick_iop()?;
-            ticks += 1;
-            let pc = self.pc;
-            let stopped = self
-                .instruction(&mut ticks)
-                .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
-            // The IOP can arm SIF DMA for its next tick. Return to the
-            // scheduler after a kernel self-branch so it can batch idle
-            // time as soon as the delay slot has retired.
-            if stopped
-                || ticks == 0
-                || (self.pc >= 0x8000_0000 && self.pc == pc.wrapping_sub(4) && !self.delay)
-                || (self.phase == 0 && self.io.links.iter().any(crate::sif::Link::active))
-            {
+        while elapsed < limit {
+            let begin = elapsed;
+            let phase = u32::from(self.phase);
+            let mut until = limit;
+            if let Some(iop) = &self.iop {
+                let idle = iop.idle_ticks(&self.mem, (limit - begin + phase) / 8);
+                until = until.min(begin + idle * 8 + 7 - phase);
+            }
+            // At phase 7 with no idle ticks available, execute the IOP now.
+            // If it armed SIF, return after the paired EE instruction.
+            let mut active = false;
+            let regular = begin == until;
+            if regular {
+                self.tick_iop()?;
+                active = self.io.links.iter().any(crate::sif::Link::active);
+                until = if active {
+                    begin + 1
+                } else {
+                    limit.min(begin + 8)
+                };
+            }
+            let mut stopped;
+            let mut exit;
+            loop {
+                elapsed += 1;
+                ticks += 1;
+                let pc = self.pc;
+                stopped = code
+                    .execute(self, &mut ticks)
+                    .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+                exit = stopped
+                    || ticks == 0
+                    || (self.pc >= 0x8000_0000 && self.pc == pc.wrapping_sub(4) && !self.delay);
+                if exit || elapsed == until {
+                    break;
+                }
+            }
+            if let Some(iop) = &mut self.iop {
+                let time = phase + elapsed - begin;
+                if time >= 8 && !regular {
+                    iop.advance_idle_loop(time / 8);
+                }
+                self.phase = (time % 8) as u8;
+            }
+            if exit || active {
                 self.sync_clocks(&mut ticks);
                 return Ok((elapsed, stopped));
             }
         }
         self.sync_clocks(&mut ticks);
-        Ok((limit, false))
+        Ok((elapsed, false))
     }
 
     pub(super) fn skip_idle(&mut self, budget: u32) -> Result<u32, String> {

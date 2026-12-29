@@ -829,6 +829,101 @@ fn idle_pair() -> Machine {
 }
 
 #[test]
+fn active_ee_batches_preserve_partial_iop_loops_and_device_ticks() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.mem.ram[..4].fill(0);
+        m.iop.as_mut().unwrap().timer4 = [0, 0x2058, 51, 0];
+        // Enter the RAM loop from the reset vector, just before its first tick.
+        for _ in 0..23 {
+            assert!(!m.step().unwrap());
+        }
+        assert_eq!(m.iop.as_ref().unwrap().idle_ticks(&m.mem, 40), 40);
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    // Split the loop after NOP, J and the branch delay slot. Include a
+    // nonzero phase, timer compare and audio sample boundaries.
+    for budget in [1, 8, 8, 32, 51, 309, 6145, 17013] {
+        assert_eq!(fast.run_quiet(budget).unwrap(), (budget, false));
+        for _ in 0..budget {
+            assert!(!reference.step().unwrap());
+        }
+        assert_eq!(fast.iop_pc(), reference.iop_pc());
+        assert_eq!(fast.phase, reference.phase);
+        assert_eq!(
+            fast.iop.as_ref().unwrap().timer4,
+            reference.iop.as_ref().unwrap().timer4
+        );
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    }
+}
+
+#[test]
+fn active_ee_write_replaces_iop_delay_slot_before_next_tick() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.mem.ram[..4].fill(0);
+        m.regs[8] = 0xbc00_0000;
+        m.regs[9] = 0xac00_0004; // sw zero,4(zero) removes the IOP jump
+        // On tick 32 the IOP has just executed J. Its delay slot is next.
+        m.mem.write(31 * 4, &0xad09_0008u32.to_le_bytes()).unwrap();
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    assert_eq!(fast.run_slice(160).unwrap(), SliceResult::Yield);
+    for _ in 0..160 {
+        assert!(!reference.step().unwrap());
+    }
+    assert_eq!(&fast.mem.iop_ram[4..8], &[0; 4]);
+    assert!(fast.iop_pc().unwrap() > 8);
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
+fn ee_instruction_cache_observes_aliased_stores_and_unaligned_targets() {
+    for op in [0xad09_0004u32, 0xa109_0004, 0xa509_0004, 0xb909_0004] {
+        let mut m = rom(&[]);
+        m.pc = 0x8000_0000;
+        m.next_pc = m.pc + 4;
+        m.regs[8] = 0xa000_0000;
+        m.regs[9] = 13; // BREAK replaces the next NOP in the same line
+        m.mem.write(0, &op.to_le_bytes()).unwrap();
+        assert_eq!(m.run_slice(64).unwrap(), SliceResult::Break);
+        assert_eq!(m.cop0.read(9), 2);
+    }
+    let mut m = rom(&[]);
+    m.pc = 0;
+    m.next_pc = 4;
+    m.regs[8] = 9;
+    m.mem.write(0, &0x0100_0008u32.to_le_bytes()).unwrap(); // jr t0
+    assert!(
+        m.run_slice(64)
+            .unwrap_err()
+            .contains("unaligned instruction fetch")
+    );
+}
+
+#[test]
+fn ee_instruction_cache_refills_on_page_boundary_and_tlb_write() {
+    let mut m = rom(&[]);
+    m.pc = 0x4000_0ffc;
+    m.next_pc = m.pc + 4;
+    m.cop0.write(10, 0x4000_0007);
+    m.cop0.write(2, 0x82); // even page -> 0x2000
+    m.cop0.write(3, 0x142); // odd page -> 0x5000
+    m.cop0.tlb_op(2).unwrap();
+    m.cop0.write(3, 0x182); // remap odd page to 0x6000 on TLBWI
+    m.mem.write(0x2ffc, &0x2408_002au32.to_le_bytes()).unwrap();
+    m.mem.write(0x5000, &0x4200_0002u32.to_le_bytes()).unwrap();
+    m.mem.write(0x5004, &0x2408_0000u32.to_le_bytes()).unwrap();
+    m.mem.write(0x6004, &13u32.to_le_bytes()).unwrap();
+    assert_eq!(m.run_slice(64).unwrap(), SliceResult::Break);
+    assert_eq!(m.cop0.read(9), 3);
+    assert_eq!(m.regs[8], 42);
+}
+
+#[test]
 fn running_batch_matches_single_steps_on_clock_reads_writes_and_break() {
     let setup = || {
         let mut m = idle_pair();
@@ -901,12 +996,13 @@ fn kernel_batch_observes_ram_aliases_and_stops_at_idle_loop() {
 #[test]
 fn running_batch_stops_before_dma_replaces_the_next_instruction() {
     let mut m = rom(&[]);
-    m.pc = 0;
-    m.next_pc = 4;
+    // Keep the DMA trigger and the instruction it replaces in one cache line.
+    m.pc = 4;
+    m.next_pc = 8;
     m.io.write(0x1000_e000, 1).unwrap();
     m.io.write(0x1000_d010, 16).unwrap();
     m.io.write(0x1000_d020, 1).unwrap();
-    m.mem.scratch[..4].copy_from_slice(&13u32.to_le_bytes());
+    m.mem.scratch[4..8].copy_from_slice(&13u32.to_le_bytes());
     let code = [
         0x3c08_1000u32, // lui t0,0x1000
         0x3508_d000,    // ori t0,t0,0xd000
@@ -915,7 +1011,7 @@ fn running_batch_stops_before_dma_replaces_the_next_instruction() {
         0x240a_0001,    // replaced by BREAK
     ];
     m.mem
-        .write(0, code.map(u32::to_le_bytes).as_flattened())
+        .write(4, code.map(u32::to_le_bytes).as_flattened())
         .unwrap();
     assert_eq!(m.run_slice(128).unwrap(), SliceResult::Break);
     assert_eq!(m.cop0.read(9), 5);

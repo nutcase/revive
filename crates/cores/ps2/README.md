@@ -191,10 +191,19 @@ reference for probes.
 While running user code between events, the interpreter executes each
 instruction and keeps the IOP at its usual cadence. It advances the EE
 clocks together, synchronizing before COP0 and device register accesses.
+The IOP can batch its three-instruction wait loop even while the EE runs.
+The scheduler preserves the IOP's position in the loop, including its
+branch delay slot, and stops batching when the EE writes to IOP RAM.
 An IOP write that arms a SIF transfer ends the batch before the next IOP
-tick. The EE translation cache separates fetches, data reads and writes,
-tracks ASID and is discarded on TLB writes and state loads. Both CPUs
-fetch instructions from live RAM so DMA writes are visible immediately.
+tick.
+
+The EE translation cache separates fetches, data reads and writes,
+tracks ASID and is discarded on TLB writes and state loads. During a
+batch the interpreter also reuses one aligned 16-byte instruction line
+from EE main RAM. Stores invalidate the line, including partial writes
+through aliases. DMA, interrupts and COP0 operations end the batch.
+The line is temporary interpreter state and adds no guest cache timing
+or save-state data.
 
 On little-endian AArch64 builds with NEON, VU0 and VU1 share four-lane
 implementations of add, subtract, multiply, multiply-add/subtract, MAX

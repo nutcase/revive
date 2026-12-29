@@ -118,6 +118,59 @@ fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
     Ok(result)
 }
 
+// A four-word instruction line and its last translated page. Both live
+// only inside a quiet interval: DMA, TLB operations and state changes always
+// start a new interval. Only main RAM is prefetched, never MMIO or IOP RAM.
+pub(super) struct InstructionCache {
+    page: u32,
+    physical: u32,
+    line: u32,
+    words: [u32; 4],
+}
+
+impl InstructionCache {
+    const INVALID: u32 = u32::MAX;
+
+    pub fn new() -> Self {
+        Self {
+            page: Self::INVALID,
+            physical: 0,
+            line: Self::INVALID,
+            words: [0; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub fn execute(&mut self, ee: &mut Machine, ticks: &mut u32) -> Result<bool, String> {
+        let pc = ee.pc;
+        // Ignore only the word index, keeping alignment bits in the tag.
+        if pc & !0xc != self.line {
+            if pc & !0xffc != self.page {
+                if pc & 3 != 0 {
+                    return Err("unaligned instruction fetch".into());
+                }
+                self.page = pc & !4095;
+                self.physical = ee.cop0.fetch_address(pc)? & !4095;
+            }
+            let p = self.physical | (pc & 4095);
+            if p as usize >= crate::RAM_BYTES {
+                let op = u32::from_le_bytes(ee.mem.read(p)?);
+                self.line = Self::INVALID;
+                return ee.execute_word(op, ticks);
+            }
+            self.line = pc & !15;
+            let words = ee.mem.ram.as_chunks::<4>().0.as_chunks::<4>().0;
+            self.words = words[p as usize / 16].map(u32::from_le_bytes);
+        }
+        let op = self.words[(pc as usize >> 2) & 3];
+        // Even partial stores through an alias may replace the next word.
+        if matches!(op >> 26, 0x1f | 0x28..=0x2e | 0x39 | 0x3e | 0x3f) {
+            self.line = Self::INVALID;
+        }
+        ee.execute_word(op, ticks)
+    }
+}
+
 impl Machine {
     // Scalar instructions update only the low 64 bits of a 128-bit GPR.
     fn write64(&mut self, reg: usize, value: u64) {
@@ -202,7 +255,16 @@ impl Machine {
         {
             return self.io.write(p, value as u32);
         }
-        self.mem.write(p, &value.to_le_bytes()[..N])
+        self.write_memory(p, &value.to_le_bytes()[..N], ticks)
+    }
+
+    // The EE may replace the IOP's idle loop through the shared RAM window.
+    // End the batch after this EE instruction, before the next IOP fetch.
+    fn write_memory(&mut self, p: u32, data: &[u8], ticks: &mut u32) -> Result<(), String> {
+        if (0x1c00_0000..0x1c20_0000).contains(&p) {
+            self.sync_clocks(ticks);
+        }
+        self.mem.write(p, data)
     }
 
     fn special(
@@ -218,7 +280,6 @@ impl Machine {
         let x = a as u32;
         let y = b as u32;
         let result = match op & 63 {
-            0x00 => sx(y << sh),
             0x02 => sx(y >> sh),
             0x03 => ((y as i32) >> sh) as u64,
             0x04 => sx(y << (x & 31)),
@@ -264,11 +325,9 @@ impl Machine {
                 self.lo
             }
             0x20 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
-            0x21 => sx(x.wrapping_add(y)),
             0x22 => sx((x as i32).checked_sub(y as i32).ok_or("SUB overflow")? as u32),
             0x23 => sx(x.wrapping_sub(y)),
             0x24 => a & b,
-            0x25 => a | b,
             0x26 => a ^ b,
             0x27 => !(a | b),
             0x2a => ((a as i64) < (b as i64)) as u64,
@@ -279,7 +338,6 @@ impl Machine {
                 self.sa = x;
                 return Ok(());
             }
-            0x2d => a.wrapping_add(b),
             0x2e => (a as i64).checked_sub(b as i64).ok_or("DSUB overflow")? as u64,
             0x2f => a.wrapping_sub(b),
             0x34 | 0x36 => {
@@ -314,9 +372,8 @@ impl Machine {
         self.instruction(&mut 0)
     }
 
-    pub(super) fn instruction(&mut self, ticks: &mut u32) -> Result<bool, String> {
+    fn instruction(&mut self, ticks: &mut u32) -> Result<bool, String> {
         let pc = self.pc;
-        let delay = self.delay;
         if pc & 3 != 0 {
             return Err("unaligned instruction fetch".into());
         }
@@ -326,10 +383,79 @@ impl Machine {
         } else {
             self.mem.read(p)?
         });
-        if op == 0 {
-            self.redirect(self.next_pc);
-            return Ok(false);
-        }
+        self.execute_word(op, ticks)
+    }
+
+    // Keep common operations in the fetch loop. Single stepping and cached
+    // execution share the same instruction semantics.
+    #[inline(always)]
+    fn execute_word(&mut self, op: u32, ticks: &mut u32) -> Result<bool, String> {
+        let kind = op >> 26;
+        let rt = (op >> 16 & 31) as usize;
+        let rs = (op >> 21 & 31) as usize;
+        let rd = (op >> 11 & 31) as usize;
+        let x = self.regs[rs] as u64;
+        let y = self.regs[rt] as u64;
+        let mut dest = rt;
+        let imm = op as i16 as i32;
+        let addr = (x as u32).wrapping_add_signed(imm);
+        let value = match kind {
+            0 if op == 0 => {
+                self.redirect(self.next_pc);
+                return Ok(false);
+            }
+            0 => {
+                dest = rd;
+                match op & 63 {
+                    0 => sx((y as u32) << ((op >> 6) & 31)),
+                    0x21 => sx((x as u32).wrapping_add(y as u32)),
+                    0x25 => x | y,
+                    0x2d => x.wrapping_add(y),
+                    _ => return self.execute_other(op, ticks),
+                }
+            }
+            4..=7 | 20..=23 => {
+                let take = match kind & 3 {
+                    0 => x == y,
+                    1 => x != y,
+                    2 => (x as i64) <= 0,
+                    _ => (x as i64) > 0,
+                };
+                let pc = self.pc;
+                self.redirect(self.next_pc);
+                self.branch(
+                    take,
+                    kind >= 20,
+                    pc.wrapping_add(4).wrapping_add_signed(imm * 4),
+                );
+                return Ok(false);
+            }
+            9 => sx(addr),
+            10 => ((x as i64) < imm as i64) as u64,
+            11 => (x < imm as u64) as u64,
+            12 => x & u64::from(op as u16),
+            13 => x | u64::from(op as u16),
+            14 => x ^ u64::from(op as u16),
+            15 if rs == 0 => sx(op << 16),
+            0x2f | 0x33 => {
+                self.redirect(self.next_pc);
+                return Ok(false);
+            }
+            0x12 if rs >= 16 && !matches!(op & 63, 56 | 57) => {
+                self.redirect(self.next_pc);
+                self.vu0.execute(op)?;
+                return Ok(false);
+            }
+            _ => return self.execute_other(op, ticks),
+        };
+        self.redirect(self.next_pc);
+        self.write64(dest, value);
+        Ok(false)
+    }
+
+    fn execute_other(&mut self, op: u32, ticks: &mut u32) -> Result<bool, String> {
+        let pc = self.pc;
+        let delay = self.delay;
         let kind = op >> 26;
         let rs = ((op >> 21) & 31) as usize;
         let rt = ((op >> 16) & 31) as usize;
@@ -337,7 +463,6 @@ impl Machine {
         let a = self.regs[rs] as u64;
         let b = self.regs[rt] as u64;
         let imm = op as i16 as i32;
-        let bits = (op & 0xffff) as u64;
         let addr = (a as u32).wrapping_add_signed(imm);
         let pc4 = pc.wrapping_add(4);
         let target = pc4.wrapping_add_signed(imm * 4);
@@ -372,24 +497,7 @@ impl Machine {
                 self.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
                 return Ok(false);
             }
-            4..=7 | 20..=23 => {
-                let take = match kind & 3 {
-                    0 => a == b,
-                    1 => a != b,
-                    2 => (a as i64) <= 0,
-                    _ => (a as i64) > 0,
-                };
-                self.branch(take, kind >= 20, target);
-                return Ok(false);
-            }
             8 => sx((a as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
-            9 => sx(addr),
-            10 => ((a as i64) < imm as i64) as u64,
-            11 => (a < imm as u64) as u64,
-            12 => a & bits,
-            13 => a | bits,
-            14 => a ^ bits,
-            15 if rs == 0 => sx(op << 16),
             16 => {
                 self.sync_clocks(ticks);
                 match op {
@@ -552,10 +660,6 @@ impl Machine {
                 res?;
                 return Ok(false);
             }
-            0x12 if rs >= 16 => {
-                self.vu0.execute(op)?;
-                return Ok(false);
-            }
             0x36 | 0x3e => {
                 let store = kind == 0x3e;
                 if addr & 15 != 0 {
@@ -563,7 +667,7 @@ impl Machine {
                 }
                 let base = self.cop0.translate(addr, store)?;
                 if store {
-                    self.mem.write(base, &self.vu0.read(rt).to_le_bytes())?;
+                    self.write_memory(base, &self.vu0.read(rt).to_le_bytes(), ticks)?;
                 } else {
                     self.vu0
                         .write(rt, u128::from_le_bytes(self.mem.read(base)?));
@@ -663,7 +767,7 @@ impl Machine {
                 } else if base == GIF_FIFO {
                     self.gs.push(self.regs[rt])?;
                 } else {
-                    self.mem.write(base, &self.regs[rt].to_le_bytes())?;
+                    self.write_memory(base, &self.regs[rt].to_le_bytes(), ticks)?;
                 }
                 return Ok(false);
             }
@@ -678,13 +782,15 @@ impl Machine {
             0x2c | 0x2d => {
                 let buf = b.to_le_bytes();
                 let (start, bytes) = partial_store(&buf, addr, kind == 0x2c);
-                self.mem.write(self.cop0.translate(start, true)?, bytes)?;
+                let p = self.cop0.translate(start, true)?;
+                self.write_memory(p, bytes, ticks)?;
                 return Ok(false);
             }
             0x2a | 0x2e => {
                 let buf = (b as u32).to_le_bytes();
                 let (start, bytes) = partial_store(&buf, addr, kind == 0x2a);
-                self.mem.write(self.cop0.translate(start, true)?, bytes)?;
+                let p = self.cop0.translate(start, true)?;
+                self.write_memory(p, bytes, ticks)?;
                 return Ok(false);
             }
             0x23 => sx(self.load::<4>(addr, ticks)? as u32),
@@ -701,7 +807,6 @@ impl Machine {
                 }
                 return Ok(false);
             }
-            0x2f | 0x33 => return Ok(false), // CACHE/PREF: no separate caches
             _ => return Err(format!("unsupported instruction {op:#010x}")),
         };
         self.write64(rt, value);
