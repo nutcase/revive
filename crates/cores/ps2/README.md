@@ -328,9 +328,12 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
   triangles, strips and fans with affine UV or perspective STQ,
   partial alpha and depth testing, and approximate blending including
-  source subtraction. UV and STQ sprites use TEX1 to select nearest
-  or bilinear filtering at the base level.
-  Triangles still use nearest sampling. Linear VRAM and a separate
+  source subtraction. UV and STQ triangles and sprites use the
+  active context's TEX1 to select nearest or bilinear filtering at the
+  base level. Indexed samples are filtered after palette lookup.
+  Triangles use MMIN for positive fixed LOD and MMAG otherwise.
+  Dynamic LOD and mipmap selection are not implemented.
+  Linear VRAM and a separate
   depth buffer approximate the page layout. Indexed texture reads handle
   some 32-bit uploads viewed as PSMT4 or PSMT8. Palette lookup, clipping,
   contexts and scanout are incomplete. Missing or incorrectly shaded surfaces are expected.

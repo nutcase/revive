@@ -200,7 +200,7 @@ impl Graphics {
         let (base, stride, _) = raster.target.unwrap();
         let (x, y) = start;
         let inverse = u32::MAX / tri.area as u32 + 1;
-        let sizes = [26, 30].map(|shift: u32| (1u32 << ((raster.tex >> shift) & 15)) as f32);
+        let sizes = raster.st_scale();
         // SAFETY: Four initialized i32 values are read from the array.
         let lanes = unsafe { vld1q_s32([0, 1, 2, 3].as_ptr()) };
         let mut w = std::array::from_fn(|i| {
@@ -224,6 +224,11 @@ impl Graphics {
             let q = mix(2);
             let coord = |i: usize| {
                 let uv = vcvtmq_s32_f32(vmulq_n_f32(vdivq_f32(mix(i), q), sizes[i]));
+                let uv = if raster.linear {
+                    vqsubq_s32(uv, vdupq_n_s32(8))
+                } else {
+                    uv
+                };
                 // SAFETY: The vector and array have the same four i32 lanes.
                 unsafe { std::mem::transmute::<int32x4_t, [i32; 4]>(uv) }
             };
@@ -248,8 +253,7 @@ impl Graphics {
                 };
                 if vmaxvq_u32(pass) != 0 {
                     let vram = &mut self.state.vram;
-                    let tex =
-                        std::array::from_fn(|i| raster.indexed_texel::<MODE>(vram, u[i], v[i]));
+                    let tex = std::array::from_fn(|i| raster.texel::<MODE>(vram, u[i], v[i]));
                     let x = x + group * 4;
                     let at = base + 4 * (y * stride + x);
                     let pos = 3 * (y * self.width + x);

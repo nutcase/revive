@@ -25,12 +25,11 @@ pub(super) enum Command {
 
 type Batch = Arc<Vec<Command>>;
 const BATCH_SIZE: usize = 2048;
-// Let the EE finish bursts of GIF DMA while workers process a large
-// primitive. The shared queue holds at most 2 MiB of command payload.
-const QUEUE_BATCHES: usize = 32;
-// Only sample workers can lag behind the native field boundary. Their
-// queues share batches by Arc (up to 16 MiB of command payload).
-const SAMPLE_BATCHES: usize = 256;
+// A large filtered primitive can keep the native worker busy while
+// the EE submits a burst of GIF packets. Allow up to 16 MiB of command
+// payload per queue. Workers share batches by Arc. Native readback and
+// field boundaries still fence the native queue.
+const QUEUE_BATCHES: usize = 256;
 
 // Each native job owns the complete GS while the EE continues. A barrier
 // returns ownership without copying VRAM or depth. No worker owns its sender.
@@ -362,7 +361,7 @@ impl Display2x {
         for &offset in offsets {
             let mut gs = native.clone();
             gs.sample_offset = offset;
-            let (send, input) = mpsc::sync_channel(SAMPLE_BATCHES);
+            let (send, input) = mpsc::sync_channel(QUEUE_BATCHES);
             let (output, recv) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name("ps2-gs".into())
