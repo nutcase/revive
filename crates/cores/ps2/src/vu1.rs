@@ -156,10 +156,10 @@ impl Vu1 {
                             }
                         }
                     }
-                    0x40 if lo & 0x7ff == 0x3fd => {
+                    0x40 if lo & 0x7ff == 0x3fc => {
                         self.vi[t & 15] = (old_s >> (32 * (lo >> 21 & 3))) as u16
                     }
-                    0x40 if lo & 0x7ff == 0x3fc => {
+                    0x40 if lo & 0x7ff == 0x3fd => {
                         let mut v = self.vf.read(t);
                         for lane in 0..4 {
                             if lo & (1 << (24 - lane)) != 0 {
@@ -247,5 +247,24 @@ impl Vu1 {
             }
         }
         Err("VU1 XGKICK missing EOP".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtir_reads_selected_word_and_mfir_sign_extends_into_masked_lanes() {
+        let mut vu = Vu1::default();
+        vu.vf.write(3, 0x1234_8ff0_0000_0003_0000_0002_0000_0001);
+        vu.vf.write(5, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+        let mut code = vec![0; 16384];
+        // MTIR vi4, vf3w, then MFIR.xz vf5, vi4 in the E-bit delay slot.
+        code[..8].copy_from_slice(&0x4000_02ff_8064_1bfcu64.to_le_bytes());
+        code[8..16].copy_from_slice(&0x0000_02ff_8145_23fdu64.to_le_bytes());
+        vu.run(&code, &mut Vec::new(), Some(0)).unwrap();
+        assert_eq!(vu.vi[4], 0x8ff0);
+        assert_eq!(vu.vf.read(5), 0x0000_0004_ffff_8ff0_0000_0002_ffff_8ff0);
     }
 }
