@@ -10,14 +10,12 @@ const MIN_LAG: usize = 160;
 pub(super) struct Stretch {
     last: Option<Instant>,
     debt: isize,
-    slow_fields: u8,
     expanded: Vec<i16>,
 }
 
 impl Stretch {
     pub(super) fn reset(&mut self) {
         self.last = None;
-        self.slow_fields = 0;
         self.debt = 0;
     }
 
@@ -34,27 +32,17 @@ impl Stretch {
         // Queue counts stereo frames. Let a healthy queue absorb scheduling
         // jitter. Never try to make up a whole pause or a long host stall.
         let demand = (now.duration_since(last).as_secs_f64() * RATE as f64).round() as isize;
-        // A field with a full redraw may take several times as long as
-        // the intervening idle fields. Build a reserve only if this repeats.
-        self.slow_fields = if demand > (2 * frames) as isize {
-            self.slow_fields.saturating_add(3).min(16)
-        } else {
-            self.slow_fields.saturating_sub(1)
-        };
-        let slow = self.slow_fields >= 8;
-        let ceiling = if slow { RATE * 17 / 100 } else { RATE / 10 };
-        if frames < 2 * MIN_LAG + FADE || queued > ceiling + RATE / 25 {
+        // A redraw and the following cheap field can arrive almost
+        // together. Limit the extra audio after the redraw so the second
+        // field doesn't leave a growing backlog of stale sound effects.
+        const TARGET: usize = RATE * 55 / 1000;
+        if frames < 2 * MIN_LAG + FADE {
             self.debt = 0;
             return samples;
         }
-        let reserve = if slow && queued < RATE * 14 / 100 {
-            (frames / 3) as isize
-        } else {
-            0
-        };
-        self.debt = (self.debt + demand + reserve - frames as isize)
-            .clamp(-(frames as isize), 4 * frames as isize);
-        if self.debt < MIN_LAG as isize || queued > ceiling {
+        let room = TARGET.saturating_sub(queued + frames);
+        self.debt = (self.debt + demand - frames as isize).clamp(-(frames as isize), room as isize);
+        if self.debt < MIN_LAG as isize {
             return samples;
         }
         self.expanded.clear();
@@ -118,6 +106,30 @@ mod tests {
         now += Duration::from_secs(3);
         assert_eq!(s.block(&input, 7000, now), input);
     }
+
+    #[test]
+    fn alternating_redraws_keep_effects_close_to_the_displayed_field() {
+        let mut s = Stretch::default();
+        let mut now = Instant::now();
+        let input = vec![42; 1600];
+        s.block(&input, 0, now);
+        let mut queued = RATE / 20;
+        // Consume stereo frames in device-sized callbacks. A long redraw
+        // and a short field together take 42 ms for 33 ms of guest audio.
+        let mut pending = 0;
+        for ms in [40, 2].into_iter().cycle().take(240) {
+            now += Duration::from_millis(ms);
+            pending += ms as usize * RATE / 1000;
+            let consumed = pending / 256 * 256;
+            pending -= consumed;
+            assert!(queued > consumed);
+            queued -= consumed;
+            let out = s.block(&input, queued, now);
+            queued += out.len() / 2;
+            assert!(queued < RATE * 80 / 1000);
+        }
+    }
+
     #[test]
     fn slow_fields_keep_stereo_period_and_bounded_length() {
         let mut s = Stretch::default();

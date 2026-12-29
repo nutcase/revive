@@ -81,14 +81,10 @@ impl AudioPlayback {
     ) -> Result<(), Box<dyn Error>> {
         match &mut self.state {
             PlaybackState::Waiting(retry_at) if Instant::now() >= *retry_at => {
-                self.state = PlaybackState::Opening(AudioStartup::start(sdl, source)?);
+                self.state = PlaybackState::Opening(AudioStartup::start(sdl, source, self.ps2)?);
             }
             PlaybackState::Opening(startup) if startup.is_finished() => {
-                let mut output = startup.finish()?;
-                if self.ps2 {
-                    output.enable_ps2_buffering();
-                }
-                self.state = PlaybackState::Ready(output);
+                self.state = PlaybackState::Ready(startup.finish()?);
             }
             _ => {}
         }
@@ -106,6 +102,7 @@ impl AudioPlayback {
 // Opening a disconnected display's audio device can block in CoreAudio for
 // several seconds. Keep pumping events and draining PCM while SDL opens it.
 struct AudioStartup {
+    ps2: bool,
     audio: sdl3::AudioSubsystem,
     source: revive_core::AudioSpec,
     worker: Option<JoinHandle<Result<AudioDeviceID, sdl3::Error>>>,
@@ -132,12 +129,27 @@ fn open_default_device(spec: AudioSpec) -> Result<AudioDeviceID, sdl3::Error> {
 }
 
 impl AudioStartup {
-    fn start(sdl: &sdl3::Sdl, source: revive_core::AudioSpec) -> Result<Self, Box<dyn Error>> {
+    fn start(
+        sdl: &sdl3::Sdl,
+        source: revive_core::AudioSpec,
+        ps2: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        // CoreAudio queues multiple device buffers beyond SDL's stream.
+        // Keep those callbacks short and respect an explicit SDL override.
+        #[cfg(target_os = "macos")]
+        if ps2 {
+            sdl3::hint::set_with_priority(
+                "SDL_AUDIO_DEVICE_SAMPLE_FRAMES",
+                "256",
+                &sdl3::hint::Hint::Default,
+            );
+        }
         let audio = sdl.audio()?;
         let worker = std::thread::Builder::new()
             .name("audio-open".into())
             .spawn(move || open_default_device(playback_spec(source)))?;
         Ok(Self {
+            ps2,
             audio,
             source,
             worker: Some(worker),
@@ -175,7 +187,7 @@ impl AudioStartup {
             device.name().unwrap_or_default()
         );
         Ok(AudioOutput {
-            stretch: None,
+            stretch: self.ps2.then(stretch::Stretch::default),
             stream,
             _device: device,
             source,
@@ -199,12 +211,6 @@ impl Drop for AudioStartup {
 }
 
 impl AudioOutput {
-    fn enable_ps2_buffering(&mut self) {
-        // 3D drawing can alternate a short field with one over 60 ms.
-        self.refill_ms = 100;
-        self.stretch = Some(stretch::Stretch::default());
-    }
-
     fn clear(&mut self) -> Result<(), sdl3::Error> {
         if let Some(s) = &mut self.stretch {
             s.reset();
@@ -218,12 +224,18 @@ impl AudioOutput {
     fn feed(&mut self, samples: &[i16]) -> Result<(), sdl3::Error> {
         let queued = self.stream.queued_bytes()? as usize;
         if self.playing && queued == 0 {
+            // Never stretch a gap that has already elapsed on the device.
+            if let Some(s) = &mut self.stretch {
+                s.reset();
+            }
             if samples.is_empty() {
                 // Games can stop the AI DMA entirely during scene transitions.
                 self.source_gaps += 1;
             } else {
                 self.underruns += 1;
-                self.refill_ms = (self.refill_ms + 25).min(100);
+                if self.stretch.is_none() {
+                    self.refill_ms = (self.refill_ms + 25).min(100);
+                }
                 if self.debug {
                     eprintln!(
                         "Audio buffer empty #{}; refilling {} ms",
@@ -253,9 +265,8 @@ impl AudioOutput {
             };
             self.stream.put_data_i16(samples)?;
         }
-        // Start with 50 ms for DMA bursts; increase to at most 100 ms after
-        // scheduling stalls. Refill after pause/underrun instead of repeatedly
-        // playing tiny fragments.
+        // A 50 ms refill holds three PS2 fields. Only unstretched streams
+        // grow this reserve on underruns.
         if !self.playing
             && self.stream.queued_bytes()? as usize
                 >= queued_bytes_for_ms(self.source, self.refill_ms)
@@ -320,6 +331,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let mut playback = AudioPlayback::new(&mut core, true);
         playback.state = PlaybackState::Opening(AudioStartup {
+            ps2: false,
             audio: sdl.audio().unwrap(),
             source: core.audio_spec(),
             worker: Some(std::thread::spawn(move || {
@@ -368,6 +380,49 @@ mod tests {
     }
 
     #[test]
+    fn ps2_underrun_discards_stall_and_keeps_three_field_refill() {
+        const CHILD: &str = "REVIVE_PS2_AUDIO_UNDERRUN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("SDL_AUDIO_DRIVER", "dummy")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let sdl = sdl3::init().unwrap();
+        let source = revive_core::AudioSpec {
+            sample_rate_hz: 48_000,
+            channels: 2,
+        };
+        let mut output = AudioStartup::start(&sdl, source, true)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let field = [42; 1600];
+        // Simulate a long stall with the device queue already drained.
+        output.stretch.as_mut().unwrap().block(
+            &field,
+            0,
+            Instant::now() - Duration::from_millis(400),
+        );
+        output.playing = true;
+        output.feed(&field).unwrap();
+        assert_eq!(output.underruns, 1);
+        assert_eq!(
+            output.stream.queued_bytes().unwrap() as usize,
+            size_of_val(&field)
+        );
+        output.feed(&field).unwrap();
+        assert!(!output.playing);
+        output.feed(&field).unwrap();
+        assert!(output.playing);
+        assert_eq!(output.refill_ms, 50);
+    }
+
+    #[test]
     #[ignore = "plays a local ROM through the real SDL audio device; set REVIVE_AUDIO_TEST_ROM"]
     fn local_rom_audio_delivery() {
         let path =
@@ -382,9 +437,16 @@ mod tests {
         let mut core = CoreInstance::load_rom(&path, None).unwrap();
         let source = core.audio_spec();
         core.configure_audio_output(source.sample_rate_hz);
-        let mut output = AudioStartup::start(&sdl, source).unwrap().finish().unwrap();
-        if matches!(core, CoreInstance::PlayStation2(_)) {
-            output.enable_ps2_buffering();
+        let ps2 = matches!(core, CoreInstance::PlayStation2(_));
+        let mut output = AudioStartup::start(&sdl, source, ps2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        if let CoreInstance::PlayStation2(adapter) = &mut core {
+            assert!(output.stretch.is_some());
+            adapter
+                .set_double_resolution(std::env::var("REVIVE_PS2_SCALE").as_deref() != Ok("1"))
+                .unwrap();
             if let Some(slot) = std::env::var_os("REVIVE_AUDIO_TEST_PS2_SLOT") {
                 let slot = slot.to_str().unwrap().parse::<u8>().unwrap();
                 std::env::set_current_dir(
@@ -422,12 +484,16 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(900);
         let mut max_core_ms = 0.0f64;
+        let mut queue_ms = Vec::new();
         let start = Instant::now();
         for frame in 0..frames {
             let tick = Instant::now();
             core.step_frame().unwrap();
             max_core_ms = max_core_ms.max(tick.elapsed().as_secs_f64() * 1000.0);
             let queued = output.stream.queued_bytes().unwrap();
+            if output.playing {
+                queue_ms.push(queued as f64 * 1000.0 / queued_bytes_for_ms(source, 1000) as f64);
+            }
             if queued == 0 {
                 empty += 1;
             }
@@ -447,7 +513,19 @@ mod tests {
             }
             output.feed(&scratch).unwrap();
             scratch.clear();
-            clock.wait();
+            if ps2 {
+                clock.wait_ps2_field();
+            } else {
+                clock.wait();
+            }
+        }
+        if !queue_ms.is_empty() {
+            queue_ms.sort_by(f64::total_cmp);
+            println!(
+                "SDL queue before feed (ms): median={:.1} p95={:.1}",
+                queue_ms[queue_ms.len() / 2],
+                queue_ms[queue_ms.len() * 95 / 100]
+            );
         }
         println!(
             "audio delivery: empty={empty}/{frames} underruns={} source_gaps={} overflows={} refill_ms={} samples={delivered_samples} active_frames={active_frames} max_core_ms={max_core_ms:.2}",

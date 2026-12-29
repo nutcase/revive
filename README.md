@@ -192,8 +192,9 @@ never selects another device on its own. Use `--no-audio` to skip all attempts.
 
 Revive feeds SDL the core's native PCM (32 kHz stereo on SNES). SDL converts
 it to the playback device's format. Queue limits use the input PCM rate.
-Playback initially buffers 50 ms, increasing up to 100 ms if scheduling
-stalls empty the queue. Pausing and recovery also refill before resuming.
+Playback initially buffers 50 ms. If scheduling stalls empty the queue,
+PS2 keeps the same refill threshold and other systems increase it up to
+100 ms. Pausing and recovery also refill before resuming.
 Brief frame overruns retain the original cadence so they do not accumulate into
 an audio deficit. Set `REVIVE_AUDIO_DEBUG=1` to log underruns and buffer overflows. An opt-in
 real-device diagnostic uses a temporary save directory (run it on its own):
@@ -207,7 +208,10 @@ REVIVE_AUDIO_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
 `REVIVE_AUDIO_TEST_MUTE=1` to run the diagnostic silently through the default
 audio device. For PS2, set `REVIVE_AUDIO_TEST_PS2_SLOT` to a slot number
 to start from an existing snapshot under the workspace root. Use an
-absolute `REVIVE_PS2_BIOS` path. Avoid concurrent builds during the measurement.
+absolute `REVIVE_PS2_BIOS` path. The diagnostic follows the GUI's PS2 scale
+and field pacing. It reports the median and 95th percentile of the SDL queue
+before each feed during playback. Device latency is additional.
+Avoid concurrent builds during the measurement.
 
 ## ROM Detection
 
@@ -731,9 +735,11 @@ stick is centered. The right stick stays centered. Button pressure is
 either zero or full. Rumble and cheats are unavailable.
 
 - **Audio** mixes SPU2 ADPCM voices and streamed PCM at 48 kHz stereo.
-  The frontend buffers 100 ms at startup. When emulation falls behind,
-  it extends short segments at their original pitch. Slow scenes can
-  still produce repeated sounds or gaps. Reverb and CD audio are
+  Playback starts with a 50 ms buffer. When emulation falls behind,
+  the frontend extends short segments at their original pitch only
+  while there is room in the playback queue. On macOS it requests
+  256-frame device buffers to reduce latency. Slow scenes can still
+  produce repeated sounds or gaps. Reverb and CD audio are
   unavailable. Use `--no-audio` to mute playback.
 - **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
   is empty. Revive creates `memory-card.ps2mc` on the first flush after a
