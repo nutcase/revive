@@ -403,9 +403,7 @@ impl Worker {
                     };
                     self.tick_words = initial_words.unwrap_or(self.tick_words) + words.len();
                     Vu1::check_gif_len(self.tick_words)?;
-                    for word in words {
-                        gs.push(word)?;
-                    }
+                    gs.push_gif_words(&words)?;
                 }
             }
             self.queue.pop_front();

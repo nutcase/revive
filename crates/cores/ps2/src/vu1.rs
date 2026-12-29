@@ -279,29 +279,46 @@ impl Vu1 {
         Ok(())
     }
     fn kick(&mut self, data: &[u8], start: u16) -> Result<(), String> {
-        let mut remaining = 0;
-        let mut end = false;
-        for i in 0..1024 {
-            let at = ((usize::from(start) + i) & 1023) * 16;
-            let q = u128::from_le_bytes(data[at..at + 16].try_into().unwrap());
-            if remaining == 0 {
-                let loops = (q & 32767) as usize;
-                let n = ((q >> 60) & 15) as usize;
-                let items = loops * if n == 0 { 16 } else { n };
-                remaining = match q >> 58 & 3 {
-                    0 => items,
-                    1 => items.div_ceil(2),
-                    _ => loops,
-                };
-                end = q & 32768 != 0;
-            } else {
-                remaining -= 1;
+        let memory = data.as_chunks::<16>().0;
+        let mut at = usize::from(start) & 1023;
+        let mut left = 1024;
+        while left != 0 {
+            let tag = u128::from_le_bytes(memory[at]);
+            let loops = tag as usize & 32767;
+            let n = (tag >> 60) as usize & 15;
+            let items = loops * if n == 0 { 16 } else { n };
+            let count = 1 + match tag >> 58 & 3 {
+                0 => items,
+                1 => items.div_ceil(2),
+                _ => loops,
+            };
+            // Copy through the end of this packet, wrapping at VU memory.
+            // Malformed lists still retire at most one full traversal.
+            let available = Self::GIF_LIMIT.saturating_sub(self.gif.len());
+            let len = count.min(left).min(available);
+            let first = len.min(1024 - at);
+            self.gif.extend(
+                memory[at..at + first]
+                    .iter()
+                    .copied()
+                    .map(u128::from_le_bytes),
+            );
+            if first < len {
+                self.gif.extend(
+                    memory[..len - first]
+                        .iter()
+                        .copied()
+                        .map(u128::from_le_bytes),
+                );
             }
-            Self::check_gif_len(self.gif.len() + 1)?;
-            self.gif.push(q);
-            if end && remaining == 0 {
+            if len < count.min(left) {
+                return Self::check_gif_len(self.gif.len() + 1);
+            }
+            if len == count && tag & 32768 != 0 {
                 return Ok(());
             }
+            at = (at + len) & 1023;
+            left -= len;
         }
         Err("VU1 XGKICK missing EOP".into())
     }
@@ -310,6 +327,27 @@ impl Vu1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kick_wraps_through_payload_and_stops_at_complete_eop() {
+        let mut vu = Vu1::default();
+        let mut data = vec![0; 16384];
+        // Three REGLIST values occupy two words. A zero-loop EOP follows.
+        let words = [(1u128 << 58) | (3 << 60) | 1, 0x8000, 7, 0x8000];
+        for (i, word) in words.iter().enumerate() {
+            let at = ((1022 + i) & 1023) * 16;
+            data[at..at + 16].copy_from_slice(&word.to_le_bytes());
+        }
+        vu.kick(&data, 2046).unwrap();
+        assert_eq!(vu.gif, words);
+        vu.gif.resize(Vu1::GIF_LIMIT - 2, 0);
+        assert!(vu.kick(&data, 1022).unwrap_err().contains("overflow"));
+        assert_eq!(&vu.gif[Vu1::GIF_LIMIT - 2..], &words[..2]);
+        vu.gif.clear();
+        data[..16].copy_from_slice(&((2u128 << 58) | 0x8400).to_le_bytes());
+        assert!(vu.kick(&data, 0).unwrap_err().contains("missing EOP"));
+        assert_eq!(vu.gif.len(), 1024);
+    }
 
     #[test]
     fn paired_division_reads_both_old_vectors_and_preserves_q_for_upper() {

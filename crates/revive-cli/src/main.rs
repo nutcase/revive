@@ -374,7 +374,18 @@ fn run_sdl_loop(
             if let CoreInstance::PlayStation2(ps2) = core {
                 // Pump events during the interpreter's long fields. Presentation
                 // and frame pacing still happen only at a field boundary.
-                match ps2.step_slice() {
+                // Several short slices can fit between input polls. Stop
+                // immediately at a field boundary, fault or long slice.
+                let poll = std::time::Instant::now();
+                let result = loop {
+                    match ps2.step_slice() {
+                        Ok(false) if poll.elapsed() < std::time::Duration::from_millis(2) => {
+                            continue
+                        }
+                        result => break result,
+                    }
+                };
+                match result {
                     Ok(false) => {
                         profiler.end(Stage::Core, core_started);
                         continue;

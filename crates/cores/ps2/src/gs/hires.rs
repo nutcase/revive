@@ -203,6 +203,33 @@ impl Graphics {
         self.sync_native()
     }
 
+    pub(crate) fn push_gif_words(&mut self, words: &[u128]) -> Result<(), String> {
+        // Native rendering consumes raw GIF words. Copy each contiguous
+        // run into the current batch, preserving packet order across
+        // boundaries. The first word and 2x packet decoding use push().
+        if let Some(feed) = self
+            .feed
+            .as_mut()
+            .filter(|f| f.batching && f.busy && f.senders.is_empty())
+        {
+            let mut rest = words;
+            while !rest.is_empty() {
+                let n = rest.len().min(BATCH_SIZE - feed.pending.len());
+                feed.pending
+                    .extend(rest[..n].iter().copied().map(Command::Gif));
+                rest = &rest[n..];
+                if feed.pending.len() == BATCH_SIZE {
+                    feed.submit_gif()?;
+                }
+            }
+            return Ok(());
+        }
+        for &word in words {
+            self.push(word)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
         let feed = self.feed.as_mut().unwrap();
         if !feed.busy {
@@ -459,6 +486,26 @@ mod tests {
         for at in [0, 3, display.width * 3, display.width * 3 + 3] {
             assert_eq!(&display.rgb[at..at + 3], &[16, 32, 64]);
         }
+    }
+
+    #[test]
+    fn native_bulk_words_preserve_partial_packets_across_batches() {
+        let mut gs = Graphics::new();
+        gs.feed = Some(Feed::start().unwrap());
+        gs.begin_slice();
+        let tag = (14u128 << 64) | (1 << 60) | 1;
+        gs.push(tag).unwrap();
+        let mut words = vec![0; BATCH_SIZE * 2];
+        words[0] = 0x61 << 64;
+        words[BATCH_SIZE - 2] = tag;
+        words[BATCH_SIZE - 1] = 0x61 << 64;
+        words[BATCH_SIZE * 2 - 1] = tag;
+        gs.push_gif_words(&words).unwrap();
+        assert_eq!(gs.read(0x12001000, 4).unwrap() & 2, 2);
+        gs.write(0x12001000, 2, 4).unwrap();
+        gs.push_gif_words(&[0x61 << 64]).unwrap();
+        gs.end_batch().unwrap();
+        assert_eq!(gs.read(0x12001000, 4).unwrap() & 2, 2);
     }
 
     #[test]

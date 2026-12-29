@@ -39,9 +39,10 @@ impl FrameClock {
             // Preserve cadence across small overruns to avoid starving audio.
             target
         } else if ps2_field && late < self.frame_duration * 6 {
-            // A redraw can cost more than two fields. Keep one field of debt
-            // so the following cheap field doesn't add a full period of sleep.
-            now - self.frame_duration
+            // A redraw often takes almost two fields. Preserve small
+            // overruns across the following pair, but cap catch-up at
+            // two fields so a stall cannot trigger a long burst.
+            target.max(now - self.frame_duration * 2)
         } else {
             // Discard elapsed time across long stalls (e.g. debugger stops).
             now
@@ -55,17 +56,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expensive_ps2_field_skips_only_one_wait() {
+    fn ps2_alternating_fields_recover_short_redraw_overruns() {
+        let mut clock = FrameClock::with_rate(60_000.0 / 1_001.0);
+        let period = clock.frame_duration;
+        let start = clock.last_frame;
+        // One slow redraw, one cheap field, then a normal redraw.
+        for elapsed in [
+            period * 2 + period / 4,
+            period * 2 + period / 2,
+            period * 3 + period / 2,
+        ] {
+            assert_eq!(clock.schedule(start + elapsed, true), Duration::ZERO);
+        }
+        let now = start + period * 4 - period / 4;
+        assert_eq!(clock.schedule(now, true), period / 4);
+        assert_eq!(clock.last_frame, start + period * 4);
+    }
+
+    #[test]
+    fn ps2_catch_up_is_bounded_after_a_stall() {
         let mut clock = FrameClock::with_rate(60.0);
         let period = clock.frame_duration;
-        let heavy = clock.last_frame + period * 3;
-        assert_eq!(clock.schedule(heavy, true), Duration::ZERO);
-        assert_eq!(clock.schedule(heavy + period / 4, true), Duration::ZERO);
-        assert_eq!(
-            clock.schedule(heavy + period / 2, true),
-            period - period / 2
-        );
-        assert_eq!(clock.schedule(heavy + period, true), period);
+        let now = clock.last_frame + period * 5;
+        assert_eq!(clock.schedule(now, true), Duration::ZERO);
+        assert_eq!(clock.last_frame, now - period * 2);
+        assert_eq!(clock.schedule(now, true), Duration::ZERO);
+        assert_eq!(clock.schedule(now, true), Duration::ZERO);
+        assert_eq!(clock.schedule(now, true), period);
     }
 
     #[test]
