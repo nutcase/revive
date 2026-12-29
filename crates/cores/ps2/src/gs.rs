@@ -7,6 +7,10 @@ pub(super) const FIELD_TICKS: u32 = 4_920_115;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Graphics {
     state: GsState,
+    #[serde(skip)]
+    pub busdir: bool,
+    #[serde(skip)]
+    pub frame: [u64; 2],
     #[serde(with = "crate::state::bytes")]
     pub pixels: Vec<u8>,
     pub field_ticks: u32,
@@ -76,6 +80,8 @@ impl Graphics {
     pub fn new() -> Self {
         Self {
             state: GsState::default(),
+            busdir: false,
+            frame: [0; 2],
             pixels: vec![0; WIDTH * HEIGHT * 3],
             field_ticks: 0,
             csr: 0,
@@ -125,6 +131,7 @@ impl Graphics {
     }
     pub fn write(&mut self, p: u32, data: u64, size: usize) -> Result<(), String> {
         match p {
+            0x12001040 => self.busdir = data & 1 != 0,
             0x12001004 if size == 4 => (),
             0x12001010 => self.state.imr = (data & 0x1f00) | 0x6000,
             0x12001000 => {
@@ -149,6 +156,18 @@ impl Graphics {
         }
         Ok(())
     }
+    pub fn read_image(&mut self) -> Result<[u8; 16], String> {
+        let st = &mut self.state;
+        let n = (st.end - st.cursor).min(16);
+        if n == 0 {
+            return Err("excess GS readback".into());
+        }
+        let mut word = [0; 16];
+        word[..n].copy_from_slice(&st.vram[st.cursor..st.cursor + n]);
+        st.cursor += n;
+        Ok(word)
+    }
+
     pub fn push(&mut self, word: u128) -> Result<(), String> {
         if self.remaining == 0 {
             let loops = word as u16 & 0x7fff;
@@ -236,20 +255,42 @@ impl Graphics {
             0x19 | 0x41 | 0x44 | 0x46 | 0x3b | 0x3f | 8 | 9 | 0x14 | 0x15 => (),
             0x49 if data == 0 => (),
             0x42 | 0x43 if matches!(data, 1 | 0x44) => (),
-            0x4c | 0x4d if (data >> 24) <= 1 => (),
+            0x4c | 0x4d if (data >> 24) <= 1 => self.frame[(reg & 1) as usize] = data,
             0x4e | 0x4f if data >> 32 == 1 => (),
             0x47 | 0x48 if data & 1 == 0 && matches!(data >> 16, 0 | 3) => (),
             0x50 => self.state.upload = data,
             0x51 if data == 0 => (),
             0x52 => self.state.extent = data,
-            0x53 if data == 0 => {
+            0x53 if data == 2 => {
                 let st = &mut self.state;
-                let size = match (st.upload >> 56) & 63 {
+                let src = (st.upload as usize & 0x3fff) * 256;
+                let dst = ((st.upload >> 32) as usize & 0x3fff) * 256;
+                let n = 4 * (st.extent as usize & 4095) * ((st.extent >> 32) as usize & 4095);
+                if (st.upload >> 24) & 0x3f != 0
+                    || (st.upload >> 56) & 0x3f != 0
+                    || src.max(dst) + n > 4194304
+                {
+                    return Err(format!(
+                        "unsupported GS copy {:#x} {:#x}",
+                        st.upload, st.extent
+                    ));
+                }
+                st.vram.resize(st.vram.len().max(src.max(dst) + n), 0);
+                st.vram.copy_within(src..src + n, dst);
+            }
+            0x53 if data <= 1 => {
+                let st = &mut self.state;
+                let buffer = if data == 0 {
+                    st.upload >> 32
+                } else {
+                    st.upload
+                };
+                let size = match (buffer >> 24) & 63 {
                     0 => 4,
                     0x13 => 1,
                     _ => return Err("unsupported GS upload format".into()),
                 };
-                st.cursor = ((st.upload >> 32) & 0x3fff) as usize * 256;
+                st.cursor = (buffer & 0x3fff) as usize * 256;
                 st.end = st.cursor
                     + size * (st.extent as usize & 4095) * ((st.extent >> 32) as usize & 4095);
                 if st.end > 4 * 1024 * 1024 {
@@ -297,6 +338,28 @@ impl Graphics {
             let pixels = self.pixels[range].as_chunks_mut::<3>().0;
             if self.state.prim & 0x10 == 0 {
                 pixels.fill(self.color);
+                // Mirror flat sprites to the active FRAME buffer for local
+                // copies and reverse VIF1 transfers. GS memory is linear here.
+                let frame = self.frame[((self.state.prim >> 9) & 1) as usize];
+                let stride = ((frame >> 16) & 63) as usize * 64;
+                if stride != 0 {
+                    let base = (frame as usize & 511) * 8192 + y as usize * stride * 4;
+                    let start = base + x0_px as usize * 4;
+                    let end = base + x1_px as usize * 4;
+                    if end <= 4 * 1024 * 1024 {
+                        let st = &mut self.state;
+                        if end > st.vram.len() {
+                            st.vram.resize(end, 0);
+                        }
+                        let [r, g, b] = self.color;
+                        for pixel in st.vram[start..end].as_chunks_mut::<4>().0 {
+                            pixel[..3].copy_from_slice(&[r, g, b]);
+                            if frame >> 24 == 0 {
+                                pixel[3] = st.alpha;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let st = &self.state;

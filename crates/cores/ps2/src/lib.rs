@@ -17,6 +17,7 @@ pub use state::CARD_LIMIT;
 mod timer;
 mod tlb;
 mod usb;
+mod vu0;
 
 pub use disc::Media;
 pub use gs::{HEIGHT, WIDTH};
@@ -40,6 +41,9 @@ pub struct Machine {
     sa: u32,
     fpu: [u32; 32],
     fcr31: u32,
+    // Serialized separately so pre-VU0 snapshots remain readable.
+    #[serde(skip)]
+    vu0: vu0::Vu0,
     hi: u64,
     lo: u64,
     pc: u32,
@@ -120,6 +124,7 @@ impl Machine {
             sa: 0,
             fpu: [0; 32],
             fcr31: 0,
+            vu0: vu0::Vu0::default(),
             hi: 0,
             lo: 0,
             pc,

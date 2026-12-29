@@ -143,6 +143,15 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 2 snapshots include VU0 registers, DMA channels 1, 8 and 9,
+  GS buffer settings and queued CDVD S command replies. Version 1
+  snapshots load with those components reset.
+
+With the local RetroRegen 0.1.10 ISO, Quick Test reaches step 2 (Video
+Output). Main RAM and sound RAM checks can leave the image unchanged
+for a long time on the interpreter. The sound RAM and Mechacon + RTC
+checks still report failures. The remaining interactive steps have
+not all been verified.
 
 ## Synthetic probes on macOS
 
@@ -187,6 +196,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   entries fall back to direct windows. There is no refill handler emulation,
   privilege enforcement or cache model. CACHE and PREF have no effect.
   COP1 uses host f32 arithmetic without PS2 rounding or exception flags.
+  VU0 supports LQC2, SQC2 and masked VADD, VSUB and VMUL in macro mode
+  using the same arithmetic approximation. Normal DMA transfers copy
+  quadwords between main memory and the scratchpad on channels 8 and 9.
 - The IOP implements a MIPS I subset with branch and load delays, system
   calls, interrupt dispatch, timer 5 target interrupts and 2 MiB shared RAM.
   SIF0 and SIF1 implement a subset of bidirectional chain transfers and
@@ -195,25 +207,29 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
 - The CD/DVD drive supports status, standby, stop, pause, seek, user data
   reads, framed DVD reads, a synthesized single-track TOC and cancellation.
   IOP DMA3 moves at most one sector per IOP step and accepts split transfers.
-  Seek latency, spindle speed, retry timing and S commands are unmodeled.
+  S commands can read the host clock in JST and update sticky status.
+  Other S commands, seek latency, spindle speed and retry timing are unmodeled.
 - The OHCI subset has two empty root ports, reset, power, start-of-frame
   interrupts, frame counter and HCCA frame writes. There is no endpoint
   processing, USB device emulation or host USB access. SIO2 separately
   accepts a single digital pad poll through its FIFO on port 0.
-- VIF reset, STCYCL and STMOD are available. GIF accepts direct SQ, normal
+- VIF reset, STCYCL and STMOD are available. Channel 1 supports aligned
+  DIRECT packets and reverse transfers for linear GS readback. Flat sprites
+  also write to the configured frame buffer. GIF accepts direct SQ, normal
   DMA and channel 2 source chains with REFE, CNT, NEXT, REF and END.
   It handles PACKED A+D, REGLIST and IMAGE packets. The GS draws solid and
   indexed textured sprites with nearest sampling and approximate alpha
   blending to one RGB surface. Texture uploads use a linear representation
   of PSMT8 and PSMCT32 with CSM1 palette lookup. Display timing, clipping
   and FINISH are approximate. Full VRAM scanout, depth testing, context
-  switching, VU execution, ADPCM voices and effects are still missing.
+  switching, VU microprograms, ADPCM voices and effects are still missing.
 
 Hardware references used for this experiment include
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
 [boot sequence](https://israpps.github.io/ps2tek/PS2/BIOS/BootProcess.html),
 [RDRAM initialization](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html),
 [CDVD commands](https://israpps.github.io/ps2tek/#cdvdncommands),
+[CDVD S commands](https://israpps.github.io/ps2tek/#cdvdscommands),
 [IOP DMA](https://israpps.github.io/ps2tek/#iopdma),
 [SIF DMA](https://israpps.github.io/ps2tek/#sifdma),
 [OHCI 1.0a](https://www.cs.usfca.edu/~cruse/cs698f11/hcir1_0a.pdf),

@@ -314,6 +314,24 @@ impl Machine {
                 }
                 return Ok(false);
             }
+            0x12 if rs >= 16 => {
+                self.vu0.execute(op)?;
+                return Ok(false);
+            }
+            0x36 | 0x3e => {
+                let store = kind == 0x3e;
+                if addr & 15 != 0 {
+                    return Err(format!("unaligned VU0 transfer at {addr:#010x}"));
+                }
+                let base = self.cop0.translate(addr, store)?;
+                if store {
+                    self.mem.write(base, &self.vu0.read(rt).to_le_bytes())?;
+                } else {
+                    self.vu0
+                        .write(rt, u128::from_le_bytes(self.mem.read(base)?));
+                }
+                return Ok(false);
+            }
             0x31 => {
                 self.fpu[rt] = self.load::<4>(addr)? as u32;
                 return Ok(false);

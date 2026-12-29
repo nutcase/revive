@@ -536,3 +536,103 @@ fn memory_card_rpc_round_trip_survives_reboot_and_rewind() {
     assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
     assert_eq!(rpc(&mut m, 3, &[0], b""), -5);
 }
+
+#[test]
+fn vu0_quadwords_vector_math_and_masked_aliases_survive_restore() {
+    let mut m = rom(&[
+        0xd8810000, // lqc2 vf1,0(a0)
+        0xd8820010, // lqc2 vf2,16(a0)
+        0x4be208e8, // vadd.xyzw vf3,vf1,vf2
+        0x4be2092a, // vmul.xyzw vf4,vf1,vf2
+        0x4be2096c, // vsub.xyzw vf5,vf1,vf2
+        0xf8a30000, 0xf8a40010, 0xf8a50020, 0x4b420868, // vadd.xz vf1,vf1,vf2
+        0xd8800000, // write to constant register
+        0xf8a00030, 13,
+    ]);
+    let vector = |values: [f32; 4]| values.map(f32::to_le_bytes).as_flattened().to_vec();
+    m.regs[4] = 0x8000_1000;
+    m.regs[5] = 0x7000_0000;
+    m.mem.write(0x1000, &vector([1., -2., 3., 4.])).unwrap();
+    m.mem.write(0x1010, &vector([5., 6., -7., 8.])).unwrap();
+    for _ in 0..5 {
+        m.step().unwrap();
+    }
+    let saved = m.save_state().unwrap();
+    m.vu0 = Default::default();
+    m.load_state(&saved).unwrap();
+    m.run_until_break(8).unwrap();
+    assert_eq!(&m.mem.scratch[..16], vector([6., 4., -4., 12.]));
+    assert_eq!(&m.mem.scratch[16..32], vector([5., -12., -21., 32.]));
+    assert_eq!(&m.mem.scratch[32..48], vector([-4., -8., 10., -4.]));
+    assert_eq!(&m.mem.scratch[48..64], vector([0., 0., 0., 1.]));
+    assert_eq!(
+        m.vu0.read(1).to_le_bytes().as_slice(),
+        vector([6., -2., -4., 4.])
+    );
+}
+
+#[test]
+fn scratch_dma_wraps_and_resumes_at_the_next_quadword() {
+    let mut m = rom(&[13]);
+    m.mem.ram[0..16].fill(5);
+    m.mem.ram[16..32].fill(7);
+    m.io.write(0x1000e000, 1).unwrap();
+    for (base, addr) in [(0x1000d400, 0), (0x1000d000, 32)] {
+        m.io.write(base + 0x10, addr).unwrap();
+        m.io.write(base + 0x80, 0x3ff0).unwrap();
+        m.io.write(base + 0x20, 2).unwrap();
+        m.io.write(base, 0x100).unwrap();
+        m.tick_devices().unwrap();
+        assert_eq!(m.io.read(base + 0x80).unwrap(), 0);
+        assert_eq!(m.io.read(base + 0x20).unwrap(), 1);
+        let saved = m.save_state().unwrap();
+        m.tick_devices().unwrap();
+        m.load_state(&saved).unwrap();
+        m.tick_devices().unwrap();
+        assert_eq!(m.io.read(base).unwrap() & 0x100, 0);
+        assert_eq!(m.io.read(base + 0x10).unwrap(), addr + 32);
+    }
+    assert_eq!(m.io.read(0x1000e010).unwrap() & 0x300, 0x300);
+    assert_eq!(m.mem.ram[0..32], m.mem.ram[32..64]);
+}
+
+#[test]
+fn vif1_direct_and_reverse_dma_read_back_drawn_pixels() {
+    let mut m = rom(&[13]);
+    let ad = |reg: u128, value: u64| (reg << 64) | u128::from(value);
+    let packet = [
+        0x50000009u128 << 96,
+        (14 << 64) | (1 << 60) | 8,
+        ad(0x4c, 1 << 16),
+        ad(0, 6),
+        ad(1, 0x80402010),
+        ad(5, 0),
+        ad(5, (16 << 16) | 64),
+        ad(0x50, 1 << 16),
+        ad(0x52, (1 << 32) | 4),
+        ad(0x53, 1),
+    ];
+    for (i, q) in packet.iter().enumerate() {
+        m.mem.write(i as u32 * 16, &q.to_le_bytes()).unwrap();
+    }
+    m.io.write(0x1000e000, 1).unwrap();
+    m.io.write(0x10009020, packet.len() as u32).unwrap();
+    m.io.write(0x10009000, 0x101).unwrap();
+    for _ in packet {
+        m.tick_devices().unwrap();
+    }
+    assert_eq!(m.io.read(0x10009000).unwrap(), 1);
+    m.io.write(0x10009010, 0x2000).unwrap();
+    m.io.write(0x10009020, 1).unwrap();
+    m.io.write(0x10009000, 0x100).unwrap();
+    m.tick_devices().unwrap();
+    assert_eq!(m.io.read(0x10009020).unwrap(), 1);
+    m.io.write(0x10003c00, 1 << 23).unwrap();
+    m.gs.write(0x12001040, 1, 8).unwrap();
+    m.tick_devices().unwrap();
+    assert_eq!(
+        &m.mem.ram[0x2000..0x2010],
+        &[0x10, 0x20, 0x40, 0x80].repeat(4)
+    );
+    assert_eq!(m.io.read(0x10009020).unwrap(), 0);
+}

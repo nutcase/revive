@@ -2,7 +2,7 @@
 use crate::{Machine, timer::Timer};
 
 pub const GIF_FIFO: u32 = 0x1000_6000;
-const D2_START: u32 = 1 << 8;
+const DMA_START: u32 = 1 << 8;
 const D2_DONE: u32 = 1 << 2;
 const UART_LIMIT: usize = 64 * 1024;
 
@@ -29,6 +29,99 @@ pub(super) struct Io {
     gif_tag: u32,
     gif_stack: [u32; 2],
     gif_end: bool,
+    #[serde(skip)]
+    pub spr: [ScratchDma; 2],
+    #[serde(skip)]
+    pub vif1: VifDma,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct VifDma {
+    ctrl: u32,
+    addr: u32,
+    count: u32,
+    reverse: bool,
+    direct: u32,
+}
+impl VifDma {
+    fn tick(
+        &mut self,
+        mem: &mut crate::memory::Memory,
+        gs: &mut crate::gs::Graphics,
+    ) -> Result<bool, String> {
+        if self.ctrl & DMA_START == 0 {
+            return Ok(false);
+        }
+        if self.count > 0 {
+            if self.ctrl & 1 == 0 {
+                if !self.reverse || !gs.busdir {
+                    return Ok(false);
+                }
+                mem.write(self.addr, &gs.read_image()?)?;
+            } else {
+                let word = u128::from_le_bytes(mem.read(self.addr)?);
+                if self.direct > 0 {
+                    gs.push(word)?;
+                    self.direct -= 1;
+                } else {
+                    for i in 0..4 {
+                        let cmd = (word >> (32 * i)) as u32;
+                        match cmd >> 24 {
+                            0 | 0x10 | 0x11 | 0x13 => (),
+                            0x50 | 0x51 if i == 3 => {
+                                self.direct = match cmd & 65535 {
+                                    0 => 65536,
+                                    n => n,
+                                };
+                            }
+                            _ => return Err(format!("unsupported VIF1 DMA command {cmd:#010x}")),
+                        }
+                    }
+                }
+            }
+            self.addr = self.addr.wrapping_add(16);
+            self.count -= 1;
+        }
+        if self.count != 0 {
+            return Ok(false);
+        }
+        self.ctrl &= !DMA_START;
+        Ok(true)
+    }
+}
+
+// Channels 8 and 9 transfer one quadword per tick, with a wrapping
+// 14-bit scratchpad address independent of the main memory address.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct ScratchDma {
+    ctrl: u32,
+    addr: u32,
+    count: u32,
+    scratch: u32,
+}
+impl ScratchDma {
+    fn tick(&mut self, mem: &mut crate::memory::Memory, to_spr: bool) -> Result<bool, String> {
+        if self.ctrl & DMA_START == 0 {
+            return Ok(false);
+        }
+        if self.count != 0 {
+            let scratch = 0x7000_0000 | self.scratch;
+            let (src, dst) = if to_spr {
+                (self.addr, scratch)
+            } else {
+                (scratch, self.addr)
+            };
+            mem.write(dst, &mem.read::<16>(src)?)?;
+            self.scratch = self.scratch.wrapping_add(16) & 0x3ff0;
+            self.addr = self.addr.wrapping_add(16);
+            self.count -= 1;
+        }
+        if self.count != 0 {
+            return Ok(false);
+        }
+        self.ctrl &= !DMA_START;
+        Ok(true)
+    }
 }
 
 impl Io {
@@ -98,7 +191,7 @@ impl Io {
     pub fn pending(&self) -> (bool, bool) {
         (
             self.status & self.mask != 0,
-            self.dma_stat & (self.dma_stat >> 16) & (D2_DONE | 0x60) != 0,
+            self.dma_stat & (self.dma_stat >> 16) & (D2_DONE | 2 | 0x60 | 0x300) != 0,
         )
     }
 
@@ -142,6 +235,27 @@ impl Io {
             0x10003840 | 0x10003c40 => self.vif[((p >> 10) & 1) as usize][0],
             0x10003850 | 0x10003c50 => self.vif[((p >> 10) & 1) as usize][1],
             0x1000f200 | 0x1000f210 | 0x1000f220 | 0x1000f230 => self.sif[((p >> 4) & 3) as usize],
+            0x1000_d000..=0x1000_d480 => {
+                let channel = &self.spr[(p >> 10 & 1) as usize];
+                match p & 0x3ff {
+                    0 => channel.ctrl,
+                    0x10 => channel.addr,
+                    0x20 => channel.count,
+                    0x80 => channel.scratch,
+                    _ => return Err(bad()),
+                }
+            }
+            0x1000_3020 => {
+                if self.gif_ctrl & DMA_START != 0 {
+                    3 << 10
+                } else {
+                    0
+                }
+            }
+            0x1000_3c00 => (self.vif1.reverse as u32) << 23,
+            0x1000_9000 => self.vif1.ctrl,
+            0x1000_9010 => self.vif1.addr,
+            0x1000_9020 => self.vif1.count,
             0x1000_a000 => self.gif_ctrl,
             0x1000_a010 => self.gif_addr,
             0x1000_a020 => self.gif_count,
@@ -169,12 +283,36 @@ impl Io {
             0x1000_0000..=0x1000_1830 => {
                 self.timers[((p >> 11) & 3) as usize].write(p & 0x7ff, value as u16)?
             }
-            0x10003810 | 0x10003c10 if value == 1 => self.vif[((p >> 10) & 1) as usize] = [0; 2],
+            0x10003810 | 0x10003c10 if value == 1 => {
+                self.vif[((p >> 10) & 1) as usize] = [0; 2];
+                if p == 0x10003c10 {
+                    self.vif1.direct = 0;
+                    self.vif1.reverse = false;
+                }
+            }
             0x1000f200 => self.sif[0] = value,
             0x1000f220 => self.sif[2] |= value,
             0x1000f230 => self.sif[3] &= !value,
+            0x1000_d000..=0x1000_d480 => {
+                let channel = &mut self.spr[(p >> 10 & 1) as usize];
+                match p & 0x3ff {
+                    0 if value & DMA_START == 0 || value & 0xc == 0 => channel.ctrl = value,
+                    0x10 => channel.addr = value & 0x7fff_fff0,
+                    0x20 => channel.count = value & 0xffff,
+                    0x80 => channel.scratch = value & 0x3ff0,
+                    _ => {
+                        return Err(format!(
+                            "unsupported scratchpad DMA write {p:#010x}={value:#x}"
+                        ));
+                    }
+                }
+            }
+            0x1000_3c00 => self.vif1.reverse = value & (1 << 23) != 0,
+            0x1000_9000 if value & DMA_START == 0 || value & 0xc == 0 => self.vif1.ctrl = value,
+            0x1000_9010 => self.vif1.addr = value & !15,
+            0x1000_9020 => self.vif1.count = value & 65535,
             0x1000_a000 => {
-                if value & D2_START != 0 && value & 0x48 != 0 {
+                if value & DMA_START != 0 && value & 0x48 != 0 {
                     return Err("unsupported GIF DMA mode".into());
                 }
                 self.gif_ctrl = value;
@@ -250,7 +388,18 @@ impl Machine {
                 io.status |= 1 << (9 + i);
             }
         }
-        if io.gif_ctrl & D2_START == 0 || io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 {
+        if io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 {
+            return Ok(());
+        }
+        if io.vif1.tick(&mut self.mem, &mut self.gs)? {
+            io.dma_stat |= 2;
+        }
+        for (i, channel) in io.spr.iter_mut().enumerate() {
+            if channel.tick(&mut self.mem, i == 1)? {
+                io.dma_stat |= 1 << (8 + i);
+            }
+        }
+        if io.gif_ctrl & DMA_START == 0 {
             return Ok(());
         }
         // Transfer at most one quadword per tick so a guest cannot bypass the budget.
@@ -262,7 +411,7 @@ impl Machine {
             io.gif_chain(&self.mem)?;
         }
         if io.gif_count == 0 && io.gif_end {
-            io.gif_ctrl &= !D2_START;
+            io.gif_ctrl &= !DMA_START;
             io.dma_stat |= D2_DONE;
         }
         Ok(())

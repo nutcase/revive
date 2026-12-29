@@ -1,4 +1,4 @@
-//! CDVD N commands and IOP DMA channel 3. Transfers advance at most one
+//! CDVD N commands, S command clock reads and IOP DMA channel 3. Transfers advance at most one
 //! sector per IOP step and can span multiple separately armed DMA buffers.
 use crate::{
     disc::{Disc, Media, SECTOR},
@@ -31,10 +31,58 @@ pub(super) struct Drive {
     bcr: u32,
     chcr: u32,
     dma_left: u64,
+    #[serde(skip)]
+    pub sub: Subcommand,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Subcommand {
+    command: u8,
+    params: Vec<u8>,
+    result: std::collections::VecDeque<u8>,
+}
+
+// The CDVD real-time clock returns packed BCD in Japan Standard Time.
+// Limit the calendar to the two-digit years 2000..2099.
+fn rtc(unix: u64) -> [u8; 8] {
+    let seconds = unix.saturating_add(9 * 3600).saturating_sub(946684800);
+    let mut days = seconds / 86400;
+    if days >= 36525 {
+        return [0x80, 0, 0, 0, 0, 0, 0, 0];
+    }
+    let mut year = 0;
+    let leap = |y: u64| u64::from(y.is_multiple_of(4));
+    while days >= 365 + leap(year) {
+        days -= 365 + leap(year);
+        year += 1;
+    }
+    let mut month = 1;
+    for length in [31, 28 + leap(year), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if days < length {
+            break;
+        }
+        days -= length;
+        month += 1;
+    }
+    [
+        0,
+        seconds % 60,
+        seconds / 60 % 60,
+        seconds / 3600 % 24,
+        0,
+        days + 1,
+        month,
+        year,
+    ]
+    .map(|v| ((v / 10) << 4 | (v % 10)) as u8)
 }
 impl Drive {
     pub fn valid(&self) -> bool {
-        self.offset <= self.data.len() && self.data.len() <= 2064 && self.madr <= 0xffffff
+        self.sub.params.len() <= 16
+            && self.sub.result.len() <= 16
+            && self.offset <= self.data.len()
+            && self.data.len() <= 2064
+            && self.madr <= 0xffffff
     }
 
     pub fn insert(&mut self, disc: Disc) {
@@ -56,8 +104,17 @@ impl Drive {
         }
     }
 
-    pub fn read(&self, p: u32) -> Result<u32, String> {
+    pub fn read(&mut self, p: u32) -> Result<u32, String> {
         Ok(match p {
+            0x1f402016 => self.sub.command.into(),
+            0x1f402017 => {
+                if self.sub.result.is_empty() {
+                    0x40
+                } else {
+                    0
+                }
+            }
+            0x1f402018 => self.sub.result.pop_front().unwrap_or(0).into(),
             0x1f402004 => self.command.into(),
             0x1f402005 => {
                 if self.remaining != 0 {
@@ -84,6 +141,25 @@ impl Drive {
 
     pub fn write(&mut self, p: u32, v: u32) -> Result<(), String> {
         match p {
+            0x1f402017 if self.sub.params.len() < 16 => self.sub.params.push(v as u8),
+            0x1f402016 => {
+                self.sub.command = v as u8;
+                self.sub.result.clear();
+                match (self.sub.command, self.sub.params.as_slice()) {
+                    (5, []) => {
+                        self.sticky = self.status;
+                        self.sub.result.push_back(0);
+                    }
+                    (8, []) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        self.sub.result.extend(rtc(now.as_secs()));
+                    }
+                    _ => self.sub.result.push_back(0x80),
+                }
+                self.sub.params.clear();
+            }
             0x1f402004 => self.start(v as u8),
             0x1f402005 => {
                 if self.param_count < self.params.len() {
@@ -253,6 +329,23 @@ mod tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn clock_returns_jst_bcd_and_drains_result_fifo() {
+        let epoch = 946684800 - 9 * 3600;
+        assert_eq!(
+            rtc(epoch + 60 * 86400 - 1),
+            [0, 0x59, 0x59, 0x23, 0, 0x29, 0x02, 0]
+        );
+        assert_eq!(rtc(epoch + 366 * 86400), [0, 0, 0, 0, 0, 1, 1, 1]);
+        let mut d = Drive::default();
+        d.write(0x1f402016, 8).unwrap();
+        for _ in 0..8 {
+            assert_eq!(d.read(0x1f402017).unwrap(), 0);
+            d.read(0x1f402018).unwrap();
+        }
+        assert_eq!(d.read(0x1f402017).unwrap(), 0x40);
+    }
 
     struct Image(PathBuf);
     impl Drop for Image {

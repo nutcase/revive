@@ -9,7 +9,8 @@ use std::io::Read;
 const LIMIT: u64 = 80 * 1024 * 1024;
 pub const CARD_LIMIT: u64 = 10 * 1024 * 1024;
 const CARD: &[u8; 8] = b"RVPS2MC1";
-const STATE: &[u8; 8] = b"RVPS2ST1";
+const STATE_V1: &[u8; 8] = b"RVPS2ST1";
+const STATE: &[u8; 8] = b"RVPS2ST2";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -30,14 +31,25 @@ impl Machine {
         let mut stream = ZlibEncoder::new(header, Compression::fast());
         bincode::options()
             .with_limit(LIMIT)
-            .serialize_into(&mut stream, self)
+            .serialize_into(
+                &mut stream,
+                &(
+                    self,
+                    &self.vu0,
+                    &self.io.spr,
+                    &self.io.vif1,
+                    self.gs.busdir,
+                    self.gs.frame,
+                    self.iop.as_ref().map(|i| &i.drive.sub),
+                ),
+            )
             .map_err(|e| e.to_string())?;
         stream.finish().map_err(|e| e.to_string())
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 40
-            || !data.starts_with(STATE)
+            || !(data.starts_with(STATE) || data.starts_with(STATE_V1))
             || data[8..40] != Sha256::digest(&self.mem.rom)[..]
         {
             return Err("Incompatible PS2 state or BIOS".into());
@@ -51,10 +63,31 @@ impl Machine {
         if raw.len() > LIMIT as usize || stream.total_in() != data.len() as u64 - 40 {
             return Err("Invalid PS2 state length".into());
         }
-        let mut next: Self = bincode::options()
-            .with_limit(LIMIT)
-            .deserialize(&raw)
-            .map_err(|e| e.to_string())?;
+        let codec = bincode::options().with_limit(LIMIT);
+        let mut next: Self = if data.starts_with(STATE_V1) {
+            codec.deserialize(&raw).map_err(|e| e.to_string())?
+        } else {
+            let (mut machine, vu0, spr, vif1, busdir, frame, sub): (
+                Self,
+                _,
+                _,
+                _,
+                _,
+                _,
+                Option<_>,
+            ) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+            machine.vu0 = vu0;
+            machine.io.spr = spr;
+            machine.io.vif1 = vif1;
+            machine.gs.busdir = busdir;
+            machine.gs.frame = frame;
+            match (&mut machine.iop, sub) {
+                (Some(iop), Some(sub)) => iop.drive.sub = sub,
+                (None, None) => (),
+                _ => return Err("Invalid CDVD state".into()),
+            }
+            machine
+        };
         if next.mem.ram.len() != RAM_BYTES
             || next.mem.iop_ram.len() != 0x200000
             || next.mem.scratch.len() != 0x4000
