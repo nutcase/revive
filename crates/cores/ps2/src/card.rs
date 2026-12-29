@@ -32,6 +32,74 @@ fn parent(path: &[u8]) -> &[u8] {
         .rposition(|&x| x == b'/')
         .map_or(&[], |i| &path[..i])
 }
+fn cstr(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap()
+}
+fn basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap()
+}
+fn resolve(volume: &Volume, cwd: &[u8], input: &[u8]) -> Result<Vec<u8>> {
+    let mut path = if input.starts_with(b"/") {
+        Vec::new()
+    } else {
+        cwd.to_vec()
+    };
+    for part in input.split(|&b| b == b'/') {
+        // Never collapse a missing component or a file followed by /..
+        // into a different, existing save path.
+        if !volume.is_dir(&path) {
+            return Err(MISSING);
+        }
+        match part {
+            b"" | b"." => continue,
+            b".." => {
+                if path.is_empty() {
+                    return Err(INVALID);
+                }
+                path.truncate(parent(&path).len());
+            }
+            name => {
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+            }
+        }
+    }
+    if !path.is_empty() && !valid(&path) {
+        return Err(INVALID);
+    }
+    Ok(path)
+}
+
+// Match bytes, including non-UTF8 card names. Keep the last star as the
+// only backtracking point so a guest pattern cannot cause recursion.
+fn matches_name(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            Some(&b) if b == b'?' || b == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((resume, used)) = star else {
+                    return false;
+                };
+                p = resume;
+                n = used + 1;
+                star = Some((p, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
+}
+
 impl Volume {
     fn used(&self) -> usize {
         self.entries
@@ -62,6 +130,8 @@ struct Handle {
 pub(super) struct Card {
     #[serde(skip)]
     pub volume: Volume,
+    #[serde(skip)]
+    pub cwd: Vec<u8>,
     handles: [Option<Handle>; 8],
     cursor: usize,
     pub addr: u32,
@@ -102,7 +172,8 @@ impl Card {
     }
 
     pub fn valid(&self) -> bool {
-        self.cursor <= MAX_FILES
+        (self.cwd.is_empty() || valid(&self.cwd))
+            && self.cursor <= MAX_FILES
             && self
                 .handles
                 .iter()
@@ -111,12 +182,58 @@ impl Card {
     }
 
     pub fn command(&mut self, mem: &mut Memory, fno: u32) {
-        let start = self.addr as usize;
-        let args = mem.iop_ram.get(start..start + self.len.min(1056) as usize);
-        self.result = args
-            .ok_or(INVALID)
+        self.result = self.dispatch(mem, fno, self.addr, self.len);
+    }
+
+    // OpenPS2BIOS dispatches dynamically registered servers before its
+    // built-in mailbox. Route game-loaded MCSERV through the same volume.
+    // Validate SifRpcServerData against the callback and all three arguments.
+    pub fn module_call(
+        &mut self,
+        mem: &mut Memory,
+        server: u32,
+        callback: u32,
+        args: [u32; 3],
+    ) -> bool {
+        let offset = crate::memory::kernel_alias(server) as usize;
+        let Some(desc) = mem.iop_ram.get(offset..offset + 48) else {
+            return false;
+        };
+        let word = |i: usize| u32::from_le_bytes(desc[i * 4..i * 4 + 4].try_into().unwrap());
+        let [fno, buf, len] = args;
+        let addr = crate::memory::kernel_alias(buf);
+        let size = word(11);
+        if word(0) != 0x8000_0400
+            || word(1) != callback
+            || word(2) != buf
+            || word(3) != len
+            || word(9) != fno
+            || len > 1056
+            || size > 16
+            || addr == 0
+            || addr & 3 != 0
+            || addr as usize + len.max(16) as usize > mem.iop_ram.len()
+        {
+            return false;
+        }
+        let result = self.dispatch(mem, fno, addr, len);
+        // The loaded IRX must report its own module versions and perform
+        // its initialization. Reset our handles but leave its input intact.
+        if matches!(fno, 0xfe | 0x70) {
+            return false;
+        }
+        let out = &mut mem.iop_ram[addr as usize..][..16];
+        out.fill(0);
+        out[..4].copy_from_slice(&result.to_le_bytes());
+        true
+    }
+
+    fn dispatch(&mut self, mem: &mut Memory, fno: u32, addr: u32, len: u32) -> u32 {
+        let start = addr as usize;
+        let args = mem.iop_ram.get(start..start + len.min(1056) as usize);
+        args.ok_or(INVALID)
             .and_then(|args| self.call(&mut mem.ram, fno, args))
-            .unwrap_or_else(|e| e) as u32;
+            .unwrap_or_else(|e| e) as u32
     }
     fn call(&mut self, ram: &mut [u8], fno: u32, p: &[u8]) -> Result<i32> {
         let word = |i: usize| -> Result<u32> {
@@ -127,6 +244,8 @@ impl Card {
         match fno {
             0xfe | 0x70 => {
                 self.handles = Default::default();
+                self.cwd.clear();
+                self.cursor = 0;
                 Ok(0)
             }
             0x01 | 0x78 => {
@@ -143,31 +262,61 @@ impl Card {
                 }
                 Ok(0)
             }
-            2 | 0x71 | 13 | 0x76 | 15 | 0x79 => {
+            2 | 0x71 | 12 | 0x7b | 13 | 0x76 | 14 | 0x7c | 15 | 0x79 | 0x12 => {
                 if word(0)? != 0 || word(1)? != 0 {
                     return Err(-12);
                 }
                 let flags = word(2)?;
-                let mut path = p
-                    .get(20..)
-                    .ok_or(INVALID)?
-                    .split(|&x| x == 0)
-                    .next()
-                    .unwrap();
-                if let Some(rest) = path.strip_prefix(b"/") {
-                    path = rest;
-                }
-                if !valid(path) {
+                let raw = cstr(p.get(20..).ok_or(INVALID)?);
+                if !matches!(fno, 12 | 0x7b | 0x12) && matches!(basename(raw), b"" | b"." | b"..") {
                     return Err(INVALID);
                 }
+                let resolved = resolve(&self.volume, &self.cwd, raw)?;
+                let path = resolved.as_slice();
                 match fno {
+                    12 | 0x7b => {
+                        if !self.volume.is_dir(path) {
+                            return Err(MISSING);
+                        }
+                        if path.len() > 1022 {
+                            return Err(INVALID);
+                        }
+                        let addr = word(4)?;
+                        if addr != 0 {
+                            let dst = &mut ram[ee_range(addr, path.len() + 2)?];
+                            dst[0] = b'/';
+                            dst[1..=path.len()].copy_from_slice(path);
+                            dst[path.len() + 1] = 0;
+                        }
+                        self.cwd = resolved;
+                        self.cursor = 0;
+                        Ok(0)
+                    }
+                    0x12 => {
+                        if !self.volume.is_dir(path) {
+                            return Err(MISSING);
+                        }
+                        // Each 1 KiB directory cluster holds two 512-byte records.
+                        let count = self
+                            .volume
+                            .entries
+                            .keys()
+                            .filter(|k| parent(k) == path)
+                            .count();
+                        Ok((count & 1) as i32)
+                    }
+                    _ if path.is_empty() => Err(INVALID),
+                    14 | 0x7c => {
+                        let info = &ram[ee_range(word(4)?, 64)?];
+                        self.set_info(path, flags, info)
+                    }
                     2 | 0x71 => self.open(path, flags),
                     13 | 0x76 => {
                         if flags == 0 {
                             self.cursor = 0;
                         }
                         let dir = parent(path);
-                        let pattern = path.rsplit(|&x| x == b'/').next().unwrap();
+                        let pattern = basename(path);
                         if !self.volume.is_dir(dir) {
                             return Err(MISSING);
                         }
@@ -177,13 +326,11 @@ impl Card {
                             .volume
                             .entries
                             .iter()
-                            .filter(|(k, _)| {
-                                parent(k) == dir && (pattern == b"*" || k.as_slice() == path)
-                            })
+                            .filter(|(k, _)| parent(k) == dir && matches_name(pattern, basename(k)))
                             .skip(self.cursor)
                             .take(max)
                         {
-                            let name = key.rsplit(|&x| x == b'/').next().unwrap();
+                            let name = basename(key);
                             let addr = word(4)?.checked_add(n * 64).ok_or(INVALID)?;
                             let dst = &mut ram[ee_range(addr, 64)?];
                             dst.fill(0);
@@ -198,7 +345,8 @@ impl Card {
                         Ok(n as i32)
                     }
                     _ => {
-                        if self.handles.iter().flatten().any(|h| h.path == path) {
+                        if self.cwd == path || self.handles.iter().flatten().any(|h| h.path == path)
+                        {
                             return Err(INVALID);
                         }
                         if self.volume.entries.keys().any(|k| parent(k) == path) {
@@ -286,6 +434,44 @@ impl Card {
             }
         }
     }
+    // SetFileInfo flag 0x10 renames within one directory. Validate all
+    // descendant paths before moving any entries, including open files.
+    fn set_info(&mut self, path: &[u8], flags: u32, info: &[u8]) -> Result<i32> {
+        if flags != 0x10 {
+            return Err(INVALID);
+        }
+        if !self.volume.entries.contains_key(path) {
+            return Err(MISSING);
+        }
+        let name = cstr(&info[32..64]);
+        if !valid(name) || name.contains(&b'/') {
+            return Err(INVALID);
+        }
+        let new = resolve(&self.volume, parent(path), name)?;
+        if self.volume.entries.contains_key(&new) {
+            return Err(INVALID);
+        }
+        let inside =
+            |p: &[u8]| p == path || p.strip_prefix(path).is_some_and(|v| v.starts_with(b"/"));
+        if inside(&self.cwd) || self.handles.iter().flatten().any(|h| inside(&h.path)) {
+            return Err(INVALID);
+        }
+        let mut moves = Vec::new();
+        for key in self.volume.entries.keys().filter(|k| inside(k)) {
+            let dst = [new.as_slice(), &key[path.len()..]].concat();
+            if !valid(&dst) {
+                return Err(INVALID);
+            }
+            moves.push((key.clone(), dst));
+        }
+        for (src, dst) in moves {
+            let entry = self.volume.entries.remove(&src).unwrap();
+            self.volume.entries.insert(dst, entry);
+        }
+        self.volume.dirty = true;
+        Ok(0)
+    }
+
     fn open(&mut self, path: &[u8], flags: u32) -> Result<i32> {
         let mkdir = flags & 0x40 != 0;
         let fd = self.handles.iter().position(Option::is_none).ok_or(-7)?;
@@ -312,7 +498,8 @@ impl Card {
             .get_mut(path)
             .and_then(Option::as_mut)
             .ok_or(INVALID)?;
-        if flags & 0x402 == 0x402 {
+        // MCMAN recreates an existing file on writable CreateFile (0x200).
+        if flags & 2 != 0 && flags & 0x600 != 0 {
             file.clear();
             self.volume.dirty = true;
         }

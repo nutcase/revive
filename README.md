@@ -768,7 +768,10 @@ and PNACH scripts are not supported.
   unavailable. Use `--no-audio` to mute playback.
 - **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
   is empty. Revive creates `memory-card.ps2mc` on the first flush after a
-  write. It uses Revive's own file-level format without raw card import.
+  write. In-game saves use the same card through the BIOS service and
+  compatible game-loaded MCSERV modules. The card is flushed every 60
+  fields when changed and on clean exit. Revive uses its own file-level
+  format without raw card import or direct SIO2 card support.
 - **Save states** use **Cmd+Shift+1–9** to save and **Cmd+1–9** to load
   on macOS (Ctrl on Windows/Linux). Save at the menu to skip the next
   boot. A slot requires the same ISO and BIOS. Saving flushes the card.

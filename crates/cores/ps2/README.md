@@ -147,6 +147,12 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   volume sweeps and sample RAM interrupts are unsupported.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
   implements file operations on a private 8 MiB volume in slot 1.
+  When a game registers its own MCSERV (RPC ID `0x80000400`), the core
+  recognizes the Revive v2 OpenPS2BIOS callback convention and serves the
+  same volume. The firmware still delivers the reply via SIF0. Other BIOS
+  builds may use a different calling convention. Supported operations include
+  relative paths, directory changes, bytewise `*` and `?` searches, renaming
+  and an estimate of free records in the last directory cluster.
   Names stay inside the volume. Capacity is approximate, with one KiB
   clusters and up to 1,024 entries. There is no raw flash, ECC, card
   authentication, formatting or exchange with native card images.
@@ -156,6 +162,7 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 11 saves the current card directory. Older snapshots start at the root.
   Version 10 saves the right stick position. Older snapshots restore it centered.
   Version 9 saves ADPCM interpolation history, reverb cursors and filter
   state. Earlier snapshots start with zeroed filter history.

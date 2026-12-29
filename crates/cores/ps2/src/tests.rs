@@ -439,11 +439,13 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
     // No IOP in this fixture, so the v9 DSP suffix is None.
-    let v9 = raw.strip_suffix(&[0, 0][..]).unwrap();
+    let v10 = raw.strip_suffix(&[0][..]).unwrap();
+    let v9 = v10.strip_suffix(&[0, 0][..]).unwrap();
     let v8 = v9.strip_suffix(&[0][..]).unwrap();
     let v7 = v8.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
     let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
     for (version, body, expected) in [
+        (b"RVPS2STA", v10, filters),
         (b"RVPS2ST9", v9, filters),
         (b"RVPS2ST8", v8, filters),
         (b"RVPS2ST7", v7, filters),
@@ -455,7 +457,7 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         stream.write_all(body).unwrap();
         m.load_state(&stream.finish().unwrap()).unwrap();
         assert_eq!(m.gs.state.filter, expected);
-        if version == b"RVPS2ST8" || version == b"RVPS2ST9" {
+        if version == b"RVPS2ST8" || version == b"RVPS2ST9" || version == b"RVPS2STA" {
             assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
             assert_eq!(m.gs.state.fog, 77);
             continue;
@@ -551,8 +553,8 @@ fn snapshot_rejects_wrong_bios_and_bad_dimensions_without_mutation() {
     assert!(m.step().unwrap());
 }
 
-#[test]
-fn memory_card_rpc_round_trip_survives_reboot_and_rewind() {
+mod card_tests {
+    use super::*;
     fn rpc(m: &mut Machine, cmd: u32, args: &[u32], name: &[u8]) -> i32 {
         let mut data = [0; 1056];
         for (word, arg) in data.as_chunks_mut::<4>().0.iter_mut().zip(args) {
@@ -566,73 +568,124 @@ fn memory_card_rpc_round_trip_survives_reboot_and_rewind() {
         card.command(&mut m.mem, cmd);
         card.result as i32
     }
-    let boot = || Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
-    let mut m = boot();
-    let before = m.save_state().unwrap();
-    let mut info = [0, 0, 0, 1, 1, 1, 0, 0x2000];
-    assert_eq!(rpc(&mut m, 1, &info, b""), 0);
-    assert_eq!(m.mem.ram[0x2000], 2);
-    assert_eq!(m.mem.ram[0x2090], 1);
-    info[1] = 1;
-    assert_eq!(rpc(&mut m, 1, &info, b""), -12);
-    assert_eq!(m.mem.ram[0x2000], 0);
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], b"../bad"), -5);
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 0x40], b"/SAVE"), 0);
-    let path = b"/SAVE/data";
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], path), 0);
-    let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-    m.mem.write(0x4000, &payload).unwrap();
-    assert_eq!(rpc(&mut m, 6, &[0, 0, 0, 4096, 0, 0, 0x1fffff0], b""), -5);
-    assert_eq!(rpc(&mut m, 6, &[0, 0, 0, 4096, 0, 0, 0x4000], b""), 4096);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    assert!(m.card_dirty());
-    let mut card = m.export_card().unwrap();
-    // Resume an unchanged open writer, then replace the file and rewind.
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
-    assert_eq!(rpc(&mut m, 4, &[0, 0, 0, 0, 16, 0], b""), 16);
-    let writer = m.save_state().unwrap();
-    m.load_state(&writer).unwrap();
-    let write = [0, 0, 0, 8, 0, 0, 0x4000];
-    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    assert_eq!(rpc(&mut m, 15, &[0, 0], path), 0);
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], path), 0);
-    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    let replaced = m.export_card().unwrap();
-    m.load_state(&writer).unwrap();
-    assert_eq!(rpc(&mut m, 6, &write, b""), -5);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    assert_eq!(m.export_card().unwrap(), replaced);
-    m.import_card(&card).unwrap();
-    assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
-    assert_eq!(rpc(&mut m, 6, &write, b""), 8);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    m.load_state(&before).unwrap();
-    assert!(m.card_dirty());
-    assert_eq!(m.export_card().unwrap(), card);
-    let mut m = boot();
-    m.import_card(&card).unwrap();
-    assert!(!m.card_dirty());
-    card[41] ^= 1;
-    assert!(m.import_card(&card).is_err());
-    assert_eq!(rpc(&mut m, 13, &[0, 0, 0, 4, 0x6000], b"/SAVE/*"), 1);
-    assert_eq!(&m.mem.ram[0x6020..0x6024], b"data");
-    assert_eq!(rpc(&mut m, 0x71, &[0, 0, 1], path), 0);
-    assert_eq!(
-        rpc(&mut m, 0x73, &[0, 0, 0, 4096, 0, 0, 0x4000, 0x2000], b""),
-        4096
-    );
-    assert_eq!(&m.mem.ram[0x4000..0x5000], payload.as_slice());
-    let opened = m.save_state().unwrap();
-    assert_eq!(rpc(&mut m, 0x72, &[0], b""), 0);
-    assert_eq!(rpc(&mut m, 15, &[0, 0], b"/SAVE"), -6);
-    assert_eq!(rpc(&mut m, 15, &[0, 0], path), 0);
-    assert_eq!(rpc(&mut m, 15, &[0, 0], b"/SAVE"), 0);
-    m.load_state(&opened).unwrap();
-    assert_eq!(rpc(&mut m, 4, &[0, 0, 0, 0, 0, 0], b""), -4);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
-    assert_eq!(rpc(&mut m, 3, &[0], b""), -5);
+    #[test]
+    fn card_directory_search_rename_and_reopen() {
+        let boot = || Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+        let mut m = boot();
+        for dir in [b"SAVE-01", b"SAVE-02", b"SAVE-XX", b"OTHER01"] {
+            assert_eq!(rpc(&mut m, 2, &[0, 0, 0x40], dir), 0);
+        }
+        assert_eq!(rpc(&mut m, 13, &[0, 0, 0, 1, 0x8000], b"SAVE-??"), 1);
+        assert_eq!(&m.mem.ram[0x8020..0x8027], b"SAVE-01");
+        assert_eq!(rpc(&mut m, 13, &[0, 0, 1, 8, 0x8000], b"SAVE-??"), 2);
+        assert_eq!(&m.mem.ram[0x8020..0x8027], b"SAVE-02");
+        assert_eq!(rpc(&mut m, 13, &[0, 0, 0, 8, 0x8000], b"S*E-0?"), 2);
+        assert_eq!(rpc(&mut m, 12, &[0, 0, 0, 0, 0x9000], b"/SAVE-01"), 0);
+        assert_eq!(&m.mem.ram[0x9000..0x9009], b"/SAVE-01\0");
+        let state = m.save_state().unwrap();
+        assert_eq!(rpc(&mut m, 12, &[0, 0, 0, 0, 0x9000], b".."), 0);
+        assert_eq!(&m.mem.ram[0x9000..0x9002], b"/\0");
+        m.load_state(&state).unwrap();
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], b"temp"), 0);
+        assert_eq!(
+            rpc(&mut m, 6, &[0, 0, 0, 0, 0, 4, 0, 0, 0x12345678], b""),
+            4
+        );
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        assert_eq!(rpc(&mut m, 0x12, &[0, 0], b"."), 1);
+        m.mem.write(0x9020, b"../bad\0").unwrap();
+        assert_eq!(rpc(&mut m, 14, &[0, 0, 0x10, 0, 0x9000], b"temp"), -5);
+        m.mem.write(0x9020, b"data\0").unwrap();
+        assert_eq!(rpc(&mut m, 14, &[0, 0, 0x10, 0, 0x9000], b"temp"), 0);
+        let mut fresh = boot();
+        fresh.import_card(&m.export_card().unwrap()).unwrap();
+        for invalid in [
+            "/SAVE-01/data/.",
+            "/SAVE-01/data/",
+            "/SAVE-01/missing/../data",
+            "/SAVE-01/data/../data",
+        ] {
+            assert!(rpc(&mut fresh, 15, &[0, 0], invalid.as_bytes()) < 0);
+        }
+        assert!(!fresh.card_dirty());
+        assert_eq!(rpc(&mut fresh, 2, &[0, 0, 1], b"/SAVE-01/data"), 0);
+        assert_eq!(
+            rpc(&mut fresh, 5, &[0, 0, 0, 4, 0, 0, 0x4000, 0x5000], b""),
+            4
+        );
+        assert_eq!(&fresh.mem.ram[0x4000..0x4004], &0x12345678u32.to_le_bytes());
+    }
+
+    #[test]
+    fn memory_card_rpc_round_trip_survives_reboot_and_rewind() {
+        let boot = || Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+        let mut m = boot();
+        let before = m.save_state().unwrap();
+        let mut info = [0, 0, 0, 1, 1, 1, 0, 0x2000];
+        assert_eq!(rpc(&mut m, 1, &info, b""), 0);
+        assert_eq!(m.mem.ram[0x2000], 2);
+        assert_eq!(m.mem.ram[0x2090], 1);
+        info[1] = 1;
+        assert_eq!(rpc(&mut m, 1, &info, b""), -12);
+        assert_eq!(m.mem.ram[0x2000], 0);
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], b"../bad"), -5);
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 0x40], b"/SAVE"), 0);
+        let path = b"/SAVE/data";
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], path), 0);
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        m.mem.write(0x4000, &payload).unwrap();
+        assert_eq!(rpc(&mut m, 6, &[0, 0, 0, 4096, 0, 0, 0x1fffff0], b""), -5);
+        assert_eq!(rpc(&mut m, 6, &[0, 0, 0, 4096, 0, 0, 0x4000], b""), 4096);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        assert!(m.card_dirty());
+        let mut card = m.export_card().unwrap();
+        // Resume an unchanged open writer, then replace the file and rewind.
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
+        assert_eq!(rpc(&mut m, 4, &[0, 0, 0, 0, 16, 0], b""), 16);
+        let writer = m.save_state().unwrap();
+        m.load_state(&writer).unwrap();
+        let write = [0, 0, 0, 8, 0, 0, 0x4000];
+        assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        assert_eq!(rpc(&mut m, 15, &[0, 0], path), 0);
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 0x203], path), 0);
+        assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        let replaced = m.export_card().unwrap();
+        m.load_state(&writer).unwrap();
+        assert_eq!(rpc(&mut m, 6, &write, b""), -5);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        assert_eq!(m.export_card().unwrap(), replaced);
+        m.import_card(&card).unwrap();
+        assert_eq!(rpc(&mut m, 2, &[0, 0, 3], path), 0);
+        assert_eq!(rpc(&mut m, 6, &write, b""), 8);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        m.load_state(&before).unwrap();
+        assert!(m.card_dirty());
+        assert_eq!(m.export_card().unwrap(), card);
+        let mut m = boot();
+        m.import_card(&card).unwrap();
+        assert!(!m.card_dirty());
+        card[41] ^= 1;
+        assert!(m.import_card(&card).is_err());
+        assert_eq!(rpc(&mut m, 13, &[0, 0, 0, 4, 0x6000], b"/SAVE/*"), 1);
+        assert_eq!(&m.mem.ram[0x6020..0x6024], b"data");
+        assert_eq!(rpc(&mut m, 0x71, &[0, 0, 1], path), 0);
+        assert_eq!(
+            rpc(&mut m, 0x73, &[0, 0, 0, 4096, 0, 0, 0x4000, 0x2000], b""),
+            4096
+        );
+        assert_eq!(&m.mem.ram[0x4000..0x5000], payload.as_slice());
+        let opened = m.save_state().unwrap();
+        assert_eq!(rpc(&mut m, 0x72, &[0], b""), 0);
+        assert_eq!(rpc(&mut m, 15, &[0, 0], b"/SAVE"), -6);
+        assert_eq!(rpc(&mut m, 15, &[0, 0], path), 0);
+        assert_eq!(rpc(&mut m, 15, &[0, 0], b"/SAVE"), 0);
+        m.load_state(&opened).unwrap();
+        assert_eq!(rpc(&mut m, 4, &[0, 0, 0, 0, 0, 0], b""), -4);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), 0);
+        assert_eq!(rpc(&mut m, 3, &[0], b""), -5);
+    }
 }
 
 #[test]

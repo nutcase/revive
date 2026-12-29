@@ -18,7 +18,8 @@ const STATE_V6: &[u8; 8] = b"RVPS2ST6";
 const STATE_V7: &[u8; 8] = b"RVPS2ST7";
 const STATE_V8: &[u8; 8] = b"RVPS2ST8";
 const STATE_V9: &[u8; 8] = b"RVPS2ST9";
-const STATE: &[u8; 8] = b"RVPS2STA";
+const STATE_V10: &[u8; 8] = b"RVPS2STA";
+const STATE: &[u8; 8] = b"RVPS2STB";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -122,6 +123,7 @@ impl Machine {
                         .as_ref()
                         .map(|i| i.sio2.right_stick)
                         .unwrap_or_default(),
+                    self.iop.as_ref().map_or(&[][..], |i| i.card.cwd.as_slice()),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -130,7 +132,8 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.end_batch()?;
-        let has_effects = data.starts_with(STATE) || data.starts_with(STATE_V9);
+        let has_axes = data.starts_with(STATE) || data.starts_with(STATE_V10);
+        let has_effects = has_axes || data.starts_with(STATE_V9);
         let has_targets = has_effects
             || data.starts_with(STATE_V8)
             || data.starts_with(STATE_V7)
@@ -168,6 +171,7 @@ impl Machine {
             let mut voices = None;
             let mut effects = None;
             let mut right_stick = [0; 2];
+            let mut cwd: &[u8] = &[];
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) = if data
                 .starts_with(STATE_V2)
             {
@@ -186,9 +190,14 @@ impl Machine {
                 )
             } else if has_targets {
                 let (body, ext, audio, targets) = if has_effects {
-                    let (body, ext, audio, targets, tex1, gs_fog, dsp) = if data.starts_with(STATE)
-                    {
-                        let (v9, axes) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    let (body, ext, audio, targets, tex1, gs_fog, dsp) = if has_axes {
+                        let (v9, axes) = if data.starts_with(STATE) {
+                            let (v10, path) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                            cwd = path;
+                            v10
+                        } else {
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?
+                        };
                         right_stick = axes;
                         v9
                     } else {
@@ -305,6 +314,7 @@ impl Machine {
                         iop.sound.stream0 = s;
                         iop.sio2.stick = stick;
                         iop.sio2.right_stick = right_stick;
+                        iop.card.cwd = cwd.to_vec();
                     }
                     (None, None) => (),
                     _ => return Err("Invalid SPU2 stream state".into()),

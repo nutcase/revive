@@ -332,7 +332,7 @@ impl Iop {
         while ticks < bound {
             let pc = self.pc;
             let p = kernel_alias(pc);
-            if p >= 0x20_0000 || p & 3 != 0 {
+            if p >= 0x20_0000 || p & 3 != 0 || self.at_rpc_callback() {
                 break;
             }
             let op = u32::from_le_bytes(mem.iop_ram.as_chunks::<4>().0[p as usize / 4]);
@@ -359,6 +359,12 @@ impl Iop {
         }
         self.advance_devices(ticks);
         Ok(ticks)
+    }
+
+    // OpenPS2BIOS sceSifExecRequest keeps the server in s0 and calls
+    // through t9. Leave callback entry to step so EE writes end idle skips.
+    fn at_rpc_callback(&self) -> bool {
+        self.pc == self.regs[25] && self.pc != 0 && self.regs[16] != 0 && self.regs[31] != 0
     }
 
     pub fn step(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
@@ -421,6 +427,26 @@ impl Iop {
                 self.exception(pc, delay, 0);
                 return Ok(());
             }
+        }
+        if !delay
+            && self.at_rpc_callback()
+            && self.pending.0 == 0
+            // Confirm the JALR t9 call site, not just a matching code address.
+            && mem.iop_ram.get(kernel_alias(self.regs[31].wrapping_sub(8)) as usize..)
+                .is_some_and(|code| code.starts_with(&0x0320_f809u32.to_le_bytes()))
+            && self.card.module_call(
+                mem,
+                self.regs[16],
+                pc,
+                [self.regs[4], self.regs[5], self.regs[6]],
+            )
+        {
+            // The firmware sends the returned buffer over SIF0 and handles
+            // synchronous and asynchronous RPC completion normally.
+            self.regs[2] = self.regs[5];
+            self.pc = self.regs[31];
+            self.next = self.pc.wrapping_add(4);
+            return Ok(());
         }
         // Most instruction fetches hit aligned IOP RAM. Read the live
         // word directly so DMA and self-modifying code remain visible.
@@ -643,6 +669,47 @@ impl Iop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_card_rpc_uses_registered_server_and_returns_to_sif() {
+        let mut io = Io::new();
+        let mut mem = Memory::new(vec![0; crate::RAM_BYTES], vec![]);
+        let mut iop = Iop::reset();
+        let mut invoke = |sid: u32, port: u32, cmd: u32| {
+            // SifRpcServerData for GetInfo, with the request in IOP RAM.
+            let desc = [sid, 0x500, 0x300, 48, 0, 0, 0, 0, 0, cmd, 0x4000, 4];
+            mem.write(RAM + 0x100, desc.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            mem.write(
+                RAM + 0x300,
+                [0, port, 0, 1, 1, 1, 0, 0x6000]
+                    .map(u32::to_le_bytes)
+                    .as_flattened(),
+            )
+            .unwrap();
+            mem.write(RAM + 0x200, &0x0320_f809u32.to_le_bytes())
+                .unwrap();
+            iop.pc = 0x200;
+            iop.next = 0x204;
+            iop.regs[16] = 0x100;
+            iop.regs[25] = 0x500;
+            iop.regs[4..7].copy_from_slice(&[cmd, 0x300, 48]);
+            iop.step(&mut mem, &mut io).unwrap();
+            iop.step(&mut mem, &mut io).unwrap();
+            assert_eq!(iop.run_quiet(&mut mem, &mut io, 16).unwrap(), 0);
+            iop.step(&mut mem, &mut io).unwrap();
+            (
+                iop.pc,
+                iop.regs[2],
+                i32::from_le_bytes(mem.read(RAM + 0x300).unwrap()),
+                mem.ram[0x6000],
+            )
+        };
+        assert_eq!(invoke(0x8000_0400, 0, 0xfe), (0x504, 0, 0, 0));
+        assert_eq!(invoke(0x8000_0401, 0, 1), (0x504, 0, 0, 0));
+        assert_eq!(invoke(0x8000_0400, 0, 1), (0x208, 0x300, 0, 2));
+        assert_eq!(invoke(0x8000_0400, 1, 1), (0x208, 0x300, -12, 0));
+    }
 
     #[test]
     fn full_console_captures_do_not_fault_either_cpu() {
