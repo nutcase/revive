@@ -1346,18 +1346,6 @@ impl Graphics {
                 let height = (st.extent >> 32 & 4095) as usize;
                 let skip = (xy as usize & 2047) + ((xy >> 16) as usize & 2047) * stride;
                 st.cursor += if size == 0 { skip / 2 } else { skip * size };
-                if data == 0 {
-                    let base = buffer as u16 & 0x3fff;
-                    if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
-                        st.pitches.insert(base, 0x8000);
-                    } else if size == 1 {
-                        st.pitches.insert(base, stride.max(width) as u16);
-                    } else if size == 0 && skip == 0 {
-                        st.pitches.insert(base, width as u16);
-                    } else {
-                        st.pitches.remove(&base);
-                    }
-                }
                 let pixels = width * height;
                 st.end = st.cursor
                     + if size == 0 {
@@ -1375,6 +1363,25 @@ impl Graphics {
                     return Err("GS upload exceeds VRAM".into());
                 }
                 if data == 0 {
+                    let base = buffer as u16 & 0x3fff;
+                    if buffer >> 24 & 63 == 0 && stride != 0 && width >= 64 {
+                        st.pitches.insert(base, 0x8000);
+                        // TEX0 can start on a later row of PSMCT32 pages.
+                        // At each full-width row boundary the linear backing
+                        // and GS block offsets coincide, so indexed_word can
+                        // restart there without inheriting an old pitch.
+                        if width == stride && skip.is_multiple_of(32 * stride) {
+                            for at in (st.cursor..st.end).step_by(32 * stride * 4) {
+                                st.pitches.insert((at / 256) as u16, 0x8000);
+                            }
+                        }
+                    } else if size == 1 {
+                        st.pitches.insert(base, stride.max(width) as u16);
+                    } else if size == 0 && skip == 0 {
+                        st.pitches.insert(base, width as u16);
+                    } else {
+                        st.pitches.remove(&base);
+                    }
                     for page in st.cursor.div_ceil(8192)..span.div_ceil(8192) {
                         self.rendered[page / 64] &= !(1 << (page % 64));
                     }
@@ -2141,6 +2148,42 @@ mod tests {
         assert_eq!(indexed_word(8, 0, 256, false), (2, 0));
         assert_eq!(indexed_word(128, 0, 256, false), (64 * 4, 0));
     }
+
+    #[test]
+    fn indexed_view_inside_rgba_upload_replaces_previous_linear_pitch() {
+        let mut gs = Graphics::new();
+        // The second 32-line page row previously held a linear PSMT8 texture.
+        let row = 128 * 32 * 4 / 256;
+        gs.register(0x50, (0x13 << 56) | (2 << 48) | (row << 32))
+            .unwrap();
+        gs.register(0x52, (1 << 32) | 16).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 1).unwrap();
+        gs.push(0).unwrap();
+        assert_eq!(gs.state.pitches[&(row as u16)], 128);
+
+        // Upload two rows of PSMCT32 pages. Byte 1 of the second row
+        // contains PSMT4 texel (8, 0) when TEX0 starts at that row.
+        gs.register(0x50, 2 << 48).unwrap();
+        gs.register(0x52, (64 << 32) | 128).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 2048).unwrap();
+        for i in 0..2048 {
+            gs.push(if i == 1024 { 1 << 8 } else { 0 }).unwrap();
+        }
+        let palette = 2 * row;
+        gs.state.vram.resize(palette as usize * 256 + 4, 0);
+        gs.state.vram.extend_from_slice(&[10, 20, 30, 128]);
+        gs.register(
+            6,
+            (1 << 61) | (palette << 37) | (8 << 26) | (0x14 << 20) | (4 << 14) | row,
+        )
+        .unwrap();
+        assert_eq!(gs.state.sample(8, 0), [10, 20, 30, 128]);
+        assert_eq!(gs.state.sample(0, 0), [0; 4]);
+        assert!(!gs.state.pitches.contains_key(&(palette as u16)));
+    }
+
     #[test]
     fn sprite_depth_test_respects_mask_and_rejects_occluded_color() {
         let mut gs = Graphics::new();
