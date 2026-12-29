@@ -38,12 +38,35 @@ impl Timer {
         Ok(())
     }
 
+    fn divisor(&self) -> u32 {
+        [2, 32, 512, 18743][(self.mode & 3) as usize]
+    }
+
+    pub fn quiet_ticks(&self) -> u32 {
+        if self.mode & 0x80 == 0 {
+            return u32::MAX;
+        }
+        let compare = u32::from(self.compare.wrapping_sub(self.count).wrapping_sub(1)) + 1;
+        let overflow = 65536 - u32::from(self.count);
+        (compare.min(overflow) * self.divisor())
+            .saturating_sub(self.phase)
+            .saturating_sub(1)
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        if self.mode & 0x80 != 0 {
+            let elapsed = self.phase + ticks;
+            self.count += (elapsed / self.divisor()) as u16;
+            self.phase = elapsed % self.divisor();
+        }
+    }
+
     pub fn tick(&mut self) -> bool {
         if self.mode & 0x80 == 0 {
             return false;
         }
         self.phase += 1;
-        if self.phase < [2, 32, 512, 18743][(self.mode & 3) as usize] {
+        if self.phase < self.divisor() {
             return false;
         }
         self.phase = 0;

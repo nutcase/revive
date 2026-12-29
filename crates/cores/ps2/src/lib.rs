@@ -6,6 +6,7 @@ mod cpu;
 mod disc;
 mod elf;
 mod gs;
+mod idle;
 mod io;
 mod iop;
 mod memory;
@@ -154,7 +155,16 @@ impl Machine {
     /// Return a completed field or BREAK, or yield to the caller for input.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
         let steps = budget.min(gs::FIELD_TICKS - self.gs.field_ticks);
-        for _ in 0..steps {
+        let mut left = steps;
+        while left > 0 {
+            if left >= 32 && self.pc & 0xc000_0000 == 0x8000_0000 {
+                let skipped = self.skip_idle(left)?;
+                if skipped != 0 {
+                    left -= skipped;
+                    continue;
+                }
+            }
+            left -= 1;
             if self.step()? {
                 return Ok(SliceResult::Break);
             }

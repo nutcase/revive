@@ -133,8 +133,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
 - The guest streaming driver supplies stereo PCM through SPU2 core 1
   AutoDMA. DMA7 alternates buffers on completion interrupts. The core
   emits a signed 16-bit stereo pair every 768 IOP ticks (48 kHz).
-  RetroRegen's SOUND TEST exercises this path. The interpreter runs
-  below real time, so host playback can have gaps.
+  RetroRegen's SOUND TEST exercises this path. CPU-heavy sections can
+  fall below real time and cause gaps in host playback.
 - DMA4 and non-streaming DMA7 share 2 MiB of SPU2 RAM. These transfers
   complete on the next IOP tick. Sample voice playback is unavailable.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
@@ -160,6 +160,20 @@ Output). Main RAM and sound RAM checks can leave the image unchanged
 for a long time on the interpreter. The sound RAM and Mechacon + RTC
 checks still report failures. The remaining interactive steps have
 not all been verified.
+
+## Interpreter timing
+
+`Machine::run_slice` batches an unconditional EE self-branch with a NOP
+delay slot in directly mapped RAM. During this wait, the IOP keeps running
+and can also batch a NOP, jump back and NOP delay slot in RAM. Each batch
+ends before a relevant timer, video, USB or audio event. Active transfers
+fall back to individual steps. Both loops are checked against memory each
+time. `Machine::step` remains the single-instruction reference for probes.
+The EE translation cache tracks ASID and access type and is discarded
+on TLB writes and state loads.
+
+Run `cargo test --release -p ps2-core idle_batch` to compare batched
+execution with single steps and check interrupts and DMA replacing code.
 
 ## Synthetic probes on macOS
 

@@ -265,9 +265,13 @@ impl Drive {
         self.irq != 0
     }
 
+    pub fn transferring(&self) -> bool {
+        self.remaining != 0 && self.chcr & START != 0
+    }
+
     // True on DMA completion. Disc completion is separate from DMA completion.
     pub fn tick(&mut self, mem: &mut Memory) -> Result<bool, String> {
-        if self.remaining == 0 || self.chcr & START == 0 {
+        if !self.transferring() {
             return Ok(false);
         }
         if self.offset == 0 && self.command != 9 {

@@ -135,6 +135,23 @@ impl Ohci {
         Ok(())
     }
 
+    pub fn quiet_ticks(&self) -> u32 {
+        if self.enabled & MASTER != 0 && self.status & self.enabled & EVENTS != 0 {
+            return 0;
+        }
+        if self.control & 0xc0 != OPERATIONAL {
+            return u32::MAX;
+        }
+        let period = u64::from((self.interval & 0x3fff) + 1) * IOP_HZ;
+        ((period - 1).saturating_sub(self.phase) / USB_HZ) as u32
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        if self.control & 0xc0 == OPERATIONAL {
+            self.phase += u64::from(ticks) * USB_HZ;
+        }
+    }
+
     pub fn tick(&mut self, mem: &mut Memory) -> Result<bool, String> {
         if self.control & 0xc0 == OPERATIONAL {
             let period = u64::from((self.interval & 0x3fff) + 1) * IOP_HZ;

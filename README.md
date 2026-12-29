@@ -698,10 +698,16 @@ Kingdom Hearts Final Mix (Japan) reaches the title menu and New Game
 settings with this build. Confirming the settings stops at VIF1 MSCAL.
 VU1 microprogram execution and gameplay remain unsupported.
 
-The Rust interpreter runs well below real time. Allow one to two minutes for
-RetroRegen 0.1.10 to reach PRESS START on an Apple M2. The title bar shows
-elapsed time and sectors read during startup. The GUI presents the GS
-output at 4:3 and polls input between short batches of instructions.
+The release build sustained about 60 fields/s in the title menu on an
+Apple M2. Boot, diagnostics and CPU-heavy scenes can still run slowly.
+The title bar shows elapsed time and sectors read during startup. The GUI
+presents the GS output at 4:3 and polls input between instruction batches.
+Set `REVIVE_PERF=1` to log timings every 300 frames.
+
+Leaving the title menu idle can trigger an unsupported write to
+`0x1000b400`. On guest execution errors, Revive stops emulation and shows
+the error in the title bar. Load an earlier slot to resume or press Escape
+to quit. Saving a slot while stopped by an error is disabled.
 
 | PS2 action | Keyboard | SDL gamepad |
 | --- | --- | --- |

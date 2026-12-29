@@ -27,6 +27,7 @@ pub struct Ps2Adapter {
     taps: u16,
     field_start: bool,
     halted: bool,
+    fault: Option<String>,
 }
 
 impl Ps2Adapter {
@@ -95,6 +96,7 @@ impl Ps2Adapter {
             taps: 0,
             field_start: true,
             halted: false,
+            fault: None,
         })
     }
 
@@ -114,9 +116,18 @@ impl Ps2Adapter {
         self.halted
     }
 
+    /// A guest execution error can leave a partially executed instruction.
+    /// Only a successful snapshot load can restart this machine.
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
     /// Sample at field boundaries. Keep taps shorter than one emulated field
     /// until the guest gets a chance to poll them, even on a slow host.
     pub fn step_slice(&mut self) -> Result<bool> {
+        if let Some(error) = &self.fault {
+            return Err(error.clone());
+        }
         if self.halted {
             return Ok(true);
         }
@@ -124,7 +135,9 @@ impl Ps2Adapter {
             self.machine
                 .set_pad_buttons(self.buttons | std::mem::take(&mut self.taps));
         }
-        let result = self.machine.run_slice(350_000)?;
+        let result = self.machine.run_slice(350_000).inspect_err(|error| {
+            self.fault = Some(error.clone());
+        })?;
         self.halted = result == SliceResult::Break;
         self.field_start = result != SliceResult::Yield;
         if self.field_start {
@@ -169,6 +182,9 @@ impl Ps2Adapter {
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
+        if self.fault.is_some() {
+            return Err("Cannot save a stopped PS2 instruction. Load an earlier state.".into());
+        }
         self.flush_persistent_save()?;
         let mut data = vec![self.halted as u8, self.field_start as u8];
         data.extend(self.machine.save_state()?);
@@ -181,6 +197,7 @@ impl Ps2Adapter {
                 return Err("Invalid PS2 state header".into());
             };
             self.machine.load_state(raw)?;
+            self.fault = None;
             self.halted = *halted != 0;
             self.field_start = *start != 0;
             self.taps = 0;
@@ -261,6 +278,16 @@ mod tests {
         assert!(SystemKind::PlayStation2.supports_save_state());
     }
 
+    fn test_disc() -> Vec<u8> {
+        let mut disc = vec![0; 17 * 2048];
+        let pvd = &mut disc[16 * 2048..];
+        pvd[..7].copy_from_slice(b"\x01CD001\x01");
+        pvd[80] = 17;
+        pvd[87] = 17;
+        pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+        disc
+    }
+
     #[test]
     fn bounded_bios_load_and_break_keeps_last_display() {
         let tmp = tempfile::tempdir().unwrap();
@@ -275,12 +302,7 @@ mod tests {
         fs::write(&bios, rom).unwrap();
         fs::write(&iso, [0; 16]).unwrap();
         assert!(load().is_err());
-        let mut disc = vec![0; 17 * 2048];
-        let pvd = &mut disc[16 * 2048..];
-        pvd[..7].copy_from_slice(b"\x01CD001\x01");
-        pvd[80] = 17;
-        pvd[87] = 17;
-        pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+        let mut disc = test_disc();
         fs::write(&iso, &disc).unwrap();
         let mut adapter = load().unwrap();
         adapter.slots.dir = tmp.path().join("slots");
@@ -319,6 +341,30 @@ mod tests {
     }
 
     #[test]
+    fn guest_fault_blocks_execution_and_saving_until_a_valid_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("test.iso");
+        let bios = tmp.path().join(MEDIA_BIOS);
+        let mut rom = vec![0; ROM_BYTES];
+        rom[..4].copy_from_slice(&0x4c00_0000u32.to_le_bytes());
+        fs::write(&bios, rom).unwrap();
+        let disc = test_disc();
+        fs::write(&iso, disc).unwrap();
+        let mut adapter = Ps2Adapter::load_with_bios(&iso, bios).unwrap();
+        adapter.slots.dir = tmp.path().join("slots");
+        adapter.save_state_to_slot(1).unwrap();
+        let error = adapter.step_frame().unwrap_err();
+        assert!(error.contains("unsupported instruction"));
+        assert!(adapter.save_state_to_slot(1).is_err());
+        assert!(adapter.load_state_from_slot(2).is_err());
+        assert_eq!(adapter.fault(), Some(error.as_str()));
+        assert_eq!(adapter.step_slice().unwrap_err(), error);
+        adapter.load_state_from_slot(1).unwrap();
+        assert_eq!(adapter.fault(), None);
+        assert_eq!(adapter.machine.pc(), ps2_core::RESET_VECTOR);
+    }
+
+    #[test]
     fn port_one_buttons_tap_release_and_focus_loss() {
         use VirtualButton::*;
         let mut adapter = Ps2Adapter {
@@ -332,6 +378,7 @@ mod tests {
             taps: 0,
             field_start: true,
             halted: false,
+            fault: None,
         };
         adapter.set_button(2, Start, true);
         adapter.set_button(1, C, true);

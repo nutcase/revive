@@ -27,6 +27,9 @@ const BD: u32 = 1 << 31;
 pub(super) struct Cop0 {
     regs: [u32; 32],
     tlb: Tlb,
+    // Derived translations only. Never cache instruction bytes or MMIO data.
+    #[serde(skip)]
+    pages: [Option<(u32, u32)>; 32],
     #[serde(skip)]
     pub counters: [u32; 2],
 }
@@ -34,6 +37,8 @@ pub(super) struct Cop0 {
 impl Cop0 {
     pub fn valid(&self) -> bool {
         self.tlb.valid()
+            && self.regs[RANDOM] < ENTRIES as u32
+            && self.regs[RANDOM] >= self.regs[WIRED].min(ENTRIES as u32 - 1)
     }
 
     pub fn reset() -> Self {
@@ -50,6 +55,26 @@ impl Cop0 {
         } else {
             self.regs[RANDOM] - 1
         };
+        self.advance_count(1);
+    }
+
+    // Leave the comparison tick itself to the single-instruction path.
+    pub fn quiet_ticks(&self) -> u32 {
+        self.regs[COMPARE]
+            .wrapping_sub(self.regs[COUNT])
+            .wrapping_sub(1)
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        let top = ENTRIES as u32 - 1;
+        let wired = self.regs[WIRED].min(top);
+        let period = top + 1 - wired;
+        let offset = top - self.regs[RANDOM];
+        self.regs[RANDOM] = top - (offset + ticks) % period;
+        self.advance_count(ticks);
+    }
+
+    fn advance_count(&mut self, ticks: u32) {
         // Approximate cycle events with the interpreter clock. Other events
         // remain at the explicitly programmed value.
         let control = self.regs[25];
@@ -57,11 +82,11 @@ impl Cop0 {
             for (i, counter) in self.counters.iter_mut().enumerate() {
                 let config = control >> (i * 10);
                 if config & 0x3e0 == 0x20 && config & 0x1e != 0 {
-                    *counter = counter.wrapping_add(1);
+                    *counter = counter.wrapping_add(ticks);
                 }
             }
         }
-        self.regs[COUNT] = self.regs[COUNT].wrapping_add(1);
+        self.regs[COUNT] = self.regs[COUNT].wrapping_add(ticks);
         if self.regs[COUNT] == self.regs[COMPARE] {
             self.regs[CAUSE] |= TIMER;
         }
@@ -111,8 +136,24 @@ impl Cop0 {
         }
     }
 
-    pub fn translate(&self, addr: u32, store: bool) -> Result<u32, String> {
-        self.tlb.translate(addr, self.regs[ENTRY_HI] as u8, store)
+    #[inline]
+    pub fn translate(&mut self, addr: u32, store: bool) -> Result<u32, String> {
+        if (0x8000_0000..0xc000_0000).contains(&addr) {
+            return Ok(addr & 0x1fff_ffff);
+        }
+        // Every supported page is a multiple of 4 KiB. Include ASID and
+        // access type so a read hit cannot grant permission to write.
+        let asid = self.regs[ENTRY_HI] as u8;
+        let tag = (addr & !4095) | u32::from(asid) | (u32::from(store) << 8);
+        let slot = &mut self.pages[((addr >> 12) & 31) as usize];
+        if let Some((key, base)) = *slot
+            && key == tag
+        {
+            return Ok(base | (addr & 4095));
+        }
+        let p = self.tlb.translate(addr, asid, store)?;
+        *slot = Some((tag, p & !4095));
+        Ok(p)
     }
 
     pub fn tlb_op(&mut self, funct: u32) -> Result<(), String> {
@@ -125,12 +166,15 @@ impl Cop0 {
                 r[LO0] = lo0;
                 r[LO1] = lo1;
             }
-            2 | 6 => self.tlb.write(
-                r[if funct == 2 { INDEX } else { RANDOM }],
-                r[PAGE_MASK],
-                r[ENTRY_HI],
-                [r[LO0], r[LO1]],
-            )?,
+            2 | 6 => {
+                self.pages.fill(None);
+                self.tlb.write(
+                    r[if funct == 2 { INDEX } else { RANDOM }],
+                    r[PAGE_MASK],
+                    r[ENTRY_HI],
+                    [r[LO0], r[LO1]],
+                )?;
+            }
             8 => r[INDEX] = self.tlb.probe(r[ENTRY_HI]),
             _ => unreachable!(),
         }

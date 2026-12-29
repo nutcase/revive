@@ -2,6 +2,7 @@
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;
+pub(super) const BLANK_END: u32 = 22 * 18743;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -59,6 +60,7 @@ pub(super) struct Vertex {
 }
 
 impl GsState {
+    #[inline(always)]
     fn shade(&self, dst: &mut [u8], color: [u8; 4], u: i32, v: i32) {
         let tex = if self.prim & 16 != 0 {
             self.sample(u, v)
@@ -70,10 +72,17 @@ impl GsState {
         } else {
             128
         };
+        if alpha == 0 {
+            return;
+        }
+        let blend = self.blend[((self.prim >> 9) & 1) as usize];
+        if color[..3] == [128; 3] && (self.prim & 0x40 == 0 || (alpha == 128 && blend != 0x48)) {
+            dst.copy_from_slice(&tex[..3]);
+            return;
+        }
         for c in 0..3 {
             let src = (tex[c] as i32 * color[c] as i32 / 128).min(255);
             let old = dst[c] as i32;
-            let blend = self.blend[((self.prim >> 9) & 1) as usize];
             dst[c] = if self.prim & 0x40 == 0 {
                 src as u8
             } else if blend == 0x48 {
@@ -84,6 +93,7 @@ impl GsState {
         }
     }
     // Linear RGB and indexed 4/8-bit textures with CSM1 palettes.
+    #[inline(always)]
     fn sample(&self, u: i32, v: i32) -> [u8; 4] {
         let tex = self.tex0;
         let base = (tex & 0x3fff) as usize * 256;
@@ -193,7 +203,7 @@ impl Graphics {
     }
 
     pub fn blank_ended(&self) -> bool {
-        self.field_ticks == 22 * 18743
+        self.field_ticks == BLANK_END
     }
 
     pub fn reset_fifo(&mut self) {
@@ -604,6 +614,10 @@ impl Graphics {
             return;
         }
         self.dirty |= y0_px < y1_px;
+        // A fully transparent textured sprite cannot modify the RGB surface.
+        if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
+            return;
+        }
         for y in y0_px..y1_px {
             let row = y as usize * self.width;
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;

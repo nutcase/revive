@@ -33,8 +33,16 @@ pub(super) struct Iop {
     pub timer4: [u32; 4],
 }
 impl Iop {
+    fn timer4_divisor(mode: u32) -> u32 {
+        [1, 8, 16, 256][((mode >> 13) & 3) as usize]
+    }
+
     pub fn valid(&self) -> bool {
-        self.pending.0 < 32 && self.drive.valid() && self.sound.valid() && self.card.valid()
+        self.timer4[3] < Self::timer4_divisor(self.timer4[1])
+            && self.pending.0 < 32
+            && self.drive.valid()
+            && self.sound.valid()
+            && self.card.valid()
     }
 
     pub fn reset() -> Self {
@@ -228,6 +236,58 @@ impl Iop {
         Ok(())
     }
 
+    // A complete NOP / J back / NOP loop restores both PCs and delay flags.
+    // Check the actual RAM words each time. DMA and pending loads can change them
+    // or the CPU state, so leave those to the ordinary interpreter.
+    pub fn skip_idle(&mut self, mem: &Memory, limit: u32) -> u32 {
+        let p = kernel_alias(self.pc) as usize;
+        if limit < 3
+            || self.delay
+            || self.pending != (0, 0)
+            || self.pc & 3 != 0
+            || self.next != self.pc.wrapping_add(4)
+            || p > mem.iop_ram.len() - 12
+            || self.control[0] & self.control[1] != 0
+            || self.cop[13] & 0x400 != 0
+            || self.drive.transferring()
+            || self.drive.interrupt()
+            || self.sio2.dma[0][2] & (1 << 24) != 0
+            || (self.dma[1] | self.dma[5]) & 0xff000000 != 0
+            || self.dma[1] & 0x8000 != 0
+        {
+            return 0;
+        }
+        let code = &mem.iop_ram[p..p + 12];
+        let jump = 0x0800_0000 | ((self.pc >> 2) & 0x03ff_ffff);
+        if code[..4] != [0; 4] || code[4..8] != jump.to_le_bytes() || code[8..] != [0; 4] {
+            return 0;
+        }
+        let [count, mode, target, phase] = &mut self.timer4;
+        let divisor = Self::timer4_divisor(*mode);
+        let until = |v: u32| v.wrapping_sub(*count).wrapping_sub(1);
+        let increments = until(*target).min(until(0));
+        let timer4 = increments
+            .saturating_mul(divisor)
+            .saturating_add(divisor - 1)
+            .saturating_sub(*phase);
+        let timer5 = self.timer[2].wrapping_sub(self.timer[0]).wrapping_sub(1);
+        let bound = limit
+            .min(timer4)
+            .min(timer5)
+            .min(self.sound.quiet_ticks())
+            .min(self.usb.quiet_ticks());
+        let ticks = bound - bound % 3;
+        if ticks != 0 {
+            let elapsed = *phase + ticks;
+            *phase = elapsed % divisor;
+            *count += elapsed / divisor;
+            self.timer[0] = self.timer[0].wrapping_add(ticks);
+            self.usb.advance_idle(ticks);
+            self.sound.advance_idle(ticks);
+        }
+        ticks
+    }
+
     pub fn step(&mut self, mem: &mut Memory, io: &mut Io) -> Result<(), String> {
         let pc = self.pc;
         let delay = std::mem::take(&mut self.delay);
@@ -244,7 +304,7 @@ impl Iop {
         }
         // Timer 4 supplies module callbacks. Mode reads clear compare/overflow flags.
         let [count, mode, target, phase] = &mut self.timer4;
-        let divisor = [1, 8, 16, 256][((*mode >> 13) & 3) as usize];
+        let divisor = Self::timer4_divisor(*mode);
         *phase = phase.wrapping_add(1);
         if *phase >= divisor {
             *phase = 0;

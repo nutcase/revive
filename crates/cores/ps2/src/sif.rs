@@ -17,7 +17,7 @@ pub(super) struct Link {
 }
 
 impl Link {
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         self.ee[0] & EE_START != 0 && self.iop[2] & IOP_START != 0
     }
     fn complete(&mut self) -> (bool, bool) {

@@ -178,6 +178,19 @@ impl Sound {
         }
         Ok(done)
     }
+    pub fn quiet_ticks(&self) -> u32 {
+        if self.spu.dma4[2] & START != 0
+            || (self.dma[2] & START != 0 && self.position == self.length)
+        {
+            return 0;
+        }
+        u32::from(767 - self.phase)
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        self.phase += ticks as u16;
+    }
+
     pub fn tick(&mut self, mem: &Memory) -> Result<bool, String> {
         self.phase += 1;
         if self.phase != 768 {

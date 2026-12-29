@@ -327,6 +327,25 @@ impl Io {
         let selected = self.dma_config[0] & 0x3ff;
         self.dma_stat & selected == selected
     }
+    fn dma_active(&self) -> bool {
+        (self.vif0.ctrl | self.vif1.ctrl | self.gif_ctrl | self.spr[0].ctrl | self.spr[1].ctrl)
+            & DMA_START
+            != 0
+    }
+
+    pub fn quiet_ticks(&self) -> u32 {
+        if self.dma_active() || self.links.iter().any(crate::sif::Link::active) {
+            return 0;
+        }
+        self.timers.iter().map(Timer::quiet_ticks).min().unwrap()
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        for timer in &mut self.timers {
+            timer.advance_idle(ticks);
+        }
+    }
+
     pub fn pending(&self) -> (bool, bool) {
         (
             self.status & self.mask != 0,
@@ -581,7 +600,7 @@ impl Machine {
                 io.status |= 1 << (9 + i);
             }
         }
-        if io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 {
+        if io.dma_ctrl & 1 == 0 || io.dma_enable & 0x10000 != 0 || !io.dma_active() {
             return Ok(());
         }
         if io.vif0.tick(

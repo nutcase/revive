@@ -341,17 +341,28 @@ fn run_sdl_loop(
         }
         let core_started = profiler.start();
         core_changed |= apply_cheats(core, &cheats);
-        let paused = cheat_panel.is_paused();
+        let mut paused = cheat_panel.is_paused()
+            || matches!(core, CoreInstance::PlayStation2(ps2) if ps2.fault().is_some());
         if !paused {
             if let CoreInstance::PlayStation2(ps2) = core {
                 // Pump events during the interpreter's long fields. Presentation
                 // and frame pacing still happen only at a field boundary.
-                if !ps2.step_slice()? {
-                    profiler.end(Stage::Core, core_started);
-                    continue;
+                match ps2.step_slice() {
+                    Ok(false) => {
+                        profiler.end(Stage::Core, core_started);
+                        continue;
+                    }
+                    Ok(true) => {}
+                    Err(error) if ps2.fault().is_some() => {
+                        eprintln!("PS2 stopped: {error}");
+                        paused = true;
+                        hud_toast.show("PS2 stopped. Load a state to resume.");
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                // A slow boot can spend many seconds on one BIOS screen.
-                let status = if ps2.halted() {
+                let status = if let Some(error) = ps2.fault() {
+                    format!(" - Stopped (load a state) - {error}")
+                } else if ps2.halted() {
                     " - BREAK".to_owned()
                 } else if ps2.waiting_for_video() {
                     format!(
@@ -467,7 +478,9 @@ fn run_sdl_loop(
             front_retry_frames -= 1;
         }
         let wait_started = profiler.start();
-        if cheat_panel.is_paused() {
+        if cheat_panel.is_paused()
+            || matches!(core, CoreInstance::PlayStation2(ps2) if ps2.fault().is_some())
+        {
             // Immediate egui animation requests must not turn pause into a
             // busy loop. Pace actual redraws at the native frame rate.
             if presented {

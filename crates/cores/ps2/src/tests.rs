@@ -712,3 +712,97 @@ fn sound_ram_wraps_and_is_shared_across_dma_channels_and_restore() {
     assert_eq!(sound.transfer_dma(&mut m.mem).unwrap(), 0);
     assert_eq!(&m.mem.iop_ram[16..20], &[5, 6, 7, 8]);
 }
+
+#[test]
+fn page_cache_tracks_asid_store_permission_and_tlb_rewrites() {
+    let mut cp = cop0::Cop0::reset();
+    let addr = 0x4000_0123;
+    cp.write(10, 0x4000_0007);
+    assert_eq!(cp.translate(addr, false).unwrap(), addr);
+    cp.write(2, 0x82);
+    cp.tlb_op(2).unwrap();
+    assert_eq!(cp.translate(addr, false).unwrap(), 0x2123);
+    assert_eq!(cp.translate(addr + 8, false).unwrap(), 0x212b);
+    assert!(cp.translate(addr, true).is_err());
+    cp.write(10, 0x4000_0008);
+    assert_eq!(cp.translate(addr, false).unwrap(), addr);
+    cp.write(10, 0x4000_0007);
+    assert_eq!(cp.translate(addr, false).unwrap(), 0x2123);
+    cp.write(2, 0xc6);
+    cp.tlb_op(2).unwrap();
+    assert_eq!(cp.translate(addr, false).unwrap(), 0x3123);
+    assert_eq!(cp.translate(addr, true).unwrap(), 0x3123);
+}
+
+fn idle_pair() -> Machine {
+    // The IOP jumps from the reset vector to a three-word idle loop in RAM.
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    m.mem.rom[..4].copy_from_slice(&0x00000008u32.to_le_bytes());
+    m.mem.iop_ram[4..8].copy_from_slice(&0x08000000u32.to_le_bytes());
+    m.pc = 0x8000_0000;
+    m.next_pc = m.pc + 4;
+    m.mem.ram[..4].copy_from_slice(&0x1000_ffffu32.to_le_bytes());
+    m
+}
+
+#[test]
+fn idle_batch_matches_single_steps_across_timers_audio_and_blanking() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.phase = 3;
+        m.cop0.write(6, 37);
+        m.cop0.write(9, u32::MAX - 101);
+        m.cop0.write(11, 2047);
+        m.cop0.write(25, 0x8000_0022);
+        m.gs.field_ticks = gs::BLANK_END - 97;
+        m.io.write(0x1000_0000, 65510).unwrap();
+        m.io.write(0x1000_0020, 1000).unwrap();
+        m.io.write(0x1000_0010, 0x3c0).unwrap();
+        m.io.write(0x1000_0810, 0x81).unwrap();
+        m.iop.as_mut().unwrap().timer4 = [0, 0x2058, 51, 0];
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    assert_eq!(fast.skip_idle(400).unwrap(), 51);
+    for _ in 0..51 {
+        reference.step().unwrap();
+    }
+    for n in [1, 32, 59, 7001, 16000, 350000] {
+        assert_eq!(fast.run_slice(n).unwrap(), SliceResult::Yield);
+        for _ in 0..n {
+            assert!(!reference.step().unwrap());
+        }
+    }
+    for m in [&mut fast, &mut reference] {
+        m.gs.field_ticks = gs::FIELD_TICKS - 501;
+    }
+    assert_eq!(fast.run_slice(1000).unwrap(), SliceResult::Field);
+    for _ in 0..501 {
+        reference.step().unwrap();
+    }
+    let (mut a, mut b) = (vec![], vec![]);
+    fast.drain_audio(&mut a);
+    reference.drain_audio(&mut b);
+    assert!(!a.is_empty());
+    assert_eq!(a, b);
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
+fn idle_batch_preserves_delay_slot_interrupt_and_dma_replacing_code() {
+    let mut m = idle_pair();
+    m.cop0.write(12, 0x1041_8001);
+    m.cop0.write(11, 200);
+    m.run_slice(200).unwrap();
+    assert_eq!(m.pc(), 0xbfc0_0400);
+    assert_eq!(m.cop0.read(14), 0x8000_0000);
+    assert_ne!(m.cop0.read(13) & (1 << 31), 0);
+
+    let mut m = idle_pair();
+    m.mem.scratch[..4].copy_from_slice(&13u32.to_le_bytes());
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_d020, 1).unwrap();
+    m.io.write(0x1000_d000, 0x100).unwrap();
+    assert_eq!(m.run_slice(1024).unwrap(), SliceResult::Break);
+    assert_eq!(m.cop0.read(9), 1);
+}
