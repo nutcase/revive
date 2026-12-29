@@ -151,6 +151,19 @@ fn indexed_word(x: usize, y: usize, pitch: usize, four: bool) -> (usize, usize) 
     (at * 4 + shift / 8, shift % 8)
 }
 impl GsState {
+    fn drawable(&self) -> bool {
+        if self.prim & 16 == 0 {
+            return true;
+        }
+        let tex = self.texture();
+        match tex >> 20 & 63 {
+            0 | 1 => true,
+            0x13 | 0x14 | 0x1b | 0x24 | 0x2c => (tex >> 51) & 15 <= 1,
+            // Do not misinterpret unsupported formats as indexed pixels.
+            _ => false,
+        }
+    }
+
     fn texture(&self) -> u64 {
         if self.prim & 512 != 0 {
             self.tex1
@@ -1050,11 +1063,9 @@ impl Graphics {
                 self.stq[1] = (data >> 32) as u32;
             }
             3 => self.state.uv = ((data & 0x3fff) as i32, ((data >> 16) & 0x3fff) as i32),
-            6 | 7
-                if matches!((data >> 20) & 63, 0 | 1)
-                    || matches!((data >> 20) & 63, 0x13 | 0x14 | 0x1b | 0x24 | 0x2c)
-                        && (data >> 51) & 15 <= 1 =>
-            {
+            // TEX0 is a latch. A later TEX2 write can replace the format,
+            // and clipped or empty primitives never need a texture at all.
+            6 | 7 => {
                 if reg == 6 {
                     self.state.tex0 = data
                 } else {
@@ -1242,7 +1253,7 @@ impl Graphics {
         }
         let last = c.color;
         let mut area = edge(a, b, c.x, c.y);
-        if area == 0 {
+        if area == 0 || !self.state.drawable() {
             return;
         }
         let target = self.target();
@@ -1422,12 +1433,12 @@ impl Graphics {
         let y1_px = ceil(y0.max(y1))
             .min(bottom + 1)
             .min((self.pixels.len() / 3 / self.width) as i32);
-        if x0_px >= x1_px {
+        if x0_px >= x1_px || y0_px >= y1_px || !self.state.drawable() {
             return;
         }
         let target = self.target();
         let raster = Raster::new(&self.state, target);
-        self.dirty |= y0_px < y1_px;
+        self.dirty = true;
         // A fully transparent textured sprite cannot modify the RGB surface.
         if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
             return;
@@ -1886,6 +1897,41 @@ mod tests {
             .unwrap();
         gs.state.vram[256 + 9 * 4..256 + 10 * 4].fill(91);
         assert_eq!(gs.state.sample(0, 0), [91; 4]);
+    }
+
+    #[test]
+    fn reglist_empty_sprite_latches_unused_tex0_and_finishes_packet() {
+        let mut gs = Graphics::new();
+        gs.prim(0x156).unwrap();
+        gs.push(0x0053_5316_6400_0000_0000_8001).unwrap();
+        gs.push(0x0000_0001_0680_8080_c49b_b8ac_c5e1_2ab3).unwrap();
+        for _ in 0..2 {
+            gs.push(0xffff_fffe_73c0_6fc0_0000_0000_0000_0000).unwrap();
+        }
+        gs.finish().unwrap();
+        assert_eq!(gs.state.tex0, 0xc49b_b8ac_c5e1_2ab3);
+        assert!(!gs.dirty);
+        assert!(gs.first.is_none());
+    }
+
+    #[test]
+    fn unsupported_texture_cannot_write_color_or_depth_and_tex2_can_repair_it() {
+        let mut gs = Graphics::new();
+        gs.state.vram = vec![255; 256];
+        gs.register(1, 0x80808080).unwrap();
+        for ctx in 0..=1 {
+            gs.prim(0x116 | (u64::from(ctx) << 9)).unwrap();
+            gs.register(6 + ctx, 0x1e << 20).unwrap();
+            gs.rectangle(0, 0, 16, 16, 7);
+            assert!(!gs.dirty);
+            assert!(gs.state.depth.data.is_empty());
+            assert_eq!(&gs.pixels[..3], &[0; 3]);
+            gs.register(0x16 + ctx, 0).unwrap();
+            gs.rectangle(0, 0, 16, 16, 7);
+            assert_eq!(&gs.pixels[..3], &[255; 3]);
+            gs.pixels.fill(0);
+            gs.dirty = false;
+        }
     }
 
     #[test]
