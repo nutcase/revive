@@ -9,16 +9,19 @@ mod gs;
 mod idle;
 mod io;
 mod iop;
+mod ipu;
 mod memory;
+mod mpeg;
 mod sif;
 mod sio2;
 mod sound;
 mod state;
-pub use state::CARD_LIMIT;
 mod timer;
 mod tlb;
 mod usb;
 mod vu0;
+mod vu1;
+pub use state::CARD_LIMIT;
 
 pub use disc::Media;
 pub use gs::{HEIGHT, WIDTH};
@@ -149,6 +152,12 @@ impl Machine {
     pub fn set_pad_buttons(&mut self, pressed: u16) {
         if let Some(iop) = &mut self.iop {
             iop.sio2.buttons = pressed;
+        }
+    }
+    /// SDL signed axes, negative Y points up. Only analog polls use these.
+    pub fn set_pad_stick(&mut self, x: i16, y: i16) {
+        if let Some(iop) = &mut self.iop {
+            iop.sio2.stick = [x, y];
         }
     }
     /// Run up to a field boundary, even when the display is idle.

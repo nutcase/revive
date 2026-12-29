@@ -694,18 +694,17 @@ REVIVE_PS2_BIOS="roms/ps2/OpenPS2BIOS-0.8-revive-v2.bin" \
   cargo run --release -- "roms/ps2/game.iso"
 ```
 
-Kingdom Hearts Final Mix (Japan) reaches the title menu and New Game
-settings with this build. Confirming the settings stops at VIF1 MSCAL.
-VU1 microprogram execution and gameplay remain unsupported.
-
-The release build sustained about 60 fields/s in the title menu on an
-Apple M2. Boot, diagnostics and CPU-heavy scenes can still run slowly.
+Kingdom Hearts Final Mix (Japan) has been tested through New Game,
+the opening movie and the first movement tutorial with this BIOS.
+Press Circle (X key) to dismiss the instructions and use the left stick
+or arrow keys to move. Some surfaces, including the floor, render black
+or with incorrect textures. Later areas and full audio have not been
+verified. Boot, movies and 3D scenes can run below real time on Apple Silicon.
 The title bar shows elapsed time and sectors read during startup. The GUI
 presents the GS output at 4:3 and polls input between instruction batches.
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
-Leaving the title menu idle can trigger an unsupported write to
-`0x1000b400`. On guest execution errors, Revive stops emulation and shows
+On guest execution errors, Revive stops emulation and shows
 the error in the title bar. Load an earlier slot to resume or press Escape
 to quit. Saving a slot while stopped by an error is disabled.
 
@@ -720,9 +719,10 @@ to quit. Saving a slot while stopped by an error is disabled.
 
 Use F2 or Tab to pause and edit keypad and gamepad assignments. Save writes
 `config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
-One pad accepts digital input. Games using the SIO2 interface can request
-analog and pressure reports. Stick axes stay centered and button pressure
-is either zero or full. Rumble and cheats are unavailable.
+Games using SIO2 can poll the left analog stick on the first pad.
+The D-pad and arrow keys also supply full stick deflection when the
+stick is centered. The right stick stays centered. Button pressure is
+either zero or full. Rumble and cheats are unavailable.
 
 - **Audio** streams 48 kHz stereo PCM to SDL. The slow interpreter can
   cause audible gaps. Use `--no-audio` to mute playback. SPU2 voices,

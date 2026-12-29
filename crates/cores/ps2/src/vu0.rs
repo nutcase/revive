@@ -9,8 +9,43 @@ pub(super) struct Vu0 {
     pub acc: u128,
     #[serde(skip)]
     pub q: u32,
+    #[serde(skip)]
+    pub i: u32,
+    #[serde(skip)]
+    pub mac: u16,
+    #[serde(skip)]
+    pub status: u16,
+    #[serde(skip)]
+    pub clip: u32,
 }
+// The EE floating point units have no IEEE infinities or NaNs. Keep
+// arithmetic finite even when host f32 overflows or the divisor is zero.
+// Raw register transfers and conversions still preserve the original bits.
+pub fn finite(bits: u32) -> u32 {
+    match bits & 0x7f800000 {
+        0 => bits & 0x80000000,
+        0x7f800000 => bits & 0x80000000 | 0x7f7fffff,
+        _ => bits,
+    }
+}
+pub fn number(bits: u32) -> f32 {
+    f32::from_bits(finite(bits))
+}
+pub fn divide(a: f32, b: f32) -> u32 {
+    if b == 0.0 {
+        0x7f7fffff | ((a.to_bits() ^ b.to_bits()) & 0x80000000)
+    } else {
+        finite((a / b).to_bits())
+    }
+}
+pub(super) type Control = (u32, u128, u32, u32, u16, u32);
 impl Vu0 {
+    pub fn control(&self) -> Control {
+        (self.random, self.acc, self.q, self.i, self.mac, self.clip)
+    }
+    pub fn set_control(&mut self, c: Control) {
+        (self.random, self.acc, self.q, self.i, self.mac, self.clip) = c;
+    }
     pub fn read(&self, reg: usize) -> u128 {
         if reg == 0 {
             u128::from(1.0f32.to_bits()) << 96
@@ -31,6 +66,15 @@ impl Vu0 {
         let fd = (op as usize >> 6) & 31;
         let function = op & 63;
         let extended = ((fd as u32) << 2) | (op & 3);
+        if function >= 0x3c && extended == 0x1f {
+            let w = number((ft >> 96) as u32).abs();
+            self.clip = (self.clip << 6) & 0xffffff;
+            for l in 0..3 {
+                let x = number((fs >> (32 * l)) as u32);
+                self.clip |= (u32::from(x > w) | (u32::from(x < -w) << 1)) << (2 * l);
+            }
+            return Ok(());
+        }
         if function >= 0x3c && extended == 0x2f {
             return Ok(());
         } // VNOP
@@ -45,22 +89,26 @@ impl Vu0 {
             return Ok(());
         }
         if function >= 0x3c && matches!(extended, 0x38..=0x3b) {
-            let s = f32::from_bits((fs >> (((op >> 21) & 3) * 32)) as u32);
-            let t = f32::from_bits((ft >> (((op >> 23) & 3) * 32)) as u32);
+            let s = number((fs >> (((op >> 21) & 3) * 32)) as u32);
+            let t = number((ft >> (((op >> 23) & 3) * 32)) as u32);
             self.q = match extended {
-                0x38 => (s / t).to_bits(),
+                0x38 => divide(s, t),
                 0x39 => t.abs().sqrt().to_bits(),
-                0x3a => (s / t.abs().sqrt()).to_bits(),
+                0x3a => divide(s, t.abs().sqrt()),
                 _ => self.q, // VWAITQ, results are synchronous.
             };
             return Ok(());
         }
+        if function >= 0x3c && extended == 0x40 {
+            let bit = ((self.random >> 22) ^ (self.random >> 4)) & 1;
+            self.random = (self.random << 1 | bit) & 0x7fffff;
+        }
         let to_acc = function >= 0x3c
-            && matches!(extended, 0..=15 | 0x18..=0x1b | 0x28..=0x2a | 0x2c..=0x2e);
+            && matches!(extended, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e);
         let dest = match function {
-            0x00..=0x0f | 0x18..=0x1c | 0x20 | 0x21 | 0x24 | 0x25 | 0x28..=0x2a | 0x2c..=0x2e => fd,
+            0x00..=0x2f => fd,
             _ if to_acc => 0,
-            0x3c..=0x3f if matches!(extended, 0x10..=0x17 | 0x30 | 0x31 | 0x41) => {
+            0x3c..=0x3f if matches!(extended, 0x10..=0x17 | 0x1d | 0x30 | 0x31 | 0x40 | 0x41) => {
                 (op as usize >> 16) & 31
             }
             _ => return Err(format!("unsupported VU0 instruction {op:#010x}")),
@@ -73,20 +121,20 @@ impl Vu0 {
                 continue;
             }
             let shift = lane * 32;
-            let a = f32::from_bits((fs >> shift) as u32);
+            let a = number((fs >> shift) as u32);
             let bc = if function < 0x20 {
                 (function & 3) * 32
             } else {
                 shift
             };
-            let b = f32::from_bits((ft >> bc) as u32);
-            let acc = f32::from_bits((self.acc >> shift) as u32);
+            let b = number((ft >> bc) as u32);
+            let acc = number((self.acc >> shift) as u32);
             let value = match function {
                 // VOPMULA and VOPMSUB form the two halves of a cross product.
                 0x2e if lane == 3 => continue,
                 0x2e => {
-                    let s = f32::from_bits((fs >> (((lane + 1) % 3) * 32)) as u32);
-                    let t = f32::from_bits((ft >> (((lane + 2) % 3) * 32)) as u32);
+                    let s = number((fs >> (((lane + 1) % 3) * 32)) as u32);
+                    let t = number((ft >> (((lane + 2) % 3) * 32)) as u32);
                     if to_acc {
                         (s * t).to_bits()
                     } else {
@@ -95,16 +143,26 @@ impl Vu0 {
                 }
                 8..=11 | 0x29 => (acc + a * b).to_bits(),
                 12..=15 | 0x2d => (acc - a * b).to_bits(),
-                0x20 => (a + f32::from_bits(self.q)).to_bits(),
-                0x21 => (acc + a * f32::from_bits(self.q)).to_bits(),
-                0x24 => (a - f32::from_bits(self.q)).to_bits(),
-                0x25 => (acc - a * f32::from_bits(self.q)).to_bits(),
-                0x1c => (a * f32::from_bits(self.q)).to_bits(),
+                0x10..=0x13 | 0x2b => a.max(b).to_bits(),
+                0x14..=0x17 | 0x2f => a.min(b).to_bits(),
+                0x1d => a.max(number(self.i)).to_bits(),
+                0x1f => a.min(number(self.i)).to_bits(),
+                _ if extended == 0x1d && function >= 60 => a.abs().to_bits(),
+                0x1e => (a * number(self.i)).to_bits(),
+                0x22 => (a + number(self.i)).to_bits(),
+                0x23 => (acc + a * number(self.i)).to_bits(),
+                0x26 => (a - number(self.i)).to_bits(),
+                0x27 => (acc - a * number(self.i)).to_bits(),
+                0x20 => (a + number(self.q)).to_bits(),
+                0x21 => (acc + a * number(self.q)).to_bits(),
+                0x24 => (a - number(self.q)).to_bits(),
+                0x25 => (acc - a * number(self.q)).to_bits(),
+                0x1c => (a * number(self.q)).to_bits(),
                 0..=3 | 0x28 => (a + b).to_bits(),
                 4..=7 | 0x2c => (a - b).to_bits(),
                 0x18..=0x1b | 0x2a => (a * b).to_bits(),
                 // VMOVE and VMR32 preserve raw bits even for in-place shuffles.
-                _ if extended == 0x41 => self.random | 0x3f800000, // VRGET
+                _ if extended == 0x41 || extended == 0x40 => self.random | 0x3f800000, // VRGET
                 _ if extended == 0x30 => (fs >> shift) as u32,
                 _ if extended == 0x31 => (fs.rotate_right(32) >> shift) as u32,
                 _ => {
@@ -116,7 +174,29 @@ impl Vu0 {
                     }
                 }
             };
+            let value = if function < 60 || matches!(extended, 0x10..=0x13) {
+                finite(value)
+            } else {
+                value
+            };
             result = (result & !(u128::from(u32::MAX) << shift)) | (u128::from(value) << shift);
+        }
+        if function <= 0x2e && !matches!(function, 0x10..=0x17 | 0x1d | 0x1f | 0x2b) {
+            self.mac = 0;
+            for n in 0..4 {
+                let val = (result >> (32 * n)) as u32;
+                let mask = 8 >> n;
+                if op & (1 << (24 - n)) != 0 {
+                    if val & 0x7fffffff == 0 {
+                        self.mac |= mask
+                    }
+                    if val >> 31 != 0 {
+                        self.mac |= mask << 4
+                    }
+                }
+            }
+            let flags = u16::from(self.mac & 15 != 0) | (u16::from(self.mac & 240 != 0) << 1);
+            self.status = self.status & !15 | flags | flags << 6;
         }
         if to_acc {
             self.acc = result;

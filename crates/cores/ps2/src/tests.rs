@@ -662,6 +662,24 @@ fn packed_lanes_saturate_wrap_and_shift_across_quadwords() {
 }
 
 #[test]
+fn parallel_pack_rotate_and_signed_shifts_stay_inside_lanes() {
+    let mut m = rom(&[
+        0x70221cc8, // PPACW r3,r1,r2
+        0x700227c9, // PROT3W r4,r2
+        0x70022877, // PSRAH r5,r2,1
+        0x7002307c, // PSLLW r6,r2,1
+        13,
+    ]);
+    m.regs[1] = 0x00000004_00000003_00000002_00000001;
+    m.regs[2] = 0x80000008_00000007_00000006_00008005;
+    m.run_until_break(5).unwrap();
+    assert_eq!(m.regs[3], 0x00000003_00000001_00000007_00008005);
+    assert_eq!(m.regs[4], 0x80000008_00008005_00000007_00000006);
+    assert_eq!(m.regs[5], 0xc0000004_00000003_00000003_0000c002);
+    assert_eq!(m.regs[6], 0x00000010_0000000e_0000000c_0001000a);
+}
+
+#[test]
 fn coprocessor_accumulators_and_pending_mask_survive_restore() {
     let mut m = rom(&[0x4602081a, 0x460208dc, 13]); // MULA.S, MADD.S
     m.fpu[1] = 2f32.to_bits();
@@ -805,4 +823,152 @@ fn idle_batch_preserves_delay_slot_interrupt_and_dma_replacing_code() {
     m.io.write(0x1000_d000, 0x100).unwrap();
     assert_eq!(m.run_slice(1024).unwrap(), SliceResult::Break);
     assert_eq!(m.cop0.read(9), 1);
+}
+
+#[test]
+fn ipu_idec_chained_input_split_output_and_restore() {
+    // One intra macroblock, six neutral DC deltas, table-zero EOB and a start code.
+    let bits = "1".to_owned() + &"10010".repeat(4) + &"0010".repeat(2);
+    let mut block = [0u8; 16];
+    for (i, b) in bits.bytes().enumerate() {
+        block[i / 8] |= (b - b'0') << (7 - i % 8);
+    }
+    block[4..8].copy_from_slice(&[0, 0, 1, 0xb0]);
+    let mut m = rom(&[]);
+    m.mem.write(0x200, &block).unwrap();
+    m.mem
+        .write(0x100, &((0x200u128 << 32) | 1).to_le_bytes())
+        .unwrap();
+    for (reg, value) in [
+        (0x1000b430, 0x100),
+        (0x1000b400, 0x105),
+        (0x10002000, 0x10010000),
+        (0x1000b010, 0x400),
+        (0x1000b020, 2),
+        (0x1000b000, 256),
+    ] {
+        m.io.write(reg, value).unwrap();
+    }
+    for expected in [0, 16, 0, 8] {
+        assert_eq!(m.io.ipu.tick(&mut m.mem).unwrap(), expected);
+    }
+    assert_eq!(m.mem.read::<4>(0x410).unwrap(), [130, 130, 130, 128]);
+    assert_ne!(m.io.read(0x10002010).unwrap() >> 31, 0);
+    let snapshot = m.save_state().unwrap();
+    m.io.write(0x10002010, 1 << 30).unwrap();
+    m.load_state(&snapshot).unwrap();
+    m.io.write(0x1000b020, 62).unwrap();
+    m.io.write(0x1000b000, 256).unwrap();
+    for _ in 0..62 {
+        m.io.ipu.tick(&mut m.mem).unwrap();
+    }
+    assert_eq!(m.io.read(0x10002030).unwrap(), 0x1b0);
+    assert_eq!(m.io.read(0x10002010).unwrap() & 0x80008000, 0x8000);
+    assert_eq!(m.mem.read::<4>(0x7fc).unwrap(), [130, 130, 130, 128]);
+}
+
+#[test]
+fn vif1_unpack_cycle_and_micro_kick_preserve_state() {
+    let mut m = rom(&[]);
+    let base = 0x10005000;
+    // CL=3, WL=1. Expand signed bytes, then skip two quadwords.
+    m.io.vif_fifo(base, 0x807f01ff_04030201_6e020001_01000103)
+        .unwrap();
+    let s = &mut m.io.setup[1];
+    assert_eq!(s.data[16..20], 1u32.to_le_bytes());
+    assert_eq!(s.data[64..68], u32::MAX.to_le_bytes());
+    // LOI, IADDIU vi1,0,8 with E bit, XGKICK vi1 in the end delay slot.
+    s.micro = vec![0; 16384];
+    for (i, word) in [
+        0x800002ff_3fc00000u64,
+        0x400002ff_10010008,
+        0x000002ff_80000efc,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.micro[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let tag = 0x000000000000000e_1000000000008001u128;
+    s.data[128..144].copy_from_slice(&tag.to_le_bytes());
+    let finish = 0x61u128 << 64;
+    s.data[144..160].copy_from_slice(&finish.to_le_bytes());
+    m.io.vif_fifo(base, 0x14000000_02000005_03000002u128)
+        .unwrap();
+    let state = m.save_state().unwrap();
+    m.load_state(&state).unwrap();
+    let vu = &m.io.setup[1].vu;
+    assert_eq!((vu.top, vu.vi[1], vu.vf.i), (2, 8, 1.5f32.to_bits()));
+    assert_eq!(vu.gif, [tag, finish]);
+    m.tick_devices().unwrap();
+    assert_eq!(m.gs.read(0x12001000, 4).unwrap() & 2, 2);
+}
+
+#[test]
+fn spu2_dma4_waits_for_pcm_clock_and_restores_mid_block() {
+    let mut m = Machine::from_bios(&vec![0; ROM_BYTES]).unwrap();
+    let sound = &mut m.iop.as_mut().unwrap().sound;
+    for p in [0x1f900760, 0x1f900762, 0x1f90076c, 0x1f90076e] {
+        sound.write(p, 0x3fff).unwrap();
+    }
+    sound.write(0x1f9001b0, 1).unwrap();
+    sound.write(0x1f8010c0, 0x4000).unwrap();
+    sound.write(0x1f8010c4, 0x100010).unwrap();
+    sound.write(0x1f8010c8, 0x01000201).unwrap();
+    m.mem.write(0x1c004002, &8192i16.to_le_bytes()).unwrap();
+    assert_eq!(sound.transfer_dma(&mut m.mem).unwrap(), 0);
+    for _ in 0..768 {
+        sound.tick(&m.mem).unwrap();
+    }
+    assert!(!sound.finish_stream0());
+    let mid = m.save_state().unwrap();
+    m.load_state(&mid).unwrap();
+    let sound = &mut m.iop.as_mut().unwrap().sound;
+    for _ in 0..255 * 768 {
+        sound.tick(&m.mem).unwrap();
+    }
+    assert!(sound.finish_stream0());
+    assert!(!sound.finish_stream0());
+    assert_eq!(sound.read(0x1f8010c0), 0x4400);
+    assert_eq!(sound.read(0x1f8010c8) & (1 << 24), 0);
+    let mut out = Vec::new();
+    m.drain_audio(&mut out);
+    assert_eq!(out.len(), 510);
+    assert_eq!(&out[..2], &[4095, 0]);
+}
+
+#[test]
+fn vu_branch_delay_executes_once_and_mscnt_resumes_after_end_delay() {
+    let mut m = rom(&[]);
+    let setup = &mut m.io.setup[1];
+    setup.micro = vec![0; 16384];
+    for (i, word) in [
+        0x000002ff_40000002u64, // B +2
+        0x000002ff_10010001,    // IADDIU vi1,vi0,1
+        0x000002ff_10010007,    // skipped
+        0x400002ff_10020802,    // E, IADDIU vi2,vi1,2
+        0x000002ff_10031004,    // delay, vi3 = vi2 + 4
+        0x400002ff_10041808,    // resume, vi4 = vi3 + 8
+        0x000002ff_8000033c,    // NOP
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        setup.micro[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    m.io.vif_fifo(0x10005000, 0x14000000_02000005_03000002)
+        .unwrap();
+    let vu = &m.io.setup[1].vu;
+    assert_eq!(vu.pc, 5);
+    assert_eq!(vu.vi[..5], [0, 1, 3, 7, 0]);
+    m.io.vif_fifo(0x10005000, 0x17000000).unwrap();
+    let vu = &m.io.setup[1].vu;
+    assert_eq!((vu.pc, vu.vi[4], vu.top), (7, 15, 7));
+}
+
+#[test]
+fn vector_division_saturates_without_propagating_nan() {
+    assert_eq!(vu0::divide(0., 0.), f32::MAX.to_bits());
+    assert_eq!(vu0::divide(1., -0.), (-f32::MAX).to_bits());
+    assert_eq!(vu0::finite(1), 0);
 }

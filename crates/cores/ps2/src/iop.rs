@@ -293,10 +293,11 @@ impl Iop {
         let delay = std::mem::take(&mut self.delay);
         self.tick_dma(mem, io)?;
         let done = self.sound.transfer_dma(mem)?;
-        if done & 1 != 0 && self.dma[1] & (1 << 20) != 0 {
+        let stream1_done = self.sound.tick(mem)?;
+        if (self.sound.finish_stream0() || done & 1 != 0) && self.dma[1] & (1 << 20) != 0 {
             self.dma[1] |= 1 << 28;
         }
-        if (self.sound.tick(mem)? || done & 2 != 0) && self.dma[5] & 0x10000 != 0 {
+        if (stream1_done || done & 2 != 0) && self.dma[5] & 0x10000 != 0 {
             self.dma[5] |= 1 << 24;
         }
         if self.usb.tick(mem)? {

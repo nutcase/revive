@@ -54,6 +54,8 @@ impl Spu {
 pub(super) struct Sound {
     #[serde(skip)]
     pub spu: Spu,
+    #[serde(skip)]
+    pub stream0: [u32; 2],
     dma: [u32; 3],
     volumes: [u16; 8],
     admas: u16,
@@ -70,6 +72,12 @@ impl Sound {
     pub fn valid(&self) -> bool {
         (self.spu.regs.is_empty() || self.spu.regs.len() == 2048)
             && (self.spu.ram.is_empty() || self.spu.ram.len() == RAM_BYTES)
+            && self.stream0[0] <= self.stream0[1]
+            && self.stream0[1] <= 0x80000
+            && (self.stream0 == [0, 0]
+                || (self.stream0[0] < self.stream0[1]
+                    && self.stream0[1].is_multiple_of(256)
+                    && self.spu.dma4[0] <= 0x200000 - self.stream0[1] * 4))
             && self.phase < 768
             && self.position <= self.length
             && self.length <= 0x80000
@@ -130,7 +138,28 @@ impl Sound {
             0x1f801404 => self.spu.bus[0] = value,
             0x1f801414 => self.spu.bus[1] = value,
             0x1f801014 => self.spu.bus[2] = value,
-            0x1f8010c0..=0x1f8010c8 => self.spu.dma4[(p as usize >> 2) & 3] = value,
+            0x1f8010c0..=0x1f8010c8 => {
+                if p == 0x1f8010c0 && self.stream0[0] < self.stream0[1] {
+                    return Err("active SPU2 DMA4 address changed".into());
+                }
+                self.spu.dma4[(p as usize >> 2) & 3] = value;
+                if p == 0x1f8010c8 {
+                    self.stream0 = [0; 2];
+                    if value & START != 0 && self.spu.get(0x1b0) & 1 != 0 {
+                        let [a, b, _] = self.spu.dma4;
+                        let n = (b >> 16) * (b & 65535);
+                        if value & 1 == 0
+                            || n == 0
+                            || n > 0x80000
+                            || !n.is_multiple_of(256)
+                            || a > 0x200000 - n * 4
+                        {
+                            return Err("invalid SPU2 DMA4 stream".into());
+                        }
+                        self.stream0[1] = n;
+                    }
+                }
+            }
             0x1f9001ac | 0x1f9005ac => self.spu.transfer(
                 ((p >> 10) & 1) as usize,
                 &mut (value as u16).to_le_bytes(),
@@ -147,6 +176,9 @@ impl Sound {
         let mut done = 0;
         for core in 0..2 {
             let dma = if core == 0 {
+                if self.stream0[0] < self.stream0[1] {
+                    continue;
+                }
                 &mut self.spu.dma4
             } else if self.position < self.length {
                 continue;
@@ -179,7 +211,7 @@ impl Sound {
         Ok(done)
     }
     pub fn quiet_ticks(&self) -> u32 {
-        if self.spu.dma4[2] & START != 0
+        if self.spu.dma4[2] & START != 0 && self.stream0[0] == self.stream0[1]
             || (self.dma[2] & START != 0 && self.position == self.length)
         {
             return 0;
@@ -197,7 +229,18 @@ impl Sound {
             return Ok(false);
         }
         self.phase = 0;
-        let mut pair = [0; 2];
+        let mut pair = [0i16; 2];
+        if self.stream0[0] < self.stream0[1] && self.spu.get(0x1b0) & 1 != 0 {
+            let pos = self.stream0[0];
+            let base = 0x1c000000 + self.spu.dma4[0] + (pos / 256) * 1024 + (pos % 256) * 2;
+            for (ch, dst) in pair.iter_mut().enumerate() {
+                let sample = i16::from_le_bytes(mem.read(base + ch as u32 * 512)?) as i64;
+                let master = i64::from(self.spu.get(0x760 + ch * 2).min(0x3fff));
+                let input = i64::from(self.spu.get(0x76c + ch * 2) as i16);
+                *dst = ((sample * master * input) >> 29) as i16;
+            }
+            self.stream0[0] += 1;
+        }
         let active = self.position < self.length && self.admas & 2 != 0;
         if active && !self.muted {
             let base =
@@ -206,7 +249,7 @@ impl Sound {
                 let sample = i16::from_le_bytes(mem.read(base + ch as u32 * 512)?) as i64;
                 let master = i64::from(self.volumes[ch].min(0x3fff));
                 let input = i64::from(self.volumes[6 + ch] as i16);
-                *dst = ((sample * master * input) >> 29) as i16;
+                *dst = dst.saturating_add(((sample * master * input) >> 29) as i16);
             }
         }
         if active {
@@ -221,6 +264,16 @@ impl Sound {
             return Ok(true);
         }
         Ok(false)
+    }
+    pub fn finish_stream0(&mut self) -> bool {
+        if self.stream0[1] != 0 && self.stream0[0] == self.stream0[1] {
+            self.spu.dma4[0] += self.stream0[1] * 4;
+            self.spu.dma4[2] &= !START;
+            self.stream0 = [0; 2];
+            true
+        } else {
+            false
+        }
     }
     pub fn muted(&self) -> bool {
         self.muted

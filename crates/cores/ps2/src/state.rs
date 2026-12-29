@@ -11,7 +11,8 @@ pub const CARD_LIMIT: u64 = 10 * 1024 * 1024;
 const CARD: &[u8; 8] = b"RVPS2MC1";
 const STATE_V1: &[u8; 8] = b"RVPS2ST1";
 const STATE_V2: &[u8; 8] = b"RVPS2ST2";
-const STATE: &[u8; 8] = b"RVPS2ST3";
+const STATE_V3: &[u8; 8] = b"RVPS2ST3";
+const STATE: &[u8; 8] = b"RVPS2ST4";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -25,36 +26,81 @@ pub(super) mod bytes {
     }
 }
 
+type StripData = [([u32; 3], u32); 2];
+
+// Keep the v3 layout intact. The v4 suffix is serialized by reference
+// above the compressor so that saving never clones large device buffers.
+#[derive(serde::Deserialize)]
+struct DevicesV4 {
+    ipu: crate::ipu::Ipu,
+    units: [(crate::vu1::Vu1, crate::vu0::Control); 2],
+    control: crate::vu0::Control,
+    gs: (u64, [u32; 3], bool, std::collections::BTreeMap<u16, u16>),
+    stream: Option<[u32; 2]>,
+    flags: (u16, [u16; 2]),
+    raster: (u64, [u64; 2], crate::gs::Depth, StripData),
+    stick: [i16; 2],
+}
+
 impl Machine {
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
         let mut header = STATE.to_vec();
         header.extend_from_slice(&Sha256::digest(&self.mem.rom));
         let mut stream = ZlibEncoder::new(header, Compression::fast());
+        let mut vertices = StripData::default();
+        for (dst, v) in vertices.iter_mut().zip(&self.gs.strip) {
+            *dst = (v.stq, v.z);
+        }
         bincode::options()
             .with_limit(LIMIT)
             .serialize_into(
                 &mut stream,
                 &(
                     (
-                        self,
-                        &self.vu0,
-                        &self.io.spr,
-                        &self.io.vif1,
-                        self.gs.busdir,
-                        self.gs.frame,
-                        self.iop.as_ref().map(|i| &i.drive.sub),
+                        (
+                            self,
+                            &self.vu0,
+                            &self.io.spr,
+                            &self.io.vif1,
+                            self.gs.busdir,
+                            self.gs.frame,
+                            self.iop.as_ref().map(|i| &i.drive.sub),
+                        ),
+                        self.fpu_acc,
+                        (&self.io.setup, &self.io.vif0),
+                        self.cop0.counters,
+                        self.vu0.random,
+                        self.vu0.acc,
+                        self.vu0.q,
+                        &self.gs.strip,
+                        self.gs.blend(),
+                        self.iop
+                            .as_ref()
+                            .map(|i| (&i.sound.spu, i.timer4, &i.sio2.pad, i.sio2.dma)),
                     ),
-                    self.fpu_acc,
-                    (&self.io.setup, &self.io.vif0),
-                    self.cop0.counters,
-                    self.vu0.random,
-                    self.vu0.acc,
-                    self.vu0.q,
-                    &self.gs.strip,
-                    self.gs.blend(),
-                    self.iop
-                        .as_ref()
-                        .map(|i| (&i.sound.spu, i.timer4, &i.sio2.pad, i.sio2.dma)),
+                    (
+                        &self.io.ipu,
+                        self.io.setup.each_ref().map(|s| (&s.vu, s.vu.vf.control())),
+                        self.vu0.control(),
+                        (
+                            self.gs.trxpos,
+                            self.gs.stq,
+                            self.gs.scan,
+                            &self.gs.state.pitches,
+                        ),
+                        self.iop.as_ref().map(|i| i.sound.stream0),
+                        (
+                            self.vu0.status,
+                            self.io.setup.each_ref().map(|s| s.vu.vf.status),
+                        ),
+                        (
+                            self.gs.state.tex1,
+                            self.gs.state.clamp,
+                            &self.gs.state.depth,
+                            vertices,
+                        ),
+                        self.iop.as_ref().map(|i| i.sio2.stick).unwrap_or_default(),
+                    ),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -64,6 +110,7 @@ impl Machine {
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 40
             || !(data.starts_with(STATE)
+                || data.starts_with(STATE_V3)
                 || data.starts_with(STATE_V2)
                 || data.starts_with(STATE_V1))
             || data[8..40] != Sha256::digest(&self.mem.rom)[..]
@@ -85,6 +132,7 @@ impl Machine {
         } else {
             // Version 3 extends the v2 body without changing any embedded
             // layouts, so older snapshots restore with reset peripheral state.
+            let mut extra: Option<DevicesV4> = None;
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
                     let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
@@ -100,6 +148,10 @@ impl Machine {
                         [0; 2],
                         None,
                     )
+                } else if data.starts_with(STATE) {
+                    let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    extra = Some(ext);
+                    body
                 } else {
                     codec.deserialize(&raw).map_err(|e| e.to_string())?
                 };
@@ -121,7 +173,50 @@ impl Machine {
             machine.vu0.q = q;
             machine.gs.strip = strip;
             machine.gs.set_blend(blend);
-            if data.starts_with(STATE) {
+            if let Some(DevicesV4 {
+                ipu,
+                units,
+                control,
+                gs,
+                stream,
+                flags: (status, vu_status),
+                raster: (tex1, clamp, depth, vertices),
+                stick,
+            }) = extra
+            {
+                machine.vu0.status = status;
+                machine.gs.state.tex1 = tex1;
+                machine.gs.state.clamp = clamp;
+                machine.gs.state.depth = depth;
+                for (v, (stq, z)) in machine.gs.strip.iter_mut().zip(vertices) {
+                    v.stq = stq;
+                    v.z = z;
+                }
+                machine.io.ipu = ipu;
+                for ((s, (vu, regs)), status) in
+                    machine.io.setup.iter_mut().zip(units).zip(vu_status)
+                {
+                    s.vu = vu;
+                    s.vu.vf.set_control(regs);
+                    s.vu.vf.status = status;
+                }
+                machine.vu0.set_control(control);
+                (
+                    machine.gs.trxpos,
+                    machine.gs.stq,
+                    machine.gs.scan,
+                    machine.gs.state.pitches,
+                ) = gs;
+                match (&mut machine.iop, stream) {
+                    (Some(iop), Some(s)) => {
+                        iop.sound.stream0 = s;
+                        iop.sio2.stick = stick;
+                    }
+                    (None, None) => (),
+                    _ => return Err("Invalid SPU2 stream state".into()),
+                }
+            }
+            if data.starts_with(STATE) || data.starts_with(STATE_V3) {
                 match (&mut machine.iop, devices) {
                     (Some(iop), Some((spu, timer, pad, dma))) => {
                         iop.sound.spu = spu;
@@ -144,11 +239,15 @@ impl Machine {
             }
             machine
         };
+        if !data.starts_with(STATE) {
+            next.gs.stq[2] = 1.0f32.to_bits();
+        }
         if next.mem.ram.len() != RAM_BYTES
             || next.mem.iop_ram.len() != 0x200000
             || next.mem.scratch.len() != 0x4000
             || next.phase >= 8
             || !next.io.setup.iter().enumerate().all(|(i, v)| v.valid(i))
+            || !next.io.ipu.valid()
             || !next.gs.valid()
             || !next.cop0.valid()
             || next.iop.is_some() != self.iop.is_some()

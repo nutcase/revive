@@ -233,7 +233,7 @@ impl CoreInstance {
             Self::MegaDrive(adapter) => adapter.set_stick(player, x, y),
             Self::Pce(adapter) => adapter.set_stick(player, x, y),
             Self::PlayStation(adapter) => adapter.set_stick(player, x, y),
-            Self::PlayStation2(_) => {}
+            Self::PlayStation2(adapter) => adapter.set_stick(player, x, y),
             Self::Nintendo64(adapter) => adapter.set_stick(player, x, y),
             Self::GameBoy(adapter) => adapter.set_stick(player, x, y),
             Self::GameBoyAdvance(adapter) => adapter.set_stick(player, x, y),

@@ -32,6 +32,37 @@ fn mul_div(op: u32, x: u32, y: u32) -> (u64, u64) {
 
 fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
     let result = match (op & 63, (op >> 6) & 31) {
+        (kind @ (0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f), shift) => {
+            // Parallel logical / arithmetic shifts never carry between lanes.
+            let width = if kind & 8 == 0 { 16 } else { 32 };
+            let shift = shift & (width - 1);
+            let mask = (1u128 << width) - 1;
+            let mut out = 0;
+            for bit in (0..128).step_by(width as usize) {
+                let x = (y >> bit) & mask;
+                let value = match kind & 3 {
+                    0 => x << shift,
+                    2 => x >> shift,
+                    _ => ((x << (128 - width)) as i128 >> (128 - width + shift)) as u128,
+                };
+                out |= (value & mask) << bit;
+            }
+            out
+        }
+        (0x08, sub @ (19 | 23 | 27)) => {
+            // PPACW/H/B concatenate even lanes of RT then RS.
+            let width = 32 >> ((sub - 19) / 4);
+            let mask = (1u128 << width) - 1;
+            let compact = |a: u128| {
+                (0..64 / width).fold(0u128, |v, i| {
+                    v | (((a >> (i * width * 2)) & mask) << (i * width))
+                })
+            };
+            compact(y) | (compact(x) << 64)
+        }
+        (0x09, 31) => {
+            (y & (!0u128 << 96)) | ((y >> 32) & u64::MAX as u128) | ((y & 0xffffffff) << 64)
+        } // PROT3W
         (0x09, 18) => x & y,                                   // PAND
         (0x09, 19) => x ^ y,                                   // PXOR
         (0x29, 18) => x | y,                                   // POR
@@ -117,6 +148,9 @@ impl Machine {
             return Err(format!("unaligned {N}-byte load at {addr:#010x}"));
         }
         let p = self.cop0.translate(addr, false)?;
+        if N == 8 && (0x10002000..0x10002038).contains(&p) {
+            return Ok(u64::from(self.io.read(p)?) | (u64::from(self.io.read(p + 4)?) << 32));
+        }
         if N == 4 && p >> 16 == 0x1000 {
             return self.io.read(p).map(u64::from);
         }
@@ -140,7 +174,10 @@ impl Machine {
             self.gs.reset_fifo();
             return Ok(());
         }
-        if (size == 4 && p >> 16 == 0x1000) || (size == 1 && p == 0x1000_f180) {
+        if (size == 8 && (0x10002000..=0x10002038).contains(&p))
+            || (size == 4 && p >> 16 == 0x1000)
+            || (size == 1 && p == 0x1000_f180)
+        {
             return self.io.write(p, value as u32);
         }
         self.mem.write(p, &value.to_le_bytes()[..size])
@@ -358,20 +395,22 @@ impl Machine {
             17 if rs == 16 || rs == 20 => {
                 // Approximate scalar COP1 arithmetic with host single precision.
                 let fd = ((op >> 6) & 31) as usize;
-                let s = f32::from_bits(self.fpu[rd]);
-                let t = f32::from_bits(self.fpu[rt]);
+                use crate::vu0::{divide, finite, number};
+                let s = number(self.fpu[rd]);
+                let t = number(self.fpu[rt]);
                 self.fpu[fd] = match (rs, op & 63) {
                     (20, 32) => (self.fpu[rd] as i32 as f32).to_bits(),
-                    (16, 0) => (s + t).to_bits(),
-                    (16, 1) => (s - t).to_bits(),
-                    (16, 2) => (s * t).to_bits(),
-                    (16, 3) => (s / t).to_bits(),
+                    (16, 0) => finite((s + t).to_bits()),
+                    (16, 1) => finite((s - t).to_bits()),
+                    (16, 2) => finite((s * t).to_bits()),
+                    (16, 3) => divide(s, t),
+                    (16, 0x16) => divide(s, t.abs().sqrt()),
                     (16, 4) => t.abs().sqrt().to_bits(),
-                    (16, 5) => s.abs().to_bits(),
-                    (16, 6) => s.to_bits(),
-                    (16, 7) => (-s).to_bits(),
+                    (16, 5) => self.fpu[rd] & 0x7fffffff,
+                    (16, 6) => self.fpu[rd],
+                    (16, 7) => self.fpu[rd] ^ 0x80000000,
                     (16, f @ (0x18..=0x1a | 0x1c..=0x1f)) => {
-                        let acc = f32::from_bits(self.fpu_acc);
+                        let acc = number(self.fpu_acc);
                         let value = match f {
                             0x18 => s + t,
                             0x19 => s - t,
@@ -380,10 +419,10 @@ impl Machine {
                             _ => acc - s * t,
                         };
                         if !matches!(f, 0x1c | 0x1d) {
-                            self.fpu_acc = value.to_bits();
+                            self.fpu_acc = finite(value.to_bits());
                             return Ok(false);
                         }
-                        value.to_bits()
+                        finite(value.to_bits())
                     }
                     (16, 36) => s as i32 as u32,
                     (16, f @ (48 | 50 | 52 | 54)) => {
@@ -419,13 +458,60 @@ impl Machine {
                 }
                 return Ok(false);
             }
+            0x12 if matches!(rs, 2 | 6) && matches!(rd, 0..=18 | 20..=22) && op & 0x7fe == 0 => {
+                if rs == 2 {
+                    let val = match rd {
+                        16 => u32::from(self.vu0.status),
+                        17 => u32::from(self.vu0.mac),
+                        18 => self.vu0.clip,
+                        20 => self.vu0.random | 0x3f800000,
+                        21 => self.vu0.i,
+                        22 => self.vu0.q,
+                        _ => u32::from(self.io.setup[0].vu.vi[rd]),
+                    };
+                    self.write64(rt, sx(val));
+                } else {
+                    match rd {
+                        16 => self.vu0.status = self.vu0.status & 63 | b as u16 & 0xfc0,
+                        17 => self.vu0.mac = b as u16,
+                        18 => self.vu0.clip = b as u32 & 0xffffff,
+                        20 => self.vu0.random = b as u32 & 0x7fffff,
+                        21 => self.vu0.i = b as u32,
+                        22 => self.vu0.q = b as u32,
+                        0 => (),
+                        _ => self.io.setup[0].vu.vi[rd] = b as u16,
+                    }
+                }
+                return Ok(false);
+            }
             0x12 if (rs == 2 && rd == 29 || matches!(rs, 2 | 6) && rd == 28) && op & 0x7fe == 0 => {
                 // FBRST reset/force-break strobes self-clear. VU1 is idle.
                 if rs == 2 {
                     self.write64(rt, 0);
-                } else if b & 2 != 0 {
-                    self.vu0 = Default::default();
+                } else {
+                    for (id, setup) in self.io.setup.iter_mut().enumerate() {
+                        if b & (2 << (id * 8)) != 0 {
+                            setup.vu.pc = 0;
+                            setup.vu.vi = [0; 16];
+                            setup.vu.vf = Default::default();
+                            if id == 0 {
+                                self.vu0 = Default::default();
+                            }
+                        }
+                    }
                 }
+                return Ok(false);
+            }
+            0x12 if rs >= 16 && matches!(op & 63, 56 | 57) => {
+                let setup = &mut self.io.setup[0];
+                std::mem::swap(&mut setup.vu.vf, &mut self.vu0);
+                let res = setup.vu.run(
+                    &setup.micro,
+                    &mut setup.data,
+                    (op & 1 == 0).then_some((op >> 6) as u16),
+                );
+                std::mem::swap(&mut setup.vu.vf, &mut self.vu0);
+                res?;
                 return Ok(false);
             }
             0x12 if rs >= 16 => {
@@ -483,7 +569,7 @@ impl Machine {
                         *lo = sx(sum as u32);
                         self.write64(rd, sx(sum as u32));
                     }
-                    0x08 | 0x09 | 0x28 | 0x29 => {
+                    0x08 | 0x09 | 0x28 | 0x29 | 0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f => {
                         let value = packed(op, self.regs[rs], self.regs[rt], self.sa)?;
                         if rd != 0 {
                             self.regs[rd] = value;
@@ -531,6 +617,8 @@ impl Machine {
                 let base = self.cop0.translate(addr & !15, true)?;
                 if matches!(base, 0x10004000 | 0x10005000) {
                     self.io.vif_fifo(base, self.regs[rt])?;
+                } else if base == 0x10007010 {
+                    self.io.ipu.push(self.regs[rt])?;
                 } else if base == GIF_FIFO {
                     self.gs.push(self.regs[rt])?;
                 } else {

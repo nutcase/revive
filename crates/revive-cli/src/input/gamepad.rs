@@ -116,6 +116,9 @@ impl FrameInput {
                 self.press(V::Z);
             }
         } else {
+            if system == SystemKind::PlayStation2 {
+                self.stick = deadzone(x, y);
+            }
             self.digital_axes(x, y, [V::Left, V::Right, V::Up, V::Down]);
             if matches!(system, SystemKind::PlayStation | SystemKind::PlayStation2) {
                 if assignments.trigger(Axis::TriggerLeft, pad) {
@@ -261,6 +264,9 @@ mod tests {
                 assert!(frame.stick.0 > 0 && frame.stick.1 < 0);
                 assert_eq!(frame.buttons, [false; INPUT_BUTTONS.len()]);
             } else {
+                if system == SystemKind::PlayStation2 {
+                    assert!(frame.stick.0 > 0 && frame.stick.1 < 0);
+                }
                 assert!(
                     frame.buttons[button_index(V::Right)] && frame.buttons[button_index(V::Up)]
                 );

@@ -1,0 +1,251 @@
+//! Synchronous VU1 micro mode. Addresses are instruction or vector indices.
+use crate::vu0::Vu0;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Vu1 {
+    pub vf: Vu0,
+
+    pub vi: [u16; 16],
+    pub pc: u16,
+    pub top: u16,
+    pub itop: u16,
+    pub dbf: bool,
+    pub partial: u128,
+    pub parts: u8,
+    pub cycle: u16,
+    pub pack: u8,
+    pub gif: Vec<u128>,
+}
+
+impl Vu1 {
+    pub fn valid(&self, id: usize) -> bool {
+        self.pc < (512 << (id * 2))
+            && self.vi[0] == 0
+            && self.gif.len() <= 16384
+            && self.pack & 3 < 3
+            && self.parts < 4
+            && self.cycle <= 256
+    }
+    pub fn run(
+        &mut self,
+        code: &[u8],
+        data: &mut Vec<u8>,
+        start: Option<u16>,
+    ) -> Result<(), String> {
+        if !matches!(code.len(), 4096 | 16384) {
+            return Err("VU micro memory empty".into());
+        }
+        let pc_mask = (code.len() / 8 - 1) as u16;
+        if let Some(addr) = start {
+            self.pc = addr & pc_mask;
+        }
+        if data.is_empty() {
+            data.resize(code.len(), 0);
+        }
+        let mut end = false;
+        let mut target = None;
+        for _ in 0..65536 {
+            let pc = self.pc;
+            let at = usize::from(pc) * 8;
+            let pair = u64::from_le_bytes(code[at..at + 8].try_into().unwrap());
+            let lo = pair as u32;
+            let hi = (pair >> 32) as u32;
+            self.pc = target.take().unwrap_or((pc + 1) & pc_mask);
+            let old_clip = self.vf.clip;
+            let old_mac = self.vf.mac;
+            let old_s = self.vf.read((lo >> 11 & 31) as usize);
+            self.vf
+                .execute(hi)
+                .map_err(|e| format!("VU upper at {pc:#05x}: {e}"))?;
+            if hi >> 31 != 0 {
+                self.vf.i = lo;
+            } else {
+                let s = (lo >> 11 & 31) as usize;
+                let t = (lo >> 16 & 31) as usize;
+                let is = self.vi[s & 15];
+                let it = self.vi[t & 15];
+                let imm = ((lo << 21) as i32 >> 21) as u16;
+                let mask = (data.len() / 16 - 1) as u16;
+                let branch = |v: u16| Some((pc + 1).wrapping_add(v) & pc_mask);
+                let auto = lo >> 25 == 64 && matches!(lo & 2047, 0x37c..=0x37f);
+                let indirect = lo >> 25 == 64 && matches!(lo & 2047, 0x3fe | 0x3ff);
+                let kind = if auto {
+                    lo & 1
+                } else if indirect {
+                    4 + (lo & 1)
+                } else {
+                    lo >> 25
+                };
+                let imm = if auto || indirect { 0 } else { imm };
+                let addr = |v: u16| usize::from(v.wrapping_add(imm) & mask) * 16;
+                match kind {
+                    0 | 1 => {
+                        let load = kind == 0;
+                        let base = if load { s & 15 } else { t & 15 };
+                        let mut ptr = self.vi[base];
+                        if auto {
+                            if lo & 2 != 0 {
+                                ptr = ptr.wrapping_sub(1);
+                                self.vi[base] = ptr;
+                            } else {
+                                self.vi[base] = ptr.wrapping_add(1);
+                            }
+                        }
+                        let off = addr(ptr);
+                        let mut bits = (if load { self.vf.read(t) } else { old_s }).to_le_bytes();
+                        for i in 0..4 {
+                            if lo & (1 << (24 - i)) == 0 {
+                                continue;
+                            }
+                            let a = &mut bits[i * 4..i * 4 + 4];
+                            let b = &mut data[off + i * 4..off + i * 4 + 4];
+                            if load {
+                                a.copy_from_slice(b)
+                            } else {
+                                b.copy_from_slice(a)
+                            }
+                        }
+                        if load {
+                            self.vf.write(t, u128::from_le_bytes(bits));
+                        }
+                    }
+                    8 | 9 => {
+                        let n = ((lo >> 10) & 0x7800 | (lo & 2047)) as u16;
+                        self.vi[t & 15] = if lo >> 25 == 8 {
+                            is.wrapping_add(n)
+                        } else {
+                            is.wrapping_sub(n)
+                        };
+                    }
+                    0x10 => self.vi[1] = u16::from(old_clip == lo & 0xffffff),
+                    0x11 => self.vf.clip = lo & 0xffffff,
+                    0x12 => self.vi[1] = u16::from(old_clip & lo & 0xffffff != 0),
+                    0x13 => self.vi[1] = u16::from((old_clip | lo) & 0xffffff == 0xffffff),
+                    0x1c => self.vi[t & 15] = old_clip as u16 & 4095,
+                    0x1a => self.vi[t & 15] = is & old_mac,
+                    0x21 | 0x25 => {
+                        self.vi[t & 15] = (pc + 2) & pc_mask;
+                        target = if lo >> 25 == 0x21 {
+                            branch(imm)
+                        } else {
+                            Some(is & pc_mask)
+                        };
+                    }
+                    0x24 => target = Some(is & pc_mask),
+                    0x2c..=0x2f => {
+                        if match lo >> 25 {
+                            0x2c => (is as i16) < 0,
+                            0x2d => (is as i16) > 0,
+                            0x2e => (is as i16) <= 0,
+                            _ => (is as i16) >= 0,
+                        } {
+                            target = branch(imm)
+                        }
+                    }
+                    4 | 5 => {
+                        let read = kind == 4;
+                        let off = addr(is);
+                        for lane in 0..4 {
+                            if lo & (1 << (24 - lane)) != 0 {
+                                let b = &mut data[off + lane * 4..off + lane * 4 + 4];
+                                if read {
+                                    self.vi[t & 15] = u16::from_le_bytes([b[0], b[1]]);
+                                } else {
+                                    b.copy_from_slice(&u32::from(it).to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    0x40 if lo & 0x7ff == 0x3fd => {
+                        self.vi[t & 15] = (old_s >> (32 * (lo >> 21 & 3))) as u16
+                    }
+                    0x40 if lo & 0x7ff == 0x3fc => {
+                        let mut v = self.vf.read(t);
+                        for lane in 0..4 {
+                            if lo & (1 << (24 - lane)) != 0 {
+                                let shift = lane * 32;
+                                v = (v & !(0xffffffffu128 << shift))
+                                    | (u128::from(is as i16 as u32) << shift);
+                            }
+                        }
+                        self.vf.write(t, v);
+                    }
+                    0x40 if lo & 63 == 0x30 => {
+                        self.vi[(lo >> 6 & 15) as usize] = is.wrapping_add(it)
+                    }
+                    0x40 if lo & 63 == 0x31 => {
+                        self.vi[(lo >> 6 & 15) as usize] = is.wrapping_sub(it)
+                    }
+                    0x40 if lo & 63 == 0x32 => {
+                        self.vi[t & 15] = is.wrapping_add(((lo << 21) as i32 >> 27) as u16)
+                    }
+                    0x40 if lo & 63 == 0x34 => self.vi[(lo >> 6 & 15) as usize] = is & it,
+                    0x40 if lo & 63 == 0x35 => self.vi[(lo >> 6 & 15) as usize] = is | it,
+                    0x20 => target = branch(imm),
+                    0x28 | 0x29 => {
+                        if (is == it) == (lo >> 25 == 0x28) {
+                            target = branch(imm)
+                        }
+                    }
+                    0x40 if lo & 0x7ff == 0x33c => {
+                        let mut result = self.vf.read(t);
+                        for lane in 0..4 {
+                            if lo & (1 << (24 - lane)) != 0 {
+                                let mask = u128::from(u32::MAX) << (32 * lane);
+                                result = (result & !mask) | (old_s & mask);
+                            }
+                        }
+                        self.vf.write(t, result);
+                    }
+                    0x40 if matches!(
+                        lo & 0x7ff,
+                        0x43c | 0x43d | 0x43e | 0x43f | 0x3bc | 0x3bd | 0x3be | 0x3bf | 0x33d
+                    ) =>
+                    {
+                        self.vf.execute(lo)?
+                    }
+                    0x40 if lo & 0x7ff == 0x6bc => self.vi[t & 15] = self.top,
+                    0x40 if lo & 0x7ff == 0x6bd => self.vi[t & 15] = self.itop,
+                    0x40 if data.len() == 16384 && lo & 0x7ff == 0x6fc => self.kick(data, is)?,
+                    _ => return Err(format!("VU lower at {pc:#05x}: {lo:#010x}")),
+                }
+                self.vi[0] = 0;
+            }
+            if end {
+                return Ok(());
+            }
+            end = hi & (1 << 30) != 0;
+        }
+        Err(format!("VU1 exceeded instruction budget at {:#x}", self.pc))
+    }
+
+    fn kick(&mut self, data: &[u8], start: u16) -> Result<(), String> {
+        let mut remaining = 0;
+        let mut end = false;
+        for i in 0..1024 {
+            let at = ((usize::from(start) + i) & 1023) * 16;
+            let q = u128::from_le_bytes(data[at..at + 16].try_into().unwrap());
+            if remaining == 0 {
+                let loops = (q & 32767) as usize;
+                let n = ((q >> 60) & 15) as usize;
+                let items = loops * if n == 0 { 16 } else { n };
+                remaining = match q >> 58 & 3 {
+                    0 => items,
+                    1 => items.div_ceil(2),
+                    _ => loops,
+                };
+                end = q & 32768 != 0;
+            } else {
+                remaining -= 1;
+            }
+            if self.gif.len() >= 16384 {
+                return Err("VU1 GIF queue overflow".into());
+            }
+            self.gif.push(q);
+            if end && remaining == 0 {
+                return Ok(());
+            }
+        }
+        Err("VU1 XGKICK missing EOP".into())
+    }
+}

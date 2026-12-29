@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 pub(super) struct Sio2 {
     pub buttons: u16,
     #[serde(skip)]
+    pub stick: [i16; 2],
+    #[serde(skip)]
     pub pad: Pad,
     #[serde(skip)]
     pub dma: [[u32; 3]; 2],
@@ -23,7 +25,7 @@ pub(super) struct Pad {
 }
 
 impl Pad {
-    fn reply(&mut self, buttons: u16, request: &[u8]) -> Option<[u8; 21]> {
+    fn reply(&mut self, buttons: u16, stick: [i16; 2], request: &[u8]) -> Option<[u8; 21]> {
         let [1, command, _, args @ ..] = request else {
             return None;
         };
@@ -45,7 +47,8 @@ impl Pad {
             }
             result[3..5].copy_from_slice(&(!buttons).to_le_bytes());
             if self.analog {
-                result[5..9].fill(128);
+                result[5..7].fill(128);
+                result[7..9].copy_from_slice(&stick.map(|v| ((v as i32 + 32768) >> 8) as u8));
             }
             if self.pressure && *command == 0x42 {
                 for (dst, bit) in result[9..]
@@ -143,7 +146,8 @@ impl Sio2 {
                             ));
                         }
                         let reply = if desc & 3 == 0 {
-                            self.pad.reply(self.buttons, &data.make_contiguous()[..tx])
+                            self.pad
+                                .reply(self.buttons, self.stick, &data.make_contiguous()[..tx])
                         } else {
                             None
                         };
@@ -192,6 +196,19 @@ impl Sio2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analog_poll_maps_signed_left_stick_and_centers_right() {
+        let mut pad = Pad {
+            analog: true,
+            ..Pad::default()
+        };
+        for (axes, expected) in [([i16::MIN, i16::MAX], [0, 255]), ([0, -16384], [128, 64])] {
+            let reply = pad.reply(0, axes, &[1, 0x42, 0]).unwrap();
+            assert_eq!(reply[1], 0x73);
+            assert_eq!(reply[5..7], [128; 2]);
+            assert_eq!(reply[7..9], expected);
+        }
+    }
     #[test]
     fn configure_pressure_mode_then_poll_through_padded_dma() {
         let mut s = Sio2::default();

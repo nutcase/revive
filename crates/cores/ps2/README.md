@@ -130,12 +130,12 @@ Use `REVIVE_PS2_BIOS` to select the rebuilt ROM if keeping older builds.
 The original pad-only ROM lacks these extensions. The IOP still probes
 an unsupported CDVD subcommand and the newer pad service ID before fallback.
 
-- The guest streaming driver supplies stereo PCM through SPU2 core 1
-  AutoDMA. DMA7 alternates buffers on completion interrupts. The core
+- AutoDMA on SPU2 cores 0 and 1 streams stereo PCM via DMA4 and DMA7.
+  Streaming transfers raise completion interrupts at the PCM rate. The core
   emits a signed 16-bit stereo pair every 768 IOP ticks (48 kHz).
   RetroRegen's SOUND TEST exercises this path. CPU-heavy sections can
   fall below real time and cause gaps in host playback.
-- DMA4 and non-streaming DMA7 share 2 MiB of SPU2 RAM. These transfers
+- Non-streaming DMA4 and DMA7 share 2 MiB of SPU2 RAM. These transfers
   complete on the next IOP tick. Sample voice playback is unavailable.
 - The emulator-only MCSERV mailbox at IOP physical address `0x1f808400`
   implements file operations on a private 8 MiB volume in slot 1.
@@ -148,6 +148,9 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 4 adds VU execution state, partial GIF transfers, the IPU FIFO
+  and decoded output, GS depth and texture state, the left stick and
+  SPU2 core 0 streaming. Older versions default these fields on load.
   Version 3 snapshots add the coprocessor accumulators, VIF uploads,
   GS strip and blend state, SPU2 RAM, timer 4 and pad negotiation.
   Version 2 snapshots include VU0 registers, DMA channels 1, 8 and 9,
@@ -236,23 +239,31 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   interrupts, frame counter and HCCA frame writes. There is no endpoint
   processing, USB device emulation or host USB access. SIO2 separately
   supports one pad on port 0 with FIFO and DMA transfers. Direct polls
-  support configuration, centered analog axes and binary pressure values.
+  support configuration, left-stick axes and binary pressure values.
   The firmware's built-in pad RPC service remains digital.
-- VIF0 and VIF1 support a subset of DMA source chains, MPG uploads and
-  unmasked V4-32 UNPACK with equal cycle lengths. MSCAL stops execution.
-  Channel 1 supports aligned
-  DIRECT packets and reverse transfers for linear GS readback. Flat sprites
-  also write to the configured frame buffer. GIF accepts direct SQ, normal
-  DMA and channel 2 source chains with REFE, CNT, NEXT, REF and END.
-  It handles a subset of PACKED, REGLIST and IMAGE packets. The GS draws
-  sprites and affine triangle strips with nearest sampling and approximate
-  alpha blending to one RGB surface. Linear texture storage covers parts
-  of PSMCT24, PSMCT32, PSMT8, PSMT4, PSMT4HL and PSMT4HH with approximate
-  CSM1 palette lookup. Display timing, clipping
-  and FINISH are approximate. Full VRAM scanout, depth testing, context
-  switching, VU microprograms, ADPCM voices and effects are still missing.
+- VIF0 and VIF1 handle MPG and unmasked V2-16 and V4-32/16/8 UNPACK
+  with sign extension and destination skipping. VIF1 MSCAL, MSCALF and
+  MSCNT run microcode synchronously. The interpreter handles a subset
+  of vector pairs, integer branches, delay slots, double buffering and
+  XGKICK. It has an instruction limit and no pipeline timing model.
+  VU0 can also run uploaded code through VCALLMS.
+- Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
+  a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
+  triangles, strips and fans with affine UV or perspective STQ,
+  nearest sampling, partial alpha and depth testing, and approximate
+  blending. Linear VRAM and a separate depth buffer approximate the
+  page layout. Indexed texture reads handle some 32-bit uploads viewed
+  as PSMT4 or PSMT8. Palette lookup, clipping, contexts and scanout
+  are incomplete. Missing or incorrectly shaded surfaces are expected.
+- The IPU handles chained input on DMA4 and RGB32 output on DMA3.
+  IDEC decodes a subset of MPEG-2 intra-coded 4:2:0 slices, including
+  variable-length coefficients, inverse quantization, IDCT and color
+  conversion. Decoding assumes a complete slice at input DMA completion.
+  Inter-coded frames, BDEC and general MPEG playback are unsupported.
 
 Hardware references used for this experiment include
+[ITU-T H.262, tables B.14 and B.15](https://www.itu.int/rec/T-REC-H.262),
+[GS User's Manual, section 8.3](https://www.scribd.com/document/784545197/GS-Users-Manual),
 [PS2Tek's memory map](https://israpps.github.io/ps2tek/),
 [boot sequence](https://israpps.github.io/ps2tek/PS2/BIOS/BootProcess.html),
 [RDRAM initialization](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html),

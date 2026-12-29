@@ -114,7 +114,7 @@ fn rejects_bad_elf_headers_segments_and_entry_points() {
 fn incomplete_or_unsupported_packets_are_errors() {
     for (packet, reason) in [
         (&[TAG | 1][..], "incomplete GIF packet"),
-        (&[TAG | 1, ad(0, 3)], "unsupported GS PRIM"),
+        (&[TAG | 1, ad(0, 1)], "unsupported GS PRIM"),
         (&[TAG | 1, ad(0x55, 0)], "unsupported GS write"),
         (&[TAG | 1 | (1 << 58)], "unsupported GIF tag"),
     ] {

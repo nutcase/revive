@@ -1,4 +1,4 @@
-//! PS2 ISO boot and one digital pad. The interpreter runs on the SDL thread
+//! PS2 ISO boot and one pad. The interpreter runs on the SDL thread
 //! in short slices so even a guest waiting for hardware cannot block input.
 use crate::{
     paths::rom_stem,
@@ -23,6 +23,7 @@ pub struct Ps2Adapter {
     fields_since_save: u8,
     title: String,
     bios: PathBuf,
+    stick: (i16, i16),
     buttons: u16,
     taps: u16,
     field_start: bool,
@@ -92,6 +93,7 @@ impl Ps2Adapter {
             fields_since_save: 0,
             title: rom_stem(path),
             bios,
+            stick: (0, 0),
             buttons: 0,
             taps: 0,
             field_start: true,
@@ -132,8 +134,19 @@ impl Ps2Adapter {
             return Ok(true);
         }
         if self.field_start {
-            self.machine
-                .set_pad_buttons(self.buttons | std::mem::take(&mut self.taps));
+            let keys = self.buttons | std::mem::take(&mut self.taps);
+            self.machine.set_pad_buttons(keys);
+            let axis = |pos: u8, neg: u8| {
+                ((i16::from(keys & (1u16 << pos) != 0u16))
+                    - (i16::from(keys & (1u16 << neg) != 0u16)))
+                    * i16::MAX
+            };
+            let (x, y) = if self.stick == (0, 0) {
+                (axis(5, 7), axis(6, 4))
+            } else {
+                self.stick
+            };
+            self.machine.set_pad_stick(x, y);
         }
         let result = self.machine.run_slice(350_000).inspect_err(|error| {
             self.fault = Some(error.clone());
@@ -216,6 +229,12 @@ impl Ps2Adapter {
         }
     }
 
+    pub fn set_stick(&mut self, player: u8, x: i16, y: i16) {
+        if player == 1 {
+            self.stick = (x, y);
+        }
+    }
+
     pub fn set_button(&mut self, player: u8, button: VirtualButton, pressed: bool) {
         if player != 1 {
             return;
@@ -250,6 +269,8 @@ impl Ps2Adapter {
     pub fn release_input(&mut self) {
         self.buttons = 0;
         self.taps = 0;
+        self.stick = (0, 0);
+        self.machine.set_pad_stick(0, 0);
         self.machine.set_pad_buttons(0);
     }
 }
@@ -374,6 +395,7 @@ mod tests {
             machine: Machine::from_bios(&vec![0; ROM_BYTES]).unwrap(),
             bios: PathBuf::new(),
             title: String::new(),
+            stick: (0, 0),
             buttons: 0,
             taps: 0,
             field_start: true,
