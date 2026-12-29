@@ -5,10 +5,17 @@ use crate::{Machine, gs, memory::kernel_alias};
 impl Machine {
     // Stop before any device can change the interrupt lines or access memory.
     pub(super) fn quiet_limit(&mut self, budget: u32) -> u32 {
+        self.clock_limit(budget.min(self.io.quiet_ticks()))
+    }
+
+    pub(super) fn vif1_limit(&mut self, budget: u32) -> u32 {
+        self.clock_limit(budget.min(self.io.timer_limit()))
+    }
+
+    fn clock_limit(&mut self, budget: u32) -> u32 {
         let mut limit = budget
             .min(gs::FIELD_TICKS - 1 - self.gs.field_ticks)
-            .min(self.cop0.quiet_ticks())
-            .min(self.io.quiet_ticks());
+            .min(self.cop0.quiet_ticks());
         if self.gs.field_ticks < gs::BLANK_END {
             limit = limit.min(gs::BLANK_END - 1 - self.gs.field_ticks);
         }
@@ -37,6 +44,13 @@ impl Machine {
     // us defer those ticks up to the next event, then retire only the ticks
     // actually used before MMIO, a shared RAM write, or a branch to idle.
     pub(super) fn run_quiet(&mut self, limit: u32) -> Result<(u32, bool), String> {
+        self.run_batch::<false>(limit)
+    }
+
+    pub(super) fn run_batch<const VIF1: bool>(
+        &mut self,
+        limit: u32,
+    ) -> Result<(u32, bool), String> {
         let mut code = crate::cpu::InstructionCache::new();
         let mut elapsed = 0;
         let mut ticks = 0;
@@ -69,12 +83,26 @@ impl Machine {
                 elapsed += 1;
                 ticks += 1;
                 let pc = self.pc;
-                stopped = code
-                    .execute(self, &mut ticks)
-                    .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+                // DMA reads the current RAM contents before the EE can
+                // overwrite them. Completion can interrupt this very
+                // instruction, so retire clocks and check interrupt lines.
+                let done = VIF1
+                    && self
+                        .tick_vif1_only()
+                        .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
+                stopped = if done {
+                    self.sync_clocks(&mut ticks);
+                    self.execute_after_tick()
+                } else {
+                    code.execute(self, &mut ticks)
+                }
+                .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 exit = stopped
                     || ticks == 0
-                    || (self.pc >= 0x8000_0000 && self.pc == pc.wrapping_sub(4) && !self.delay);
+                    || (!VIF1
+                        && self.pc >= 0x8000_0000
+                        && self.pc == pc.wrapping_sub(4)
+                        && !self.delay);
                 if exit || elapsed == until {
                     break;
                 }

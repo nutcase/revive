@@ -9,8 +9,11 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 
 const MEMORY: usize = 16384;
-const QUEUED_JOBS: usize = 256;
-const QUEUED_WRITES: usize = 8192;
+// Absorb bursts of short microprograms without blocking the EE before
+// it can forward completed packets to the GS. Bound spare buffers separately.
+const QUEUED_JOBS: usize = 1024;
+const RECYCLED_BUFFERS: usize = 256;
+const QUEUED_WRITES: usize = 2048;
 // Bounds both the words held back by a slow microprogram and its successors.
 const QUEUED_OUTPUT: usize = 65536;
 const DISCONNECTED: &str = "VU1 worker disconnected";
@@ -23,20 +26,45 @@ struct Unit {
     data: Vec<u8>,
 }
 
-struct Write {
-    micro: bool,
-    at: usize,
-    word: u32,
+enum Write {
+    Word { micro: bool, at: u16, word: u32 },
+    Vector { at: u16, bytes: [u8; 16] },
+}
+
+impl Unit {
+    fn apply(&mut self, writes: &[Write], blocks: &mut super::Blocks) {
+        for write in writes {
+            match *write {
+                Write::Word { micro, at, word } => {
+                    let dst = if micro {
+                        if self.micro[at as usize..at as usize + 4] != word.to_le_bytes() {
+                            blocks.invalidate();
+                        }
+                        &mut self.micro
+                    } else {
+                        &mut self.data
+                    };
+                    let at = usize::from(at);
+                    dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                Write::Vector { at, bytes } => {
+                    let at = usize::from(at);
+                    self.data[at..at + 16].copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
 }
 
 enum Job {
     Start(Box<Unit>),
     Write(Vec<Write>),
     Run {
+        writes: Vec<Write>,
         start: Option<u16>,
         top: u16,
         itop: u16,
-        output: Sender<Output>,
+        output: SyncSender<Output>,
     },
     Sync(Sender<(Box<Unit>, Option<String>)>),
 }
@@ -50,33 +78,40 @@ enum Path {
     },
 }
 
-fn worker(jobs: Receiver<Job>) {
+fn worker(jobs: Receiver<Job>, recycle: SyncSender<Vec<Write>>) {
+    let mut blocks = super::Blocks::new();
     while let Ok(Job::Start(mut unit)) = jobs.recv() {
+        blocks.invalidate();
         // Retire nothing past a fault. Every later program reports it too.
         let mut fault: Option<String> = None;
         for job in &jobs {
             match job {
-                Job::Write(writes) if fault.is_none() => {
-                    for Write { micro, at, word } in writes {
-                        let memory = if micro {
-                            &mut unit.micro
-                        } else {
-                            &mut unit.data
-                        };
-                        memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                Job::Write(writes) => {
+                    if fault.is_none() {
+                        unit.apply(&writes, &mut blocks);
                     }
                 }
-                Job::Write(_) => {}
                 Job::Run {
+                    mut writes,
                     start,
                     top,
                     itop,
                     output,
                 } => {
+                    if !writes.is_empty() {
+                        if fault.is_none() {
+                            unit.apply(&writes, &mut blocks);
+                        }
+                        writes.clear();
+                        let _ = recycle.try_send(writes);
+                    }
                     if fault.is_none() {
                         unit.vu.top = top;
                         unit.vu.itop = itop;
-                        fault = unit.vu.run(&unit.micro, &mut unit.data, start).err();
+                        fault = unit
+                            .vu
+                            .execute::<true>(&unit.micro, &mut unit.data, start, &mut blocks)
+                            .err();
                     }
                     let gif = std::mem::take(&mut unit.vu.gif);
                     // A VIF1 reset may already have dropped the receiver.
@@ -96,6 +131,7 @@ fn worker(jobs: Receiver<Job>) {
 
 pub(crate) struct Worker {
     jobs: SyncSender<Job>,
+    recycled: Receiver<Vec<Write>>,
     // The state and memories are away. Only VIF1 registers remain local.
     busy: bool,
     batching: bool,
@@ -111,11 +147,13 @@ pub(crate) struct Worker {
 impl Worker {
     pub(crate) fn start() -> std::io::Result<Self> {
         let (jobs, input) = mpsc::sync_channel(QUEUED_JOBS);
+        let (recycle, recycled) = mpsc::sync_channel(RECYCLED_BUFFERS);
         std::thread::Builder::new()
             .name("ps2-vu1".into())
-            .spawn(move || worker(input))?;
+            .spawn(move || worker(input, recycle))?;
         Ok(Self {
             jobs,
+            recycled,
             busy: false,
             batching: false,
             writes: Vec::new(),
@@ -146,16 +184,39 @@ impl VifSetup {
     }
 
     /// Queue an unpacked word if the worker owns the VU1 memories.
+    #[inline]
     pub(crate) fn defer_write(
         &mut self,
         micro: bool,
         at: usize,
         word: u32,
     ) -> Result<bool, String> {
+        debug_assert!(at <= MEMORY - 4);
+        self.enqueue_write(Write::Word {
+            micro,
+            at: at as u16,
+            word,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn defer_vector(&mut self, at: usize, word: u128) -> Result<bool, String> {
+        debug_assert!(at <= MEMORY - 16);
+        self.enqueue_write(Write::Vector {
+            at: at as u16,
+            bytes: word.to_le_bytes(),
+        })
+    }
+
+    #[inline(always)]
+    fn enqueue_write(&mut self, write: Write) -> Result<bool, String> {
         let Some(worker) = self.worker.as_mut().filter(|w| w.busy) else {
             return Ok(false);
         };
-        worker.writes.push(Write { micro, at, word });
+        if worker.writes.capacity() == 0 {
+            worker.writes = worker.recycled.try_recv().unwrap_or_default();
+        }
+        worker.writes.push(write);
         if worker.writes.len() == QUEUED_WRITES {
             worker.flush_writes()?;
         }
@@ -185,9 +246,11 @@ impl VifSetup {
             })))?;
             worker.busy = true;
         }
-        worker.flush_writes()?;
-        let (output, result) = mpsc::channel();
+        // A program observes all preceding writes in the same queue entry.
+        let writes = std::mem::take(&mut worker.writes);
+        let (output, result) = mpsc::sync_channel(1);
         worker.send(Job::Run {
+            writes,
             start,
             top: self.vu.top,
             itop: self.vu.itop,
@@ -257,14 +320,14 @@ impl VifSetup {
     /// Forward PATH1 and PATH2 output of the previous device tick.
     pub(crate) fn forward(&mut self, gs: &mut Graphics) -> Result<(), String> {
         let mut words = std::mem::take(&mut self.vu.gif);
-        let started = self
+        let mut started = self
             .worker
             .as_mut()
             .map(|w| std::mem::take(&mut w.started))
             .unwrap_or_default();
         let mut sent = 0;
         let mut initial_words = Some(words.len());
-        for (at, output) in started {
+        for (at, output) in started.drain(..) {
             for &word in &words[sent..at] {
                 self.push_gif(gs, word)?;
             }
@@ -278,6 +341,9 @@ impl VifSetup {
         }
         for &word in &words[sent..] {
             self.push_gif(gs, word)?;
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.started = started;
         }
         // Reuse the allocation.
         words.clear();

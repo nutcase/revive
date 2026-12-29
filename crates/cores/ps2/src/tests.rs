@@ -1732,3 +1732,69 @@ fn deferred_gs_error_stops_snapshot_and_resize_invalidates_scanout() {
     assert_eq!(m.dimensions(), (4, 2));
     assert_eq!(m.rgb().len(), 24);
 }
+
+#[test]
+fn vif1_batch_reads_before_stores_and_interrupts_in_delay_slot() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.phase = 5;
+        m.regs[8] = 0x8000_1000;
+        m.regs[9] = 42;
+        m.regs[10] = 0x1000_9000;
+        // The store on tick 2 changes an already consumed word. The
+        // store on tick 3 changes a word the DMA will fetch on tick 4.
+        let mut code = [0u32; 64];
+        code[1] = 0xad09_0010;
+        code[2] = 0xad09_0030;
+        code[8] = 0x8d4b_0020; // lw t3,QWC(t2)
+        code[62] = 0x1000_0002;
+        code[63] = 0x240c_0001;
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m.mem.write(0x100c, &0x6c3f_0000u32.to_le_bytes()).unwrap();
+        m.io.write(0x1000_e000, 1).unwrap();
+        m.io.write(0x1000_e010, 2 << 16).unwrap();
+        m.io.write(0x1000_9010, 0x1000).unwrap();
+        m.io.write(0x1000_9020, 64).unwrap();
+        m.io.write(0x1000_9000, 0x101).unwrap();
+        m.cop0.write(12, 0x1041_0801);
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    assert!(fast.io.vif1_only());
+    for budget in [32, 32] {
+        assert_eq!(fast.run_slice(budget).unwrap(), SliceResult::Yield);
+        for _ in 0..budget {
+            assert!(!reference.step().unwrap());
+        }
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    }
+    assert_eq!(fast.io.setup[1].data[0], 0);
+    assert_eq!(fast.io.setup[1].data[32], 42);
+    assert_eq!(fast.regs[11], 55);
+    assert_eq!(fast.regs[12], 0);
+    assert_eq!(fast.pc(), 0xbfc0_0400);
+    assert_eq!(fast.cop0.read(14), 0x8000_00f8);
+    assert_ne!(fast.cop0.read(13) & (1 << 31), 0);
+}
+
+#[test]
+fn vif1_batch_stops_when_ee_arms_scratch_dma() {
+    let mut m = rom(&[]);
+    m.pc = 0;
+    m.next_pc = 4;
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_9010, 0x1000).unwrap();
+    m.io.write(0x1000_9020, 128).unwrap();
+    m.io.write(0x1000_9000, 0x101).unwrap();
+    m.io.write(0x1000_d010, 16).unwrap();
+    m.io.write(0x1000_d020, 1).unwrap();
+    m.mem.scratch[..4].copy_from_slice(&13u32.to_le_bytes());
+    m.regs[8] = 0x1000_d000;
+    m.regs[9] = 0x100;
+    m.mem.write(12, &0xad09_0000u32.to_le_bytes()).unwrap();
+    assert_eq!(m.run_slice(100).unwrap(), SliceResult::Break);
+    assert_eq!(m.cop0.read(9), 5);
+    assert_eq!(m.io.read(0x1000_9020).unwrap(), 123);
+}

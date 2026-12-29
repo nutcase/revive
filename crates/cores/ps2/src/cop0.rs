@@ -143,7 +143,7 @@ impl Cop0 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn translate(&mut self, addr: u32, store: bool) -> Result<u32, String> {
         self.translate_page(addr, if store { Access::Store } else { Access::Load })
     }

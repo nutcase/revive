@@ -123,56 +123,38 @@ fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
     Ok(result)
 }
 
-// A four-word instruction line and its last translated page. Both live
-// only inside a quiet interval: DMA, TLB operations and state changes always
-// start a new interval. Only main RAM is prefetched, never MMIO or IOP RAM.
+// Cache only the translated instruction page. Fetch the current word
+// directly so stores through aliases never require line invalidation.
 pub(super) struct InstructionCache {
     page: u32,
     physical: u32,
-    line: u32,
-    words: [u32; 4],
 }
 
 impl InstructionCache {
-    const INVALID: u32 = u32::MAX;
-
     pub fn new() -> Self {
         Self {
-            page: Self::INVALID,
+            page: u32::MAX,
             physical: 0,
-            line: Self::INVALID,
-            words: [0; 4],
         }
     }
 
     #[inline(always)]
     pub fn execute(&mut self, ee: &mut Machine, ticks: &mut u32) -> Result<bool, String> {
         let pc = ee.pc;
-        // Ignore only the word index, keeping alignment bits in the tag.
-        if pc & !0xc != self.line {
-            if pc & !0xffc != self.page {
-                if pc & 3 != 0 {
-                    return Err("unaligned instruction fetch".into());
-                }
-                self.page = pc & !4095;
-                self.physical = ee.cop0.fetch_address(pc)? & !4095;
+        if pc & !0xffc != self.page {
+            if pc & 3 != 0 {
+                return Err("unaligned instruction fetch".into());
             }
-            let p = self.physical | (pc & 4095);
-            if p as usize >= crate::RAM_BYTES {
-                let op = u32::from_le_bytes(ee.mem.read(p)?);
-                self.line = Self::INVALID;
-                return ee.execute_word(op, ticks);
-            }
-            self.line = pc & !15;
-            let words = ee.mem.ram.as_chunks::<4>().0.as_chunks::<4>().0;
-            self.words = words[p as usize / 16].map(u32::from_le_bytes);
+            self.page = pc & !4095;
+            self.physical = ee.cop0.fetch_address(pc)? & !4095;
         }
-        let op = self.words[(pc as usize >> 2) & 3];
-        // Even partial stores through an alias may replace the next word.
-        if matches!(op >> 26, 0x1f | 0x28..=0x2e | 0x39 | 0x3e | 0x3f) {
-            self.line = Self::INVALID;
-        }
-        ee.execute_word(op, ticks)
+        let p = self.physical | (pc & 4095);
+        let op = if (p as usize) < crate::RAM_BYTES {
+            ee.mem.ram.as_chunks::<4>().0[p as usize / 4]
+        } else {
+            ee.mem.read(p)?
+        };
+        ee.execute_word(u32::from_le_bytes(op), ticks)
     }
 }
 
@@ -201,6 +183,7 @@ impl Machine {
         }
     }
 
+    #[inline(always)]
     fn load<const N: usize>(&mut self, addr: u32, ticks: &mut u32) -> Result<u64, String> {
         if !(addr as usize).is_multiple_of(N) {
             return Err(format!("unaligned {N}-byte load at {addr:#010x}"));
@@ -231,6 +214,7 @@ impl Machine {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    #[inline(always)]
     fn store<const N: usize>(
         &mut self,
         addr: u32,
@@ -288,16 +272,13 @@ impl Machine {
         let x = a as u32;
         let y = b as u32;
         let result = match op & 63 {
-            0x02 => sx(y >> sh),
             0x03 => ((y as i32) >> sh) as u64,
             0x04 => sx(y << (x & 31)),
             0x06 => sx(y >> (x & 31)),
             0x07 => ((y as i32) >> (x & 31)) as u64,
-            0x08 | 0x09 => {
+            0x09 => {
                 self.branch(true, false, a as u32);
-                if op & 1 != 0 {
-                    self.write64(rd, sx(pc.wrapping_add(8)));
-                }
+                self.write64(rd, sx(pc.wrapping_add(8)));
                 return Ok(());
             }
             0x0a | 0x0b => {
@@ -334,12 +315,9 @@ impl Machine {
             }
             0x20 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
             0x22 => sx((x as i32).checked_sub(y as i32).ok_or("SUB overflow")? as u32),
-            0x23 => sx(x.wrapping_sub(y)),
-            0x24 => a & b,
             0x26 => a ^ b,
             0x27 => !(a | b),
             0x2a => ((a as i64) < (b as i64)) as u64,
-            0x2b => (a < b) as u64,
             0x2c => (a as i64).checked_add(b as i64).ok_or("DADD overflow")? as u64,
             0x28 => self.sa as u64,
             0x29 => {
@@ -369,6 +347,10 @@ impl Machine {
 
     pub(super) fn execute(&mut self) -> Result<bool, String> {
         self.tick_devices()?;
+        self.execute_after_tick()
+    }
+
+    pub(super) fn execute_after_tick(&mut self) -> Result<bool, String> {
         let (intc, dma) = self.io.pending();
         let pc = self.pc;
         let delay = self.delay;
@@ -416,11 +398,29 @@ impl Machine {
                 dest = rd;
                 match op & 63 {
                     0 => sx((y as u32) << ((op >> 6) & 31)),
+                    0x02 => sx((y as u32) >> ((op >> 6) & 31)),
+                    0x08 => {
+                        self.redirect(self.next_pc);
+                        self.branch(true, false, x as u32);
+                        return Ok(false);
+                    }
+                    0x23 => sx((x as u32).wrapping_sub(y as u32)),
+                    0x24 => x & y,
+                    0x2b => (x < y) as u64,
                     0x21 => sx((x as u32).wrapping_add(y as u32)),
                     0x25 => x | y,
                     0x2d => x.wrapping_add(y),
                     _ => return self.execute_other(op, ticks),
                 }
+            }
+            2 | 3 => {
+                let pc4 = self.pc.wrapping_add(4);
+                self.redirect(self.next_pc);
+                if kind == 3 {
+                    self.write64(31, sx(pc4.wrapping_add(4)));
+                }
+                self.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
+                return Ok(false);
             }
             4..=7 | 20..=23 => {
                 let take = match kind & 3 {
@@ -445,6 +445,84 @@ impl Machine {
             13 => x | u64::from(op as u16),
             14 => x ^ u64::from(op as u16),
             15 if rs == 0 => sx(op << 16),
+            0x1e | 0x1f | 0x36 | 0x3e => {
+                self.redirect(self.next_pc);
+                let vector = kind >= 0x36;
+                let store = matches!(kind, 0x1f | 0x3e);
+                if vector && addr & 15 != 0 {
+                    return Err(format!("unaligned VU0 transfer at {addr:#010x}"));
+                }
+                let base = self.cop0.translate(addr & !15, store)?;
+                if !store {
+                    let data = if (base as usize) < crate::RAM_BYTES {
+                        self.mem.ram.as_chunks::<16>().0[base as usize / 16]
+                    } else {
+                        self.mem.read(base)?
+                    };
+                    let value = u128::from_le_bytes(data);
+                    if vector {
+                        self.vu0.write(rt, value);
+                    } else if rt != 0 {
+                        self.regs[rt] = value;
+                    }
+                    return Ok(false);
+                }
+                let value = if vector {
+                    self.vu0.read(rt)
+                } else {
+                    self.regs[rt]
+                };
+                if (base as usize) < crate::RAM_BYTES {
+                    self.mem.ram.as_chunks_mut::<16>().0[base as usize / 16] = value.to_le_bytes();
+                    return Ok(false);
+                }
+                if vector {
+                    self.write_memory(base, &value.to_le_bytes(), ticks)?;
+                    return Ok(false);
+                }
+                if base >> 16 == 0x1000 {
+                    self.sync_clocks(ticks);
+                }
+                if matches!(base, 0x10004000 | 0x10005000) {
+                    self.io.vif_fifo(base, self.regs[rt])?;
+                } else if base == 0x10007010 {
+                    self.io.ipu.push(self.regs[rt])?;
+                } else if base == GIF_FIFO {
+                    self.io.setup[1].push_gif(&mut self.gs, self.regs[rt])?;
+                } else {
+                    self.write_memory(base, &self.regs[rt].to_le_bytes(), ticks)?;
+                }
+                return Ok(false);
+            }
+            // Frequent word transfers share the same alignment, TLB and
+            // device checks as other widths, without decoding twice.
+            0x37 => {
+                self.redirect(self.next_pc);
+                let value = self.load::<8>(addr, ticks)?;
+                self.write64(rt, value);
+                return Ok(false);
+            }
+            0x3f => {
+                self.redirect(self.next_pc);
+                self.store::<8>(addr, y, ticks)?;
+                return Ok(false);
+            }
+            0x23 | 0x31 => {
+                self.redirect(self.next_pc);
+                let word = self.load::<4>(addr, ticks)? as u32;
+                if kind == 0x23 {
+                    self.write64(rt, sx(word));
+                } else {
+                    self.fpu[rt] = word;
+                }
+                return Ok(false);
+            }
+            0x2b | 0x39 => {
+                self.redirect(self.next_pc);
+                let value = if kind == 0x2b { y } else { self.fpu[rt] as u64 };
+                self.store::<4>(addr, value, ticks)?;
+                return Ok(false);
+            }
             0x2f | 0x33 => {
                 self.redirect(self.next_pc);
                 return Ok(false);
@@ -496,13 +574,6 @@ impl Machine {
                     self.write64(31, sx(pc4.wrapping_add(4)));
                 }
                 self.branch(((a as i64) < 0) == (rt & 1 == 0), rt & 2 != 0, target);
-                return Ok(false);
-            }
-            2 | 3 => {
-                if kind == 3 {
-                    self.write64(31, sx(pc4.wrapping_add(4)));
-                }
-                self.branch(true, false, (pc4 & 0xf000_0000) | ((op & 0x03ff_ffff) << 2));
                 return Ok(false);
             }
             8 => sx((a as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
@@ -669,28 +740,6 @@ impl Machine {
                 res?;
                 return Ok(false);
             }
-            0x36 | 0x3e => {
-                let store = kind == 0x3e;
-                if addr & 15 != 0 {
-                    return Err(format!("unaligned VU0 transfer at {addr:#010x}"));
-                }
-                let base = self.cop0.translate(addr, store)?;
-                if store {
-                    self.write_memory(base, &self.vu0.read(rt).to_le_bytes(), ticks)?;
-                } else {
-                    self.vu0
-                        .write(rt, u128::from_le_bytes(self.mem.read(base)?));
-                }
-                return Ok(false);
-            }
-            0x31 => {
-                self.fpu[rt] = self.load::<4>(addr, ticks)? as u32;
-                return Ok(false);
-            }
-            0x39 => {
-                self.store::<4>(addr, self.fpu[rt] as u64, ticks)?;
-                return Ok(false);
-            }
             0x1a | 0x1b => {
                 let word = self.load::<8>(addr & !7, ticks)?;
                 let shift = (addr & 7) * 8;
@@ -778,30 +827,6 @@ impl Machine {
                 }
                 return Ok(false);
             }
-            0x1e => {
-                let data =
-                    u128::from_le_bytes(self.mem.read(self.cop0.translate(addr & !15, false)?)?);
-                if rt != 0 {
-                    self.regs[rt] = data;
-                }
-                return Ok(false);
-            }
-            0x1f => {
-                let base = self.cop0.translate(addr & !15, true)?;
-                if base >> 16 == 0x1000 {
-                    self.sync_clocks(ticks);
-                }
-                if matches!(base, 0x10004000 | 0x10005000) {
-                    self.io.vif_fifo(base, self.regs[rt])?;
-                } else if base == 0x10007010 {
-                    self.io.ipu.push(self.regs[rt])?;
-                } else if base == GIF_FIFO {
-                    self.io.setup[1].push_gif(&mut self.gs, self.regs[rt])?;
-                } else {
-                    self.write_memory(base, &self.regs[rt].to_le_bytes(), ticks)?;
-                }
-                return Ok(false);
-            }
             0x20 => self.load::<1>(addr, ticks)? as i8 as u64,
             0x21 => self.load::<2>(addr, ticks)? as i16 as u64,
             0x22 | 0x26 => sx(merge_load(
@@ -824,17 +849,15 @@ impl Machine {
                 self.write_memory(p, bytes, ticks)?;
                 return Ok(false);
             }
-            0x23 => sx(self.load::<4>(addr, ticks)? as u32),
             0x24 => self.load::<1>(addr, ticks)?,
             0x25 => self.load::<2>(addr, ticks)?,
             0x27 => self.load::<4>(addr, ticks)?,
-            0x37 => self.load::<8>(addr, ticks)?,
-            0x28 | 0x29 | 0x2b | 0x3f => {
-                match kind {
-                    0x28 => self.store::<1>(addr, b, ticks)?,
-                    0x29 => self.store::<2>(addr, b, ticks)?,
-                    0x2b => self.store::<4>(addr, b, ticks)?,
-                    _ => self.store::<8>(addr, b, ticks)?,
+
+            0x28 | 0x29 => {
+                if kind == 0x28 {
+                    self.store::<1>(addr, b, ticks)?;
+                } else {
+                    self.store::<2>(addr, b, ticks)?;
                 }
                 return Ok(false);
             }

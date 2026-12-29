@@ -420,8 +420,26 @@ impl Raster {
         }
     }
     #[inline(always)]
+    fn linear_entry(&self, vram: &[u8], pos: usize) -> usize {
+        let (at, shift) = match self.tex >> 20 & 63 {
+            0x14 => (pos / 2, (pos & 1) * 4),
+            0x1b => (pos * 4 + 3, 0),
+            _ => (pos, 0),
+        };
+        let byte = vram.get(self.base + at).copied().unwrap_or(0) as usize;
+        if self.tex >> 20 & 63 == 0x14 {
+            palette_entry(
+                ((self.tex >> 56 & 15) as usize) * 16 + ((byte >> shift) & 15),
+                self.tex >> 61 == 0,
+            )
+        } else {
+            palette_entry(byte, true)
+        }
+    }
+
+    #[inline(always)]
     fn indexed_texel<const MODE: u8>(&self, vram: &[u8], u: i32, v: i32) -> [u8; 4] {
-        let offset = if MODE == INDEXED_OPAQUE {
+        let offset = if MODE == INDEXED_OPAQUE || MODE == LINEAR_OVER {
             self.coord(v, 1) * self.stride + self.coord(u, 0)
         } else if MODE == INDEXED_ADD {
             let u = u as usize & ((1 << (self.tex >> 26 & 15)) - 1);
@@ -434,8 +452,15 @@ impl Raster {
                 self.stride,
             )
         };
-        let index = vram.get(self.base + offset).copied().unwrap_or(0);
-        let addr = ((self.tex >> 37) & 0x3fff) as usize * 64 + palette_entry(index as usize, true);
+        let entry = if MODE == INDEXED_OPAQUE || MODE == LINEAR_OVER {
+            self.linear_entry(vram, offset)
+        } else {
+            palette_entry(
+                vram.get(self.base + offset).copied().unwrap_or(0) as usize,
+                true,
+            )
+        };
+        let addr = ((self.tex >> 37) & 0x3fff) as usize * 64 + entry;
         vram.as_chunks::<4>()
             .0
             .get(addr)
@@ -798,6 +823,7 @@ const INDEXED_OVER: u8 = 3;
 const INDEXED_CLAMP: u8 = 4;
 const INDEXED_REPEAT: u8 = 5;
 const INDEXED_OPAQUE: u8 = 6;
+const LINEAR_OVER: u8 = 7;
 
 struct Triangle {
     a: Vertex,
@@ -1616,7 +1642,7 @@ impl Graphics {
         if let Some((_, _, 0)) = target
             && raster.prim & 0x150 == 0x10
             && raster.test & 0x300f == 0xd
-            && raster.tex >> 20 & 63 == 0x13
+            && matches!(raster.tex >> 20 & 63, 0x13 | 0x14 | 0x1b)
             && raster.layout & 0x8000 == 0
         {
             return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
@@ -1626,6 +1652,12 @@ impl Graphics {
             && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0)
         {
             let format = raster.tex >> 20 & 63;
+            if matches!(format, 0x13 | 0x14 | 0x1b)
+                && raster.layout & 0x8000 == 0
+                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
+            {
+                return self.rasterize::<LINEAR_OVER>(tri, &raster);
+            }
             if format == 0x13
                 && raster.layout & 0x8000 != 0
                 && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
@@ -2120,13 +2152,18 @@ mod tests {
 
     #[test]
     fn textured_triangles_match_general_shader_and_depth() {
-        for mode in [
-            INDEXED_ADD,
-            INDEXED_OPAQUE,
-            RGBA_OVER,
-            INDEXED_OVER,
-            INDEXED_CLAMP,
-            INDEXED_REPEAT,
+        for (mode, format) in [
+            (INDEXED_ADD, 0x13u64),
+            (INDEXED_OPAQUE, 0x13),
+            (INDEXED_OPAQUE, 0x14),
+            (INDEXED_OPAQUE, 0x1b),
+            (LINEAR_OVER, 0x13),
+            (LINEAR_OVER, 0x14),
+            (LINEAR_OVER, 0x1b),
+            (RGBA_OVER, 0),
+            (INDEXED_OVER, 0x13),
+            (INDEXED_CLAMP, 0x13),
+            (INDEXED_REPEAT, 0x13),
         ] {
             let tiled = matches!(mode, INDEXED_OVER | INDEXED_CLAMP | INDEXED_REPEAT);
             let indexed = mode != RGBA_OVER;
@@ -2138,7 +2175,13 @@ mod tests {
                 st.prim = if mode == INDEXED_OPAQUE { 0x1b } else { 0x5b };
                 st.tex0 = (3 << 26) | (3 << 30) | (1 << 34);
                 if indexed {
-                    st.tex0 |= (0x13 << 20) | (1 << 37);
+                    st.tex0 |= (format << 20) | (1 << 37);
+                    if format == 0x14 {
+                        st.tex0 |= 3 << 56;
+                        if mode == LINEAR_OVER {
+                            st.tex0 |= 1 << 61;
+                        }
+                    }
                     if tiled {
                         st.tex0 |= 2 << 14;
                         st.pitches.insert(0, 0x8000);
@@ -2147,7 +2190,7 @@ mod tests {
                             INDEXED_REPEAT => 15 | (7 << 4) | (8 << 14) | (3 << 24) | (4 << 34),
                             _ => 14 | (7 << 14) | (63 << 24),
                         };
-                    } else if mode == INDEXED_OPAQUE {
+                    } else if matches!(mode, INDEXED_OPAQUE | LINEAR_OVER) {
                         st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                     } else {
                         st.blend[0] = 0x48;

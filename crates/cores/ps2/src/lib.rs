@@ -64,6 +64,9 @@ pub struct Machine {
     gs: gs::Graphics,
     #[serde(skip)]
     display_2x: Option<gs::Display2x>,
+    // Immutable native scanout during input polls, never part of guest state.
+    #[serde(skip)]
+    native_scanout: (usize, Vec<u8>),
 }
 
 impl Machine {
@@ -168,6 +171,7 @@ impl Machine {
             io: io::Io::new(),
             gs: gs::Graphics::new(),
             display_2x: None,
+            native_scanout: (0, Vec::new()),
         }
     }
 
@@ -179,6 +183,7 @@ impl Machine {
 
     // Take all VU1 and GS state back from the workers, even after a fault.
     fn end_batch(&mut self) -> Result<(), String> {
+        self.native_scanout.0 = 0;
         let drained = self.sync_gif();
         let vu1 = self.io.setup[1].end_batch();
         // GS commands precede any VU1 output which is still missing.
@@ -240,7 +245,8 @@ impl Machine {
         if let Some(d) = self.enhanced() {
             return (d.width, d.rgb.len() / 3 / d.width);
         }
-        (self.gs.width, self.gs.pixels.len() / 3 / self.gs.width)
+        let (width, rgb) = self.native_frame();
+        (width, rgb.len() / 3 / width)
     }
     /// Digital port 0 buttons in PS2 wire order, active high (START is bit 3).
     pub fn set_pad_buttons(&mut self, pressed: u16) {
@@ -261,16 +267,27 @@ impl Machine {
     }
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
-    /// At Yield, a completed 2× image can be read while the next is rendering.
+    /// At Yield, the previous scanout remains readable during threaded drawing.
+    /// Call sync_graphics for a snapshot of a partially drawn native frame.
     /// Deferred drawing errors surface at the next synchronization point.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
+        if self.native_scanout.0 == 0
+            && self.display_2x.is_none()
+            && self.gs.frames >= 2
+            && let Some(feed) = &mut self.gs.feed
+        {
+            feed.stale = false;
+            self.native_scanout.1.clone_from(&self.gs.pixels);
+            self.native_scanout.0 = self.gs.width;
+        }
         self.gs.begin_slice();
         self.io.setup[1].begin_batch();
         let result = self.execute_slice(budget);
-        // A completed 2x image stays immutable across input polls. Before
-        // the first scanout or after a display reset, rgb() and dimensions()
-        // still expose native state, which must be back on the EE thread.
-        if result != Ok(SliceResult::Yield) || self.enhanced().is_none() {
+        // A reset or resize invalidates the scanout. Reclaim the native
+        // image before exposing the new dimensions to the caller.
+        let keep_native =
+            self.native_scanout.0 != 0 && self.gs.feed.as_ref().is_some_and(|feed| !feed.stale);
+        if result != Ok(SliceResult::Yield) || (!keep_native && self.enhanced().is_none()) {
             self.end_batch()?;
         }
         result
@@ -288,6 +305,18 @@ impl Machine {
                 span = left.min(POLL_TICKS);
             }
             if span >= 32 {
+                if self.io.vif1_only() {
+                    let limit = self.vif1_limit(span.min(POLL_TICKS));
+                    if limit != 0 {
+                        let (elapsed, stopped) = self.run_batch::<true>(limit)?;
+                        if stopped {
+                            self.finish_graphics()?;
+                            return Ok(SliceResult::Break);
+                        }
+                        left -= elapsed;
+                        continue;
+                    }
+                }
                 if self.pc & 0xc000_0000 == 0x8000_0000 {
                     let (skipped, stopped) = self.skip_idle(span)?;
                     if stopped {
@@ -331,7 +360,16 @@ impl Machine {
         self.gs.frames
     }
     pub fn rgb(&self) -> &[u8] {
-        self.enhanced().map_or(&self.gs.pixels, |d| &d.rgb)
+        self.enhanced()
+            .map_or_else(|| self.native_frame().1, |d| &d.rgb)
+    }
+
+    fn native_frame(&self) -> (usize, &[u8]) {
+        if self.native_scanout.0 != 0 {
+            (self.native_scanout.0, &self.native_scanout.1)
+        } else {
+            (self.gs.width, &self.gs.pixels)
+        }
     }
     pub fn pc(&self) -> u32 {
         self.pc

@@ -5,12 +5,10 @@ use std::arch::aarch64::*;
 #[target_feature(enable = "neon")]
 fn finite(bits: uint32x4_t) -> uint32x4_t {
     // Match super::finite, including negative zero and signed overflow.
-    let mask = vdupq_n_u32(0x7f80_0000);
-    let exp = vandq_u32(bits, mask);
-    let sign = vandq_u32(bits, vdupq_n_u32(0x8000_0000));
-    let normal = vbslq_u32(vceqzq_u32(exp), sign, bits);
-    let largest = vorrq_u32(sign, vdupq_n_u32(0x7f7f_ffff));
-    vbslq_u32(vceqq_u32(exp, mask), largest, normal)
+    let mag = vandq_u32(bits, vdupq_n_u32(0x7fff_ffff));
+    let capped = vminq_u32(mag, vdupq_n_u32(0x7f7f_ffff));
+    let clean = vandq_u32(capped, vcgeq_u32(mag, vdupq_n_u32(0x0080_0000)));
+    vorrq_u32(clean, vandq_u32(bits, vdupq_n_u32(0x8000_0000)))
 }
 
 #[target_feature(enable = "neon")]
@@ -22,6 +20,20 @@ fn lanes(bits: u128) -> uint32x4_t {
 }
 
 impl Vu0 {
+    #[target_feature(enable = "neon")]
+    pub(super) fn clip_vector(&mut self, op: u32) {
+        let fs = self.read((op >> 11 & 31) as usize);
+        let ft = self.read((op >> 16 & 31) as usize);
+        let xyz = vreinterpretq_f32_u32(finite(lanes(fs)));
+        let bounds = vreinterpretq_f32_u32(finite(lanes(ft)));
+        let w = vabsq_f32(vdupq_laneq_f32::<3>(bounds));
+        // VCLIP appends two bits per coordinate. The w lane has no weight.
+        let weights = lanes(0x00000000_00000010_00000004_00000001);
+        let pos = vandq_u32(vcgtq_f32(xyz, w), weights);
+        let neg = vandq_u32(vcltq_f32(xyz, vnegq_f32(w)), vshlq_n_u32::<1>(weights));
+        self.clip = ((self.clip << 6) & 0xffffff) | vaddvq_u32(vorrq_u32(pos, neg));
+    }
+
     #[target_feature(enable = "neon")]
     pub(super) fn convert(&self, ext: u32, op: u32, fs: u128, old: u128) -> u128 {
         let scale = [1., 16., 4096., 32768.][(ext & 3) as usize];
@@ -40,6 +52,7 @@ impl Vu0 {
     }
 
     #[target_feature(enable = "neon")]
+    #[inline]
     pub(super) fn arithmetic(&mut self, function: u32, op: u32, to_acc: bool) {
         // Specialize the RHS source and operation together. With a constant
         // opcode LLVM can also drop the accumulator load for simple arithmetic.
@@ -102,12 +115,30 @@ impl Vu0 {
                     product
                 };
                 let result = masked(finite(vreinterpretq_u32_f32(value)), op & !(1 << 21), old);
-                return self.commit_result(op, F, to_acc, dest, result);
+                return self.commit_vector::<F>(op, to_acc, dest, result);
             }
             _ => unreachable!(),
         };
         let result = masked(finite(vreinterpretq_u32_f32(result)), op, old);
-        self.commit_result(op, F, to_acc, dest, result)
+        self.commit_vector::<F>(op, to_acc, dest, result)
+    }
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn commit_vector<const F: u32>(&mut self, op: u32, to_acc: bool, dest: usize, result: u128) {
+        if F <= 0x2e && !matches!(F, 0x10..=0x17 | 0x1d | 0x1f | 0x2b) {
+            // Pack x/y/z/w into bits 3..0 for zero and 7..4 for sign.
+            // Dropping the sign before the zero test preserves negative zero.
+            let bits = lanes(result);
+            let sign = vcltzq_s32(vreinterpretq_s32_u32(bits));
+            let zero = vceqzq_u32(vshlq_n_u32::<1>(bits));
+            let weights = lanes(0x00000001_00000002_00000004_00000008);
+            let flags = vorrq_u32(
+                vandq_u32(zero, weights),
+                vandq_u32(sign, vshlq_n_u32::<4>(weights)),
+            );
+            self.update_flags(op, vaddvq_u32(flags) as u16);
+        }
+        self.store_result(to_acc, dest, result);
     }
 }
 
@@ -145,7 +176,7 @@ fn conversions_match_scalar_for_every_mask_and_scale() {
                         vu.write(1, src);
                         vu.write(2, !src);
                     }
-                    scalar.execute_lanes::<false>(op).unwrap();
+                    scalar.execute_lanes(op).unwrap();
                     simd.execute(op).unwrap();
                     assert_eq!(scalar.registers, simd.registers, "op={op:#x}");
                 }
@@ -190,7 +221,7 @@ fn vector_arithmetic_matches_scalar_registers_and_flags() {
                     };
                     let mut scalar = init();
                     let mut simd = init();
-                    scalar.execute_lanes::<false>(op).unwrap();
+                    scalar.execute_lanes(op).unwrap();
                     simd.execute(op).unwrap();
                     assert_eq!(simd.registers, scalar.registers, "op={op:#x}");
                     assert_eq!(simd.control(), scalar.control(), "op={op:#x}");
@@ -211,8 +242,24 @@ fn extrema_match_scalar_for_opposite_signed_zeroes() {
             vu.write(1, 0x80000000_00000000_00000001_80000001);
             vu.write(2, 0x00000000_80000000_80000001_00000001);
         }
-        scalar.execute_lanes::<false>(op).unwrap();
+        scalar.execute_lanes(op).unwrap();
         simd.execute(op).unwrap();
         assert_eq!(simd.read(3), scalar.read(3), "op={op:#x}");
+    }
+}
+
+#[test]
+fn clip_matches_scalar_at_boundaries_and_shifts_history() {
+    let mut simd = Vu0::default();
+    let mut scalar = Vu0::default();
+    let op = (1 << 11) | (2 << 16) | 0x1ff;
+    for bits in [0u32, 1, 0x3f800000, 0xbf800000, 0x7f800000, 0xffffffff] {
+        for vu in [&mut simd, &mut scalar] {
+            vu.write(1, 0x7fc00000_80000001_bf800001_3f800000);
+            vu.write(2, (bits as u128) << 96);
+        }
+        scalar.execute_lanes(op).unwrap();
+        simd.execute(op).unwrap();
+        assert_eq!(scalar.clip, simd.clip);
     }
 }

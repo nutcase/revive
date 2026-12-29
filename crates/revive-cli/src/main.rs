@@ -202,6 +202,24 @@ fn select_rom_path() -> Option<PathBuf> {
         .pick_file()
 }
 
+#[derive(Default)]
+struct NativeFrame {
+    width: usize,
+    pixels: Vec<u8>,
+}
+
+impl NativeFrame {
+    fn update(&mut self, width: usize, rgb: &[u8]) -> bool {
+        if self.width == width && self.pixels == rgb {
+            return false;
+        }
+        self.width = width;
+        self.pixels.clear();
+        self.pixels.extend_from_slice(rgb);
+        true
+    }
+}
+
 fn run_sdl_loop(
     core: &mut CoreInstance,
     mut cheats: CheatManager,
@@ -285,6 +303,7 @@ fn run_sdl_loop(
     let started = std::time::Instant::now();
     let mut core_changed = true;
     let mut uploaded_ps2_frame = None;
+    let mut native_ps2_frame = NativeFrame::default();
     let mut was_paused = false;
     let mut profiler = FrameProfiler::from_env();
     let mut pending_event = None;
@@ -341,6 +360,7 @@ fn run_sdl_loop(
         }
         if let CoreInstance::PlayStation2(ps2) = core {
             if ps2.take_audio_reset() {
+                native_ps2_frame.pixels.clear();
                 // Flush pre-load PCM like a pause, before the first slice can yield.
                 audio.update(&sdl, core, true);
                 frame_clock.reset();
@@ -384,12 +404,18 @@ fn run_sdl_loop(
                     window.set_title(&format!("{window_title}{status}"))?;
                     ps2_status = status;
                 }
-                // Audio and input still advance every field. Only the
-                // completed 2x scanout is stable between GS redraws.
-                // A repeated 2x scanout can still have fresh EE memory.
+                // Even a repeated field can have fresh EE memory and audio.
                 cheat_panel.invalidate_memory();
                 let frame = ps2.enhanced_frame_id();
-                core_changed |= frame.is_none() || frame != uploaded_ps2_frame;
+                if let Some(id) = frame {
+                    native_ps2_frame.pixels.clear();
+                    core_changed |= uploaded_ps2_frame != Some(id);
+                } else {
+                    // Native pixels may change mid-packet without advancing
+                    // the GS frame counter. Compare the actual scanout.
+                    let view = ps2.frame();
+                    core_changed |= native_ps2_frame.update(view.width, view.data);
+                }
             } else {
                 core.step_frame()?;
                 core_changed = true;
@@ -421,7 +447,7 @@ fn run_sdl_loop(
         let presented = !minimized
             && (redraw_requested
                 || (!paused
-                    && (uploaded_ps2_frame.is_none()
+                    && (!matches!(core, CoreInstance::PlayStation2(_))
                         || cheat_panel.is_visible()
                         || hud_toast.is_visible()))
                 || repaint.due());
@@ -589,6 +615,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_frame_skips_only_identical_scanouts() {
+        let mut last = NativeFrame::default();
+        assert!(last.update(2, &[0; 6]));
+        assert!(!last.update(2, &[0; 6]));
+        assert!(last.update(1, &[0; 6]));
+        assert!(last.update(1, &[0, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
     fn session_flushes_battery_on_success_and_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.nes");
@@ -718,6 +753,15 @@ mod tests {
         let loaded = core.load_state_from_slot(1);
         std::env::set_current_dir(old).unwrap();
         loaded.unwrap();
+        // A real slot may resume between slices. The frontend only
+        // freezes RAM at field boundaries, so finish the partial field.
+        let CoreInstance::PlayStation2(ps2) = &mut core else {
+            unreachable!()
+        };
+        if !ps2.at_field_start() {
+            ps2.step_frame().unwrap();
+            assert!(ps2.at_field_start());
+        }
         check_ps2_cheats(&mut core);
     }
 

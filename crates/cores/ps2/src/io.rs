@@ -104,45 +104,86 @@ impl VifSetup {
         (self.base + if self.vu.dbf { self.offset } else { 0 }) & 1023
     }
 
+    #[inline(always)]
+    fn write_vector(&mut self, at: usize, size: usize, word: u128) -> Result<(), String> {
+        if !self.defer_vector(at, word)? {
+            if self.data.is_empty() {
+                self.data.resize(size, 0);
+            }
+            self.data[at..at + 16].copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn advance_upload(&mut self, vif: &[u32; 2], count: u32) {
+        let upload = self.payload.as_mut().unwrap();
+        upload.words -= count;
+        if count == 4
+            || !upload.micro
+                && (self.vu.pack & 8 != 0 || upload.words % (4 >> (self.vu.pack & 3)) == 0)
+        {
+            self.vu.cycle = self.vu.cycle.wrapping_add(1);
+            if self.vu.cycle == (vif[0] >> 8) as u16 {
+                upload.offset += (vif[0] & 255).saturating_sub(vif[0] >> 8) as usize * 16;
+                self.vu.cycle = 0;
+            }
+        }
+        if upload.words == 0 {
+            self.payload = None;
+        }
+    }
+
     fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
         if let Some(mut upload) = self.payload.take() {
             let size = 4096 << (id * 2);
             let vl = self.vu.pack & 3;
             let width = 32 >> vl;
             let pair = self.vu.pack & 8 != 0;
-            for j in 0..if pair { 4 } else { 1 << vl } {
-                let i = if pair { j % 2 } else { j };
-                let word = cmd >> (i * width);
-                let word = if self.vu.pack & 4 != 0 {
-                    word & (u32::MAX >> (32 - width))
+            // Each V2-16 or V4-8 word expands to one complete vector.
+            if !upload.micro
+                && upload.offset & 15 == 0
+                && matches!((pair, vl), (true, 1) | (false, 2))
+            {
+                let unsigned = self.vu.pack & 4 != 0;
+                let lanes = if pair {
+                    let [x, y] = [cmd as u16, (cmd >> 16) as u16]
+                        .map(|v| if unsigned { v as u32 } else { v as i16 as u32 });
+                    [x, y, x, y]
                 } else {
-                    ((word << (32 - width)) as i32 >> (32 - width)) as u32
+                    cmd.to_le_bytes()
+                        .map(|v| if unsigned { v as u32 } else { v as i8 as u32 })
                 };
-                let at = upload.offset & (size - 4);
-                if !self.defer_write(upload.micro, at, word)? {
-                    let dst = if upload.micro {
-                        &mut self.micro
+                let at = upload.offset & (size - 16);
+                let [x, y, z, w] = lanes.map(u128::from);
+                self.write_vector(at, size, x | y << 32 | z << 64 | w << 96)?;
+                upload.offset = at + 16;
+            } else {
+                for j in 0..if pair { 4 } else { 1 << vl } {
+                    let i = if pair { j % 2 } else { j };
+                    let word = cmd >> (i * width);
+                    let word = if self.vu.pack & 4 != 0 {
+                        word & (u32::MAX >> (32 - width))
                     } else {
-                        &mut self.data
+                        ((word << (32 - width)) as i32 >> (32 - width)) as u32
                     };
-                    if dst.is_empty() {
-                        dst.resize(size, 0);
+                    let at = upload.offset & (size - 4);
+                    if !self.defer_write(upload.micro, at, word)? {
+                        let dst = if upload.micro {
+                            &mut self.micro
+                        } else {
+                            &mut self.data
+                        };
+                        if dst.is_empty() {
+                            dst.resize(size, 0);
+                        }
+                        dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
                     }
-                    dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                }
-                upload.offset = at + 4;
-            }
-            upload.words -= 1;
-            if !upload.micro && (pair || upload.words % (4 >> vl) == 0) {
-                self.vu.cycle = self.vu.cycle.wrapping_add(1);
-                if self.vu.cycle == (vif[0] >> 8) as u16 {
-                    upload.offset += (vif[0] & 255).saturating_sub(vif[0] >> 8) as usize * 16;
-                    self.vu.cycle = 0;
+                    upload.offset = at + 4;
                 }
             }
-            if upload.words != 0 {
-                self.payload = Some(upload);
-            }
+            self.payload = Some(upload);
+            self.advance_upload(vif, 1);
             return Ok(());
         }
         if self.mask_pending {
@@ -210,6 +251,7 @@ impl VifSetup {
 }
 
 impl VifDma {
+    #[inline]
     fn feed(
         &mut self,
         setup: &mut VifSetup,
@@ -242,6 +284,7 @@ impl VifDma {
         }
     }
 
+    #[inline(always)]
     fn tick(
         &mut self,
         mem: &mut crate::memory::Memory,
@@ -279,8 +322,29 @@ impl VifDma {
                 mem.write(self.addr, &gs.read_image()?)?;
             } else {
                 let word = Io::dma_word(mem, self.addr)?;
-                for i in 0..4 {
-                    self.feed(setup, vif, id, (word >> (i * 32)) as u32)?;
+                let size = 4096 << (id * 2);
+                // V4-32 can straddle two vectors. A split transfer is
+                // contiguous only if STCYCL does not skip a destination.
+                if let Some(upload) = &mut setup.payload
+                    && self.direct == 0
+                    && !upload.micro
+                    && setup.vu.pack & 11 == 0
+                    && upload.words >= 4
+                    && (upload.words % 4 == 0
+                        || (vif[0] & 255) == (vif[0] >> 8)
+                        || setup.vu.cycle.wrapping_add(1) != (vif[0] >> 8) as u16)
+                    && (upload.offset & (size - 4)) <= size - 16
+                {
+                    let at = upload.offset & (size - 4);
+                    upload.offset = at + 16;
+                    // Four words cross exactly one vector boundary, even
+                    // when the first word starts in the middle of a vector.
+                    setup.advance_upload(vif, 4);
+                    setup.write_vector(at, size, word)?;
+                } else {
+                    for i in 0..4 {
+                        self.feed(setup, vif, id, (word >> (i * 32)) as u32)?;
+                    }
                 }
             }
             self.addr = self.addr.wrapping_add(16);
@@ -415,6 +479,22 @@ impl Io {
             != 0
     }
 
+    // With only forward VIF1 DMA running, each transfer must still precede
+    // the paired EE instruction. No other DMA can change RAM or interrupt.
+    pub(super) fn vif1_only(&self) -> bool {
+        self.vif1.ctrl & (DMA_START | 1) == DMA_START | 1
+            && (self.vif0.ctrl | self.gif_ctrl | self.spr[0].ctrl | self.spr[1].ctrl) & DMA_START
+                == 0
+            && self.dma_ctrl & 1 != 0
+            && self.dma_enable & 0x10000 == 0
+            && !self.ipu.active()
+            && !self.links.iter().any(crate::sif::Link::active)
+    }
+
+    pub(super) fn timer_limit(&self) -> u32 {
+        self.timers.iter().map(Timer::quiet_ticks).min().unwrap()
+    }
+
     pub fn quiet_ticks(&self) -> u32 {
         if self.ipu.active()
             || self.setup[1].has_path1()
@@ -423,7 +503,7 @@ impl Io {
         {
             return 0;
         }
-        self.timers.iter().map(Timer::quiet_ticks).min().unwrap()
+        self.timer_limit()
     }
 
     pub fn advance_idle(&mut self, ticks: u32) {
@@ -685,6 +765,32 @@ impl Io {
 }
 
 impl Machine {
+    // PATH1 output from the preceding tick is always forwarded before
+    // the next VIF1 transfer, including when clocks are batched.
+    #[inline(always)]
+    pub(super) fn tick_vif1_only(&mut self) -> Result<bool, String> {
+        if self.io.setup[1].has_path1() {
+            self.io.setup[1].forward(&mut self.gs)?;
+        }
+        self.tick_vif1()
+    }
+
+    #[inline(always)]
+    fn tick_vif1(&mut self) -> Result<bool, String> {
+        let io = &mut self.io;
+        let done = io.vif1.tick(
+            &mut self.mem,
+            &mut self.gs,
+            1,
+            &mut io.setup[1],
+            &mut io.vif[1],
+        )?;
+        if done {
+            io.dma_stat |= 2;
+        }
+        Ok(done)
+    }
+
     pub(super) fn tick_devices(&mut self) -> Result<(), String> {
         self.cop0.tick();
         if self.gs.field_ticks == crate::gs::FIELD_TICKS - 1 {
@@ -739,17 +845,10 @@ impl Machine {
         if io.vif1.ctrl & (DMA_START | 1) == DMA_START && io.vif1.reverse {
             io.setup[1].drain(&mut self.gs, true)?;
         }
-        if io.vif1.ctrl & DMA_START != 0
-            && io.vif1.tick(
-                &mut self.mem,
-                &mut self.gs,
-                1,
-                &mut io.setup[1],
-                &mut io.vif[1],
-            )?
-        {
-            io.dma_stat |= 2;
+        if io.vif1.ctrl & DMA_START != 0 {
+            self.tick_vif1()?;
         }
+        let io = &mut self.io;
         for (i, channel) in io.spr.iter_mut().enumerate() {
             if channel.ctrl & DMA_START != 0 && channel.tick(&mut self.mem, i == 1)? {
                 io.dma_stat |= 1 << (8 + i);
@@ -778,6 +877,111 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_vectors_extend_and_wrap_on_both_sides_of_the_worker_queue() {
+        for (cmd, expected) in [
+            (0x6502_03ff, [0xffff_80ff, 0x7f01, 0xffff_80ff, 0x7f01]),
+            (0x6502_43ff, [0x80ff, 0x7f01, 0x80ff, 0x7f01]),
+            (0x6e02_03ff, [u32::MAX, 0xffff_ff80, 1, 127]),
+            (0x6e02_43ff, [255, 128, 1, 127]),
+        ] {
+            for threaded in [false, true] {
+                let mut setup = VifSetup::default();
+                if threaded {
+                    setup.worker = Some(crate::vu1::Worker::start().unwrap());
+                    setup.micro = 0x4000_02ff_8000_033cu64.to_le_bytes().repeat(2048);
+                    setup.begin_batch();
+                    setup.run_vu1(Some(0)).unwrap();
+                }
+                let mut vif = [0x103, 0];
+                for word in [cmd, 0x7f01_80ff, 0x7f01_80ff] {
+                    setup.command(&mut vif, 1, word).unwrap();
+                }
+                setup.end_batch().unwrap();
+                let bytes = expected.map(u32::to_le_bytes);
+                assert_eq!(&setup.data[16368..], bytes.as_flattened());
+                assert_eq!(&setup.data[..32], &[0; 32]);
+                assert_eq!(&setup.data[32..48], bytes.as_flattened());
+                assert!(setup.payload.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_unpack_matches_single_words_across_cycle_gaps_and_wrap() {
+        for id in 0..=1 {
+            let mut dma = VifDma {
+                ctrl: DMA_START | 1,
+                count: 3,
+                ..Default::default()
+            };
+            let mut mem = crate::memory::Memory::new(vec![0; 64], vec![]);
+            let mut gs = crate::gs::Graphics::new();
+            let mut vif = [0x103, 0];
+            let mut fast = VifSetup::default();
+            let mut slow = VifSetup::default();
+            for setup in [&mut fast, &mut slow] {
+                setup.command(&mut vif, id, 0x6c03_03ff).unwrap();
+            }
+            for i in 0..3 {
+                let words = [i + 1u32, i + 10, i + 100, u32::MAX];
+                mem.write(i * 16, words.map(u32::to_le_bytes).as_flattened())
+                    .unwrap();
+                dma.tick(&mut mem, &mut gs, id, &mut fast, &mut vif)
+                    .unwrap();
+                for word in words {
+                    slow.command(&mut vif, id, word).unwrap();
+                }
+                assert_eq!(fast.data, slow.data);
+                assert_eq!(fast.vu.cycle, slow.vu.cycle);
+                assert_eq!(fast.payload.is_none(), i == 2);
+            }
+        }
+    }
+
+    #[test]
+    fn split_unpack_matches_words_across_wrap_and_cycle_gaps() {
+        let mut mem = crate::memory::Memory::new(vec![0; 64], vec![]);
+        let mut gs = crate::gs::Graphics::new();
+        let words = [11u32, 12, 13, 14];
+        mem.write(0, words.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        for id in 0..=1 {
+            for cycle in [0, 0x101, 0x202, 0x103, 0x203] {
+                for first in 1..=3 {
+                    let mut vif = [cycle, 0];
+                    let (mut fast, mut slow) = (VifSetup::default(), VifSetup::default());
+                    for setup in [&mut fast, &mut slow] {
+                        setup.command(&mut vif, id, 0x6c04_03ff).unwrap();
+                        for n in 0..first {
+                            setup.command(&mut vif, id, n).unwrap();
+                        }
+                    }
+                    let mut dma = VifDma {
+                        ctrl: DMA_START | 1,
+                        count: 2,
+                        ..Default::default()
+                    };
+                    mem.write(16, words.map(u32::to_le_bytes).as_flattened())
+                        .unwrap();
+                    for _ in 0..2 {
+                        dma.tick(&mut mem, &mut gs, id, &mut fast, &mut vif)
+                            .unwrap();
+                        for word in words {
+                            slow.command(&mut vif, id, word).unwrap();
+                        }
+                        assert_eq!(fast.data, slow.data);
+                        assert_eq!(fast.vu.cycle, slow.vu.cycle);
+                        assert_eq!(
+                            fast.payload.as_ref().unwrap().offset,
+                            slow.payload.as_ref().unwrap().offset
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn chain_tag_supplies_vif_commands_and_payload_spans_quadwords() {

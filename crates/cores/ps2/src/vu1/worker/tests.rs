@@ -370,3 +370,54 @@ fn multiple_programs_share_the_gif_limit_until_the_next_tick() {
         }
     }
 }
+
+#[test]
+fn native_polls_keep_last_scanout_until_fence_or_resize() {
+    let (mut fast, mut reference) = (machine(true, &[]), machine(false, &[]));
+    for m in [&mut fast, &mut reference] {
+        load_program(m);
+        m.gs.frames = 2;
+        m.gs.write(0x1200_0080, (1 << 32) | (1 << 44), 8).unwrap();
+        m.gs.pixels[0] = 42;
+        submit_vif(m);
+    }
+    for _ in 0..20 {
+        run(&mut fast, 2);
+        run(&mut reference, 2);
+        assert_eq!(fast.dimensions(), (2, 2));
+        assert_eq!(fast.rgb().len(), 12);
+        assert_eq!(fast.rgb()[0], 42);
+    }
+    assert!(fast.io.setup[1].micro.is_empty());
+    let saved = same_state(&mut fast, &mut reference);
+    assert!(!fast.io.setup[1].micro.is_empty());
+    run(&mut fast, 1);
+    fast.gs
+        .write(0x1200_0080, (3 << 32) | (1 << 44), 8)
+        .unwrap();
+    run(&mut fast, 1);
+    assert_eq!(fast.dimensions(), (4, 2));
+    fast.load_state(&saved).unwrap();
+    assert_eq!(fast.dimensions(), (2, 2));
+    assert_eq!(fast.rgb()[0], 42);
+}
+
+#[test]
+fn mpg_updates_between_runs_invalidate_the_worker_block() {
+    let mut m = machine(true, &[]);
+    let setup = &mut m.io.setup[1];
+    setup.micro = NOP.to_le_bytes().repeat(2048);
+    setup.micro[8..16].copy_from_slice(&0x4000_02ff_1001_0801u64.to_le_bytes());
+    setup.begin_batch();
+    setup.run_vu1(Some(0)).unwrap();
+    assert!(setup.defer_write(true, 8, 0x1001_0804).unwrap());
+    setup.run_vu1(Some(0)).unwrap();
+    setup.end_batch().unwrap();
+    assert_eq!(setup.vu.vi[1], 5);
+    // Returning ownership also allows the EE to replace the program.
+    setup.micro[8..12].copy_from_slice(&0x1001_0808u32.to_le_bytes());
+    setup.begin_batch();
+    setup.run_vu1(Some(0)).unwrap();
+    setup.end_batch().unwrap();
+    assert_eq!(setup.vu.vi[1], 13);
+}
