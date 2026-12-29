@@ -104,7 +104,8 @@ impl Graphics {
                 Ok(())
             }
             _ => unreachable!("only GIF data is asynchronous"),
-        }
+        }?;
+        self.check_metal()
     }
 }
 
@@ -126,6 +127,7 @@ fn native_worker(input: Receiver<Job>) {
                 }
                 Job::Sync(reply) => {
                     gs.flush_metal();
+                    result = result.and(gs.check_metal());
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     {
                         gs.metal_worker = false;
@@ -274,8 +276,17 @@ impl Graphics {
         Ok(())
     }
 
+    fn check_metal(&self) -> Result<(), String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_fault {
+            return Err("Metal GS command failed".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn sync_native(&mut self) -> Result<(), String> {
         self.flush_metal();
+        self.check_metal()?;
         let Some(feed) = self.feed.as_mut().filter(|f| f.busy) else {
             return Ok(());
         };
@@ -315,7 +326,8 @@ fn render(
                 Command::ResetFifo => gs.reset_fifo()?,
                 Command::Present => {
                     gs.present();
-                    if output.send(gs.pixels.clone()).is_err() {
+                    gs.check_metal()?;
+                    if output.send(gs.pixels.to_vec()).is_err() {
                         return Ok(());
                     }
                 }
@@ -585,7 +597,7 @@ mod tests {
     #[test]
     fn sprite_clears_cover_all_samples_and_filtered_textures_use_subpixels() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![0, 0, 0, 128, 192, 0, 0, 128];
+        gs.state.vram = vec![0, 0, 0, 128, 192, 0, 0, 128].into();
         gs.register(1, 0x80808080).unwrap();
         gs.register(6, (1 << 26) | (1 << 14)).unwrap();
         gs.register(0x14, 32).unwrap();

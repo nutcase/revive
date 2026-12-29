@@ -9,24 +9,15 @@ unsafe extern "C" {
     fn revive_gs_destroy(handle: *mut c_void);
     fn revive_gs_submit(
         handle: *mut c_void,
-        src: *const u8,
-        bytes: usize,
-        dst: *const u8,
+        ram: *mut c_void,
+        depth: *mut c_void,
+        pixels: *mut c_void,
         params: *const u32,
-        target: *const u32,
         tiles: *const u32,
         vertices: *const u32,
         batch: *const u32,
-        palette: *const u8,
     ) -> bool;
-    fn revive_gs_collect(
-        handle: *mut c_void,
-        dst: *mut u8,
-        rgb: *mut u8,
-        params: *const u32,
-        target: *mut u32,
-        bytes: usize,
-    ) -> bool;
+    fn revive_gs_collect(handle: *mut c_void) -> i32;
 }
 
 struct Renderer {
@@ -49,12 +40,7 @@ impl Renderer {
         })
     }
 
-    fn layout(
-        gs: &Graphics,
-        r: &Raster,
-        rect: [i32; 4],
-        (u, v): (i32, i32),
-    ) -> Option<(usize, usize, usize, usize, [u32; 9])> {
+    fn layout(gs: &Graphics, r: &Raster, rect: [i32; 4], (u, v): (i32, i32)) -> Option<[u32; 12]> {
         let Some((base, stride, mask)) = r.target else {
             return None;
         };
@@ -102,73 +88,84 @@ impl Renderer {
             (v & 15) as u32,
             mask,
             implicit as u32,
+            (src / 4) as u32,
+            (dst / 4) as u32,
+            (rgb / 3) as u32,
         ];
-        Some((src, src_end, dst, rgb, params))
+        Some(params)
     }
 
-    fn submit(&self, gs: &Graphics, b: &Batch, mesh: &Mesh) -> bool {
+    fn busy(gs: &mut Graphics, value: bool) {
+        gs.state.vram.set_busy(value);
+        gs.state.depth.data.set_busy(value);
+        gs.pixels.set_busy(value);
+    }
+
+    fn submit(&self, gs: &mut Graphics, b: &Batch, mesh: &Mesh) -> bool {
+        if gs.metal_fault {
+            return false;
+        }
         let ram = &gs.state.vram;
-        let (src, end, dst, params, palette) = if b.indexed() {
+        let params = if b.indexed() {
             let r = b.raster.unwrap();
             let pal = (r.tex >> 37 & 0x3fff) as usize * 256;
             let bytes = (r.coord(i32::MAX, 1) + 1).next_multiple_of(4) * r.stride;
             if mesh.vertices.is_empty() || r.base + bytes > ram.len() || pal + 1024 > ram.len() {
                 return false;
             }
-            (r.base, r.base + bytes, 0, [0; 9], &ram[pal..pal + 1024])
+            [0; 12]
         } else {
-            let Some((src, end, dst, _, params)) = Self::layout(gs, &b.sprite, b.rect, b.uv) else {
+            let Some(params) = Self::layout(gs, &b.sprite, b.rect, b.uv) else {
                 return false;
             };
-            (src, end, dst, params, &[0u8; 1024][..])
+            params
         };
         let [w, h, n] = [mesh.params[0], mesh.params[1], mesh.params[4]].map(|v| v as usize);
         assert_eq!(mesh.vertices.len(), n);
-        assert_eq!(mesh.surface.len(), w * h);
         assert_eq!(mesh.tiles.len(), w.div_ceil(32) * h.div_ceil(16));
-        // SAFETY: submit copies all inputs before returning. Zero dimensions
-        // disable the corresponding encoder and its empty input arrays.
-        unsafe {
+        let handle = self.handle.as_ptr();
+        const CAPACITY: usize = 4 * 1024 * 1024;
+        // SAFETY: the renderer owns a live device. Metal retains all three
+        // buffers and copies the command arrays before returning. No CPU
+        // slice can be obtained until collect has fenced the command.
+        let submitted = unsafe {
+            let Some(ram) = gs.state.vram.promote(handle, CAPACITY) else {
+                return false;
+            };
+            let Some(depth) = gs.state.depth.data.promote(handle, CAPACITY) else {
+                return false;
+            };
+            let Some(rgb) = gs.pixels.promote(handle, gs.pixels.len()) else {
+                return false;
+            };
             revive_gs_submit(
-                self.handle.as_ptr(),
-                ram[src..end].as_ptr(),
-                end - src,
-                ram[dst..].as_ptr(),
+                handle,
+                ram.as_ptr(),
+                depth.as_ptr(),
+                rgb.as_ptr(),
                 params.as_ptr(),
-                mesh.surface.as_ptr().cast(),
                 mesh.tiles.as_ptr().cast(),
                 mesh.vertices.as_ptr().cast(),
                 mesh.params.as_ptr(),
-                palette.as_ptr(),
             )
+        };
+        if submitted {
+            Self::busy(gs, true);
         }
+        submitted
     }
 
-    fn collect(&self, gs: &mut Graphics, b: &Batch, mesh: &mut Mesh) -> bool {
-        let (dst, rgb, params) = if b.indexed() {
-            (0, 0, [0; 9])
-        } else {
-            let (_, _, dst, rgb, params) =
-                Self::layout(gs, &b.sprite, b.rect, b.uv).expect("pending sprite layout");
-            (dst, rgb, params)
-        };
-        // SAFETY: the worker fences before any surface mutation or resize.
-        // The bridge copies completed results only into the validated spans.
-        let ok = unsafe {
-            revive_gs_collect(
-                self.handle.as_ptr(),
-                gs.state.vram[dst..].as_mut_ptr(),
-                gs.pixels[rgb..].as_mut_ptr(),
-                params.as_ptr(),
-                mesh.surface.as_mut_ptr().cast(),
-                mesh.surface.len() * 12,
-            )
-        };
+    fn collect(&self, gs: &mut Graphics, b: &Batch, count: usize) -> bool {
+        // SAFETY: paired with a successful submit on this worker.
+        let result = unsafe { revive_gs_collect(self.handle.as_ptr()) };
+        Self::busy(gs, false);
+        let ok = result >= 0;
+        gs.metal_fault |= !ok;
+        gs.dirty |= result > 0;
         if ok {
-            self.triangles
-                .set(self.triangles.get() + mesh.vertices.len());
+            self.triangles.set(self.triangles.get() + count);
             if b.indexed() {
-                self.indexed.set(self.indexed.get() + mesh.vertices.len());
+                self.indexed.set(self.indexed.get() + count);
             }
             self.deferred.set(self.deferred.get() + b.deferred.len());
             self.rendered.set(self.rendered.get() + 1);
@@ -186,7 +183,7 @@ impl Renderer {
         mesh: &mut Mesh,
     ) -> bool {
         let b = Batch::new(*r, rect, uv);
-        self.submit(gs, &b, mesh) && self.collect(gs, &b, mesh)
+        self.submit(gs, &b, mesh) && self.collect(gs, &b, mesh.vertices.len())
     }
 }
 
@@ -218,12 +215,13 @@ pub(super) struct Batch {
     deferred: Vec<Deferred>,
     clear: Option<Clear>,
     upload: Option<(usize, Vec<u8>)>,
-    pending: Option<Mesh>,
-    // Needed only if Metal fails after register decoding has continued.
+    // Submitted triangle count. Zero means a sprite alone.
+    pending: Option<usize>,
+    // CPU triangles after a GPU-only sprite need the original registers.
     registers: Option<([i32; 4], u32, u64)>,
 }
 
-// The decoder may run ahead while the GPU owns staging buffers. No
+// The decoder may run ahead while the GPU owns the shared buffers. No
 // deferred command reads VRAM until the preceding result is published.
 #[derive(Clone)]
 struct Deferred {
@@ -300,7 +298,7 @@ impl Batch {
         self.clear = Some(Clear::capture(gs, rect, z));
         true
     }
-    pub(super) fn start(&mut self, gs: &Graphics, before_draw: bool) -> bool {
+    pub(super) fn start(&mut self, gs: &mut Graphics, before_draw: bool) -> bool {
         if !before_draw && self.tris.is_empty() {
             return true;
         }
@@ -346,12 +344,20 @@ impl Batch {
     fn indexed(&self) -> bool {
         self.sprite.tex >> 20 & 63 == 0x13
     }
-    fn submit(&mut self, gs: &Graphics) {
+    fn submit(&mut self, gs: &mut Graphics) {
         if self.pending.is_some() {
             return;
         }
-        // Short strips rarely recover the cost of staging both surfaces.
-        if self.indexed() && self.tris.len() < 10 {
+        // A short strip sampling a small sprite rarely amortizes two
+        // encoders and a fence. Keep it together on the CPU, but allow
+        // large blits even when they have no dependent triangles.
+        let [x, y, end, bottom] = self.rect;
+        let short = if self.indexed() {
+            self.tris.len() < 10
+        } else {
+            self.tris.len() < 16 && (end - x) * (bottom - y) <= 256 * 256
+        };
+        if short {
             return;
         }
         let mesh = self.mesh(gs).unwrap_or_default();
@@ -363,7 +369,7 @@ impl Batch {
                     gs.state.depth.buffer[r.ctx],
                 ));
             }
-            self.pending = Some(mesh);
+            self.pending = Some(mesh.vertices.len());
         }
     }
 
@@ -404,10 +410,13 @@ impl Batch {
 
     pub(super) fn finish(mut self, gs: &mut Graphics) {
         self.submit(gs);
-        let mut mesh = self.pending.take();
-        let ok = mesh
-            .as_mut()
-            .is_some_and(|m| GPU.with(|gpu| gpu.as_ref().unwrap().collect(gs, &self, m)));
+        let pending = self.pending.take();
+        let ok =
+            pending.is_some_and(|m| GPU.with(|gpu| gpu.as_ref().unwrap().collect(gs, &self, m)));
+        // Failed commands may already have modified VRAM. Never replay them.
+        if gs.metal_fault {
+            return;
+        }
         if !ok && !self.indexed() {
             let [x, y, end, bottom] = self.rect.map(|v| v as usize);
             for j in y..bottom {
@@ -418,39 +427,34 @@ impl Batch {
             }
         }
 
-        if let Some(r) = self.raster {
-            if ok
-                && let Some(mesh) = mesh
-                && !mesh.vertices.is_empty()
-            {
-                mesh.store(gs, &r);
-            } else {
-                let saved = (
-                    gs.scissor,
-                    gs.state.depth.test[r.ctx],
-                    gs.state.depth.buffer[r.ctx],
-                );
-                if let Some(regs) = self.registers {
-                    (
-                        gs.scissor,
-                        gs.state.depth.test[r.ctx],
-                        gs.state.depth.buffer[r.ctx],
-                    ) = regs;
-                }
-                let indexed = self.indexed();
-                for tri in self.tris {
-                    if indexed {
-                        gs.rasterize_cpu::<INDEXED_CLAMP>(tri, &r)
-                    } else {
-                        gs.rasterize_cpu::<RGBA_OVER>(tri, &r)
-                    }
-                }
+        if let Some(r) = self.raster
+            && pending.unwrap_or(0) == 0
+        {
+            let saved = (
+                gs.scissor,
+                gs.state.depth.test[r.ctx],
+                gs.state.depth.buffer[r.ctx],
+            );
+            if let Some(regs) = self.registers {
                 (
                     gs.scissor,
                     gs.state.depth.test[r.ctx],
                     gs.state.depth.buffer[r.ctx],
-                ) = saved;
+                ) = regs;
             }
+            let indexed = self.indexed();
+            for tri in self.tris {
+                if indexed {
+                    gs.rasterize_cpu::<INDEXED_CLAMP>(tri, &r)
+                } else {
+                    gs.rasterize_cpu::<RGBA_OVER>(tri, &r)
+                }
+            }
+            (
+                gs.scissor,
+                gs.state.depth.test[r.ctx],
+                gs.state.depth.buffer[r.ctx],
+            ) = saved;
         }
         if let Some((at, bytes)) = self.upload {
             gs.state.vram[at..at + bytes.len()].copy_from_slice(&bytes);
@@ -573,22 +577,6 @@ impl Batch {
         {
             return None;
         }
-        let mut surface = Vec::with_capacity(w * h);
-        for row in 0..h {
-            let at = row * stride * 4;
-            let colors = gs.state.vram[start + at..start + at + w * 4]
-                .as_chunks::<4>()
-                .0;
-            let depths = gs.state.depth.data[depth + at..depth + at + w * 4]
-                .as_chunks::<4>()
-                .0;
-            surface.extend(
-                colors
-                    .iter()
-                    .zip(depths)
-                    .map(|(&c, &z)| [u32::from_le_bytes(c), u32::from_le_bytes(z), 0]),
-            );
-        }
         // One ordered bit set per 32x16 tile. Never split overlapping
         // primitives across lanes that could race on a destination pixel.
         let cols = w.div_ceil(32);
@@ -612,10 +600,6 @@ impl Batch {
         Some(Mesh {
             tiles,
             vertices,
-            surface,
-            x,
-            y,
-            depth,
             params: [
                 w as u32,
                 h as u32,
@@ -631,11 +615,22 @@ impl Batch {
                 r.coord(i32::MAX, 1) as u32,
                 sx as u32,
                 sy as u32,
+                r.stride as u32,
                 if self.indexed() {
-                    r.stride as u32
+                    (r.base / 4) as u32
                 } else {
-                    (ex - sx) as u32
+                    (tex / 4 + sy as usize * pitch + sx as usize) as u32
                 },
+                if self.indexed() {
+                    ((r.tex >> 37 & 0x3fff) * 64) as u32
+                } else {
+                    0
+                },
+                (start / 4) as u32,
+                (depth / 4) as u32,
+                stride as u32,
+                (y * gs.width + x) as u32,
+                gs.width as u32,
             ],
         })
     }
@@ -644,36 +639,8 @@ impl Batch {
 #[derive(Clone, Default)]
 struct Mesh {
     vertices: Vec<[u32; 22]>,
-    surface: Vec<[u32; 3]>,
     tiles: Vec<[u32; 2]>,
-    x: usize,
-    y: usize,
-    depth: usize,
-    params: [u32; 15],
-}
-impl Mesh {
-    fn store(&self, gs: &mut Graphics, r: &Raster) {
-        let (base, stride, _) = r.target.unwrap();
-        let width = self.params[0] as usize;
-        for (row, line) in self.surface.chunks_exact(width).enumerate() {
-            let start = base + 4 * ((self.y + row) * stride + self.x);
-            let z = self.depth + row * stride * 4;
-            let pixel = 3 * ((self.y + row) * gs.width + self.x);
-            let colors = gs.state.vram[start..start + width * 4]
-                .as_chunks_mut::<4>()
-                .0;
-            let depths = gs.state.depth.data[z..z + width * 4].as_chunks_mut::<4>().0;
-            let rgb = gs.pixels[pixel..pixel + width * 3].as_chunks_mut::<3>().0;
-            for (i, &[c, d, touched]) in line.iter().enumerate() {
-                colors[i] = c.to_le_bytes();
-                depths[i] = d.to_le_bytes();
-                if touched != 0 {
-                    gs.dirty = true;
-                    rgb[i].copy_from_slice(&colors[i][..3]);
-                }
-            }
-        }
-    }
+    params: [u32; 22],
 }
 
 thread_local! {static GPU: Option<Renderer> = Renderer::new();}
@@ -781,13 +748,58 @@ fn metal_matches_cpu_rows_and_rejects_feedback() {
 }
 
 #[test]
+fn shared_surfaces_survive_cpu_updates_and_roundtrip_as_bytes() {
+    let Some(gpu) = Renderer::new() else {
+        assert_ne!(std::env::var("REVIVE_PS2_METAL").as_deref(), Ok("1"));
+        return;
+    };
+    let mut gs = Graphics::new();
+    gs.state.prim = 0x116;
+    gs.state.tex0 = (6 << 26) | (6 << 30) | (1 << 34);
+    gs.state.vram.resize(32768, 0);
+    gs.state.depth.data.resize(8192, 42);
+    let r = Raster::new(&gs.state, Some((16384, 64, 0)));
+    let mut addresses = None;
+    for color in [17, 91] {
+        gs.state.vram[..16384].fill(color);
+        assert!(gpu.draw(&mut gs, &r, [0, 0, 32, 32], (8, 8), &mut Mesh::default()));
+        assert_eq!(&gs.state.vram[16384..16388], &[color; 4]);
+        assert_eq!(&gs.pixels[..3], &[color; 3]);
+        let current = (
+            gs.state.vram.as_ptr(),
+            gs.state.depth.data.as_ptr(),
+            gs.pixels.as_ptr(),
+        );
+        assert_eq!(*addresses.get_or_insert(current), current);
+        gs.state.depth.data.resize(16384, 9);
+        assert_eq!(gs.state.depth.data[8191], 42);
+        assert_eq!(gs.state.depth.data[8192], 9);
+    }
+    for surface in [&gs.state.vram, &gs.state.depth.data, &gs.pixels] {
+        let bytes = bincode::serialize(surface).unwrap();
+        assert_eq!(bytes, bincode::serialize(&surface.to_vec()).unwrap());
+        let restored: super::Storage = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(&restored, surface);
+        let mut copy = surface.clone();
+        copy[0] ^= 255;
+        assert_ne!(copy[0], surface[0]);
+    }
+}
+
+#[test]
 fn filtered_sprite_and_ordered_triangles_match_cpu_at_a_fence() {
     use super::{Vertex, edge};
     if !GPU.with(|gpu| gpu.is_some()) {
         assert_ne!(std::env::var("REVIVE_PS2_METAL").as_deref(), Ok("1"));
         return;
     }
-    for offset in [(0, 0), (-4, -4), (4, 4)] {
+    for (offset, n) in [
+        ((0, 0), 15),
+        ((0, 0), 16),
+        ((0, 0), 34),
+        ((-4, -4), 34),
+        ((4, 4), 34),
+    ] {
         let mut gs = Graphics::new();
         gs.sample_offset = offset;
         gs.state.vram = (0..49152).map(|i| (i * 37 + i / 256) as u8).collect();
@@ -811,7 +823,7 @@ fn filtered_sprite_and_ordered_triangles_match_cpu_at_a_fence() {
         gs.state.filter[0] = 32;
         gs.state.clamp[0] = 10 | (62 << 14) | (62 << 34);
         gs.state.depth.test[0] = 0x5000d;
-        gs.state.depth.data = vec![0; 16384];
+        gs.state.depth.data = vec![0; 16384].into();
         gs.state.depth.data[260..264].copy_from_slice(&u32::MAX.to_le_bytes());
         let r = Raster::new(&gs.state, Some((32768, 64, 0)));
         let mut cpu = gs.clone();
@@ -833,7 +845,7 @@ fn filtered_sprite_and_ordered_triangles_match_cpu_at_a_fence() {
             fog: 255,
             uv: (0, 0),
         };
-        for k in 0..34 {
+        for k in 0..n {
             let a = vertex(0, 0, k * 100, [0., 0., 1.]);
             let b = vertex(960, 16, 501 + k * 100, [0.8, 0., 0.9]);
             let c = vertex(16, 992, 900 + k * 100, [0., 1.1, 1.2]);
@@ -857,7 +869,11 @@ fn filtered_sprite_and_ordered_triangles_match_cpu_at_a_fence() {
         let (draws, tris) = counts();
         gs.metal_batch = Some(Box::new(batch));
         gs.sync_native().unwrap();
-        assert_eq!(counts(), (draws + 1, tris + 34));
+        if n < 16 {
+            assert_eq!(counts(), (draws, tris));
+        } else {
+            assert_eq!(counts(), (draws + 1, tris + n as usize));
+        }
         assert_eq!(gs.pixels, cpu.pixels);
         assert_eq!(gs.state.vram, cpu.state.vram);
         assert_eq!(gs.state.depth.data, cpu.state.depth.data);
@@ -878,7 +894,7 @@ fn indexed_gouraud_upload_and_deferred_draw_retire_in_order() {
     gs.state.filter[0] = 32;
     gs.state.clamp[0] = 10 | (127 << 14) | (63 << 34);
     gs.state.depth.test[0] = 0x31001;
-    gs.state.depth.data = vec![0; 16384];
+    gs.state.depth.data = vec![0; 16384].into();
     gs.state.vram = (0..25600).map(|i| (i * 37 + i / 256) as u8).collect();
     gs.scissor = [0, 63, 0, 63];
     let r = Raster::new(&gs.state, Some((0, 64, 0)));
@@ -904,7 +920,16 @@ fn indexed_gouraud_upload_and_deferred_draw_retire_in_order() {
         flat: false,
     };
     let mut batch = Batch::new(r, [0; 4], (0, 0));
-    for _ in 0..12 {
+    for i in 0..12 {
+        // Exercise both mask words in the RGBA test above, and all three
+        // indexed color paths here. The final triangle uses 32-bit sums.
+        let mut tri = tri;
+        if i % 3 != 0 {
+            tri.b.x = 1024;
+            tri.c.y = 1024;
+            tri.area = edge(tri.a, tri.b, tri.c.x, tri.c.y);
+            tri.flat = i % 3 == 1;
+        }
         assert!(batch.append(tri, &r));
         cpu.rasterize_cpu::<INDEXED_CLAMP>(tri, &r);
     }

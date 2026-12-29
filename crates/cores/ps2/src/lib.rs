@@ -305,7 +305,7 @@ impl Machine {
             && let Some(feed) = &mut self.gs.feed
         {
             feed.stale = false;
-            self.native_scanout.1.clone_from(&self.gs.pixels);
+            self.gs.pixels[..].clone_into(&mut self.native_scanout.1);
             self.native_scanout.0 = self.gs.width;
         }
         self.gs.begin_slice();

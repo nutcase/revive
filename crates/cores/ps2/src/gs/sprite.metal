@@ -2,23 +2,23 @@
 using namespace metal;
 #pragma clang fp contract(off)
 
-kernel void sprite(device const uchar4 *src [[buffer(0)]],
-                   device uint *out [[buffer(1)]],
+kernel void sprite(device uint *ram [[buffer(0)]],
+                   device packed_uchar3 *rgb [[buffer(1)]],
                    constant uint *p [[buffer(2)]],
                    uint2 xy [[thread_position_in_grid]]) {
     uint w = p[0], h = p[1];
     if (xy.x >= w || xy.y >= h) return;
     uint stride = p[4], fx = p[5], fy = p[6], mask = p[7];
+    device const uchar4 *src = (device const uchar4 *)ram + p[9];
     uint i = xy.y * stride + xy.x;
     uint4 left = uint4(src[i]) * (16-fy) + uint4(src[i+stride]) * fy;
     uint4 right = uint4(src[i+1]) * (16-fy) + uint4(src[i+stride+1]) * fy;
     uchar4 c = uchar4((left * (16-fx) + right * fx) >> 8);
     if (p[8]) c.a = 128;
-    uint j = xy.y * w + xy.x;
+    uint j = p[10] + xy.y * p[2] + xy.x;
     uint rgba = as_type<uint>(c);
-    out[j] = mask ? (out[j] & mask) | (rgba & ~mask) : rgba;
-    device packed_uchar3 *rgb = (device packed_uchar3 *)(out + w*h);
-    rgb[j] = packed_uchar3(c.rgb);
+    ram[j] = mask ? (ram[j] & mask) | (rgba & ~mask) : rgba;
+    rgb[p[11] + xy.y*p[3] + xy.x] = packed_uchar3(c.rgb);
 }
 
 // One lane owns a destination pixel for the whole batch. Processing the
@@ -38,7 +38,7 @@ inline int edge(Vertex a, Vertex b, int2 p) {
 
 // PSMT8 full pages. Fetch CLUT colors before interpolation, including
 // the GS exchange of index bits 3 and 4.
-inline uint4 sampleColor(device const uchar4 *tex, constant uchar4 *palette,
+inline uint4 sampleColor(device const uchar4 *tex, device const uchar4 *palette,
                          uint x, uint y, uint stride, bool indexed) {
     if (!indexed) return uint4(tex[y*stride+x]);
     uint row = (y>>2)*2+(y&1);
@@ -50,25 +50,36 @@ inline uint4 sampleColor(device const uchar4 *tex, constant uchar4 *palette,
 
 constant bool indexed [[function_constant(0)]];
 
-kernel void triangles(device const uchar4 *tex [[buffer(0)]],
-                      constant uchar4 *palette [[buffer(5)]],
-                      device uint *surface [[buffer(1)]],
+kernel void triangles(device uint *ram [[buffer(0)]],
+                      device uint *depths [[buffer(1)]],
                       constant uint *p [[buffer(2)]],
                       device const uint2 *tiles [[buffer(4)]],
                       device const Triangle *tris [[buffer(3)]],
+                      device packed_uchar3 *rgb [[buffer(5)]],
+                      device atomic_uint *dirty [[buffer(6)]],
                       uint2 xy [[thread_position_in_grid]]) {
     if (xy.x >= p[0] || xy.y >= p[1]) return;
-    uint index = (xy.y*p[0]+xy.x)*3;
-    uint z = surface[index+1];
-    int4 dst = int4(as_type<uchar4>(surface[index]));
+    uint2 mask = tiles[(xy.y/16)*((p[0]+31)/32)+xy.x/32];
+    if (!any(mask != 0)) return;
+    device const uchar4 *tex = (device const uchar4 *)ram + p[15];
+    device const uchar4 *palette = (device const uchar4 *)ram + p[16];
+    uint index = xy.y*p[19]+xy.x;
+    uint z = depths[p[18]+index];
+    int4 dst = int4(as_type<uchar4>(ram[p[17]+index]));
     int2 pos = int2(xy)*16 + int2(p[2],p[3]);
 
     bool touched = false;
-    uint2 mask = tiles[(xy.y/16)*((p[0]+31)/32)+xy.x/32];
-    while (any(mask != 0)) {
-        uint bank = mask.x == 0;
-        uint k = bank*32 + ctz(mask[bank]);
-        mask[bank] &= mask[bank]-1;
+    // Consume the low word first to preserve primitive order.
+    uint bits = mask.x;
+    uint base = 0;
+    while (bits || mask.y) {
+        if (!bits) {
+            bits = mask.y;
+            mask.y = 0;
+            base = 32;
+        }
+        uint k = base + ctz(bits);
+        bits &= bits-1;
         Triangle tri = tris[k];
         Vertex a=tri.a, b=tri.b, c=tri.c;
         int3 w = int3(edge(b,c,pos),edge(c,a,pos),edge(a,b,pos));
@@ -101,13 +112,28 @@ kernel void triangles(device const uchar4 *tex [[buffer(0)]],
         uint4 right = sampleColor(tex,palette,r.x,l.y,p[14],indexed)*(16-fy) + sampleColor(tex,palette,r.x,r.y,p[14],indexed)*fy;
         int4 src = int4((left*(16-fx)+right*fx)>>8);
         if (indexed) {
-            ulong4 numerator = ulong(w.x)*ulong4(as_type<uchar4>(a.color))
-                             + ulong(w.y)*ulong4(as_type<uchar4>(b.color))
-                             + ulong(w.z)*ulong4(as_type<uchar4>(c.color));
-            uint4 color = uint4(float4(numerator)/float(tri.area));
-            ulong4 product = ulong4(color)*tri.area;
-            color -= select(uint4(0),uint4(1),bool4(product>numerator));
-            color += select(uint4(0),uint4(1),bool4(product+tri.area<=numerator));
+            uint4 color;
+            if (a.color == b.color && b.color == c.color) {
+                color = uint4(as_type<uchar4>(a.color));
+            } else if (tri.area <= 0xffffffffu / 256u) {
+                // Nonnegative weights sum to area. Even the correction
+                // product (color + 1) * area fits in a 32-bit lane.
+                uint4 numerator = uint(w.x)*uint4(as_type<uchar4>(a.color))
+                                + uint(w.y)*uint4(as_type<uchar4>(b.color))
+                                + uint(w.z)*uint4(as_type<uchar4>(c.color));
+                color = uint4(float4(numerator)/float(tri.area));
+                uint4 product = color*tri.area;
+                color -= select(uint4(0),uint4(1),product>numerator);
+                color += select(uint4(0),uint4(1),product+tri.area<=numerator);
+            } else {
+                ulong4 numerator = ulong(w.x)*ulong4(as_type<uchar4>(a.color))
+                                 + ulong(w.y)*ulong4(as_type<uchar4>(b.color))
+                                 + ulong(w.z)*ulong4(as_type<uchar4>(c.color));
+                color = uint4(float4(numerator)/float(tri.area));
+                ulong4 product = ulong4(color)*tri.area;
+                color -= select(uint4(0),uint4(1),bool4(product>numerator));
+                color += select(uint4(0),uint4(1),bool4(product+tri.area<=numerator));
+            }
             src = min((src*int4(color))>>7,255);
         }
         if (src.a) {
@@ -116,7 +142,13 @@ kernel void triangles(device const uchar4 *tex [[buffer(0)]],
             z = depth;
         }
     }
-    surface[index] = as_type<uint>(uchar4(dst));
-    surface[index+1] = z;
-    surface[index+2] = touched;
+    if (touched) {
+        ram[p[17]+index] = as_type<uint>(uchar4(dst));
+        depths[p[18]+index] = z;
+        rgb[p[20]+xy.y*p[21]+xy.x] = packed_uchar3(uchar3(dst.rgb));
+    }
+    // A sprite always marks the field dirty. Standalone indexed batches
+    // only count when at least one covered sample survives clipping.
+    if (indexed && simd_any(touched) && simd_is_first())
+        atomic_store_explicit(dirty, 1u, memory_order_relaxed);
 }

@@ -407,7 +407,7 @@ mod tests {
             } else {
                 15 | (7 << 4) | (7 << 24)
             };
-            st.vram = vec![193; 17408];
+            st.vram = vec![193; 17408].into();
             for i in 0..8 {
                 st.vram[8192 + crate::gs::indexed8_offset(i, 0, 128)] = i as u8;
                 let at = 16384 + 4 * i;
@@ -420,7 +420,7 @@ mod tests {
             }
             st.depth.test[0] = (3 << 16) | 0xd;
             st.depth.buffer[0] = 1 << 24;
-            st.depth.data = vec![9; 8192];
+            st.depth.data = vec![9; 8192].into();
             let target = gs.target();
             let raster = Raster::new(&gs.state, target);
             let vertex = |x, y, s| Vertex {

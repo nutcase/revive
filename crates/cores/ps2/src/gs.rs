@@ -1,5 +1,7 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod hires;
+mod storage;
+use storage::Storage;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
 #[cfg(all(
@@ -32,6 +34,9 @@ pub(super) struct Graphics {
     metal_worker: bool,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
+    metal_fault: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
     metal_batch: Option<Box<metal::Batch>>,
     #[serde(skip)]
     sample_offset: (i32, i32),
@@ -51,8 +56,7 @@ pub(super) struct Graphics {
     pub scan: bool,
     #[serde(skip)]
     pub stq: [u32; 3],
-    #[serde(with = "crate::state::bytes")]
-    pub pixels: Vec<u8>,
+    pub pixels: Storage,
     pub field_ticks: u32,
     csr: u32,
     dirty: bool,
@@ -101,8 +105,7 @@ pub(super) struct GsState {
     extent: u64,
     cursor: usize,
     end: usize,
-    #[serde(with = "crate::state::bytes")]
-    vram: Vec<u8>,
+    vram: Storage,
 }
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Vertex {
@@ -124,8 +127,7 @@ pub(super) struct Vertex {
 pub(super) struct Depth {
     test: [u32; 2],
     buffer: [u64; 2],
-    #[serde(with = "crate::state::bytes")]
-    data: Vec<u8>,
+    data: Storage,
 }
 impl Depth {
     #[inline]
@@ -1081,6 +1083,8 @@ impl Graphics {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_worker: false,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_fault: false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_batch: None,
             sample_offset: (0, 0),
             rendered: [0; 8],
@@ -1091,7 +1095,7 @@ impl Graphics {
             scan: false,
             trxpos: 0,
             stq: [0, 0, 1f32.to_bits()],
-            pixels: Vec::new(),
+            pixels: Storage::default(),
             field_ticks: 0,
             csr: 0,
             dirty: false,
@@ -1196,6 +1200,7 @@ impl Graphics {
         let page = base / 8192;
         self.rendered[page / 64] |= 1 << (page % 64);
         if end > self.state.vram.len() {
+            self.flush_metal();
             self.state.vram.resize(end, 0);
         }
         Some((
@@ -1356,7 +1361,7 @@ impl Graphics {
             }
             2 => {
                 // A contiguous PSMCT32 upload can replace the texture being
-                // sampled. Keep the old bytes live for CPU replay on failure.
+                // sampled. Queue the new bytes until the GPU is done.
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if let Some(batch) = &mut self.metal_batch {
                     let st = &mut self.state;
@@ -1761,7 +1766,8 @@ impl Graphics {
                     }
                 }
                 if span > st.vram.len() {
-                    st.vram.resize(span, 0);
+                    self.flush_metal();
+                    self.state.vram.resize(span, 0);
                 }
             }
             0x1a if data == 1 => (),
@@ -2406,7 +2412,7 @@ mod tests {
             gs.sample_offset = offset;
             gs.state.prim = 0x113;
             gs.state.tex0 = (1 << 14) | (2 << 26) | (2 << 30);
-            gs.state.vram = vec![0; 1024];
+            gs.state.vram = vec![0; 1024].into();
             for row in 0..3 {
                 for col in 0..3 {
                     let i = row * 256 + col * 4;
@@ -2443,7 +2449,8 @@ mod tests {
         let mut gs = Graphics::new();
         gs.state.vram = vec![
             0, 0, 0, 128, 200, 0, 0, 128, 0, 160, 0, 128, 200, 160, 240, 128,
-        ];
+        ]
+        .into();
         for ctx in 0..=1 {
             gs.register(6 + ctx, (1 << 26) | (1 << 30)).unwrap();
             gs.register(8 + ctx, 5).unwrap();
@@ -2483,7 +2490,7 @@ mod tests {
         let mut gs = Graphics::new();
         gs.state.prim = 0x13;
         gs.state.tex0 = (1 << 37) | (0x14 << 20) | (1 << 26) | (1 << 34);
-        gs.state.vram = vec![0; 512];
+        gs.state.vram = vec![0; 512].into();
         gs.state.vram[0] = 0x31;
         gs.state.vram[260..264].copy_from_slice(&[255, 0, 0, 128]);
         gs.state.vram[268..272].copy_from_slice(&[0, 200, 80, 0]);
@@ -2626,7 +2633,7 @@ mod tests {
     #[test]
     fn stq_sprite_uses_both_corners_and_subtracts_only_the_lit_texels() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![0; 512];
+        gs.state.vram = vec![0; 512].into();
         gs.state.vram[0..4].copy_from_slice(&[1, 1, 0, 1]);
         gs.state.vram[256..260].copy_from_slice(&[0, 0, 0, 128]);
         gs.state.vram[260..264].copy_from_slice(&[32, 60, 95, 64]);
@@ -2656,7 +2663,7 @@ mod tests {
     #[test]
     fn reglist_sprite_projects_st_and_filters_the_palette() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![0; 512];
+        gs.state.vram = vec![0; 512].into();
         gs.state.vram[1] = 1;
         gs.state.vram[260..264].fill(128);
         gs.register(
@@ -2681,7 +2688,7 @@ mod tests {
         let mut gs = Graphics::new();
         gs.color = [128; 3];
         gs.state.alpha = 128;
-        gs.state.vram = vec![0; 512];
+        gs.state.vram = vec![0; 512].into();
         // Two 4-bit indices select opaque white and transparent white.
         gs.state.vram[0] = 0x31;
         gs.state.vram[260..264].copy_from_slice(&[255, 255, 255, 128]);
@@ -2722,7 +2729,7 @@ mod tests {
         gs.register(6, (1 << 26) | (1 << 30)).unwrap();
         gs.register(8, 5).unwrap();
         gs.register(0x14, 0x60).unwrap();
-        gs.state.vram = vec![0, 0, 0, 0, 200, 0, 0, 0, 0, 160, 0, 0, 200, 160, 240, 0];
+        gs.state.vram = vec![0, 0, 0, 0, 200, 0, 0, 0, 0, 160, 0, 0, 200, 160, 240, 0].into();
         gs.state.uv0 = (8, 8);
         gs.state.uv = (40, 40);
         gs.rectangle(0, 0, 64, 64, 0);
@@ -2920,7 +2927,7 @@ mod tests {
     #[test]
     fn local_indexed_copy_handles_overlap_and_tiled_sources() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![0x21, 0x43, 0x65];
+        gs.state.vram = vec![0x21, 0x43, 0x65].into();
         gs.register(0x50, 0x1402000014020000).unwrap();
         gs.register(0x52, (1 << 32) | 5).unwrap();
         gs.register(0x51, (1 << 60) | (1 << 32)).unwrap();
@@ -3105,7 +3112,7 @@ mod tests {
     #[test]
     fn high_nibble_texture_reuses_banked_csm1_palette() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![0; 512];
+        gs.state.vram = vec![0; 512].into();
         gs.state.vram[3] = 0x81;
         gs.state.vram[256 + 16 * 4..256 + 17 * 4].fill(123);
         gs.register(6, (1 << 37) | (1 << 14) | (0x13 << 20) | (1 << 61))
@@ -3136,7 +3143,7 @@ mod tests {
     #[test]
     fn unsupported_texture_cannot_write_color_or_depth_and_tex2_can_repair_it() {
         let mut gs = Graphics::new();
-        gs.state.vram = vec![255; 256];
+        gs.state.vram = vec![255; 256].into();
         gs.register(1, 0x80808080).unwrap();
         for ctx in 0..=1 {
             gs.prim(0x116 | (u64::from(ctx) << 9)).unwrap();
