@@ -394,7 +394,8 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   Triangles use MMIN for positive fixed LOD and MMAG otherwise.
   Dynamic LOD and mipmap selection are not implemented.
   Linear VRAM and a separate
-  depth buffer approximate the page layout. Indexed texture reads handle
+  depth buffer approximate the page layout. PSMZ24 uploads and readbacks
+  pack three bytes per pixel with separate row strides. Indexed texture reads handle
   some 32-bit uploads viewed as PSMT4 or PSMT8. Palette lookup, clipping,
   contexts and scanout are incomplete. Missing or incorrectly shaded surfaces are expected.
 - The IPU handles chained input on DMA4 and RGB32 output on DMA3.

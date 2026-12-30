@@ -273,6 +273,14 @@ impl Machine {
         cursor.commit(self);
     }
 
+    fn vpu_stat(&mut self) -> Result<u32, String> {
+        // Microprograms run to completion in guest time. Finish deferred
+        // VU1 work before observing VBS1, without fencing GS rendering.
+        // Worker ownership and queued GIF output are not VU busy flags.
+        self.io.setup[1].reclaim()?;
+        Ok(0)
+    }
+
     #[inline(always)]
     fn load<const N: usize>(&mut self, addr: u32, ticks: &mut u32) -> Result<u64, String> {
         if !(addr as usize).is_multiple_of(N) {
@@ -293,7 +301,12 @@ impl Machine {
             return Ok(u64::from(self.io.read(p)?) | (u64::from(self.io.read(p + 4)?) << 32));
         }
         if N == 4 && p >> 16 == 0x1000 {
-            return self.io.read(p).map(u64::from);
+            let mut value = self.io.read(p)?;
+            if p == 0x1000_3c00 && self.io.vif1.reverse && self.gs.busdir {
+                self.sync_gif()?;
+                value |= self.gs.readback_qwords()? << 24;
+            }
+            return Ok(u64::from(value));
         }
         if matches!(N, 4 | 8) && p >> 16 == 0x1200 {
             self.sync_gif()?;
@@ -574,6 +587,10 @@ impl Machine {
                 if !store {
                     let data = if (base as usize) < crate::RAM_BYTES {
                         self.mem.ram.as_chunks::<16>().0[base as usize / 16]
+                    } else if base == 0x1000_5000 && self.io.vif1.reverse && self.gs.busdir {
+                        self.sync_clocks(ticks);
+                        self.sync_gif()?;
+                        self.gs.read_image()?
                     } else {
                         self.mem.read(base)?
                     };
@@ -796,6 +813,12 @@ impl Machine {
                 }
                 return Ok(false);
             }
+            0x12 if rs == 8 && rt < 4 => {
+                // BC2F/T and their likely forms test VPU-STAT.VBS1.
+                let active = self.vpu_stat()? & (1 << 8) != 0;
+                self.branch(active == (rt & 1 != 0), rt & 2 != 0, target);
+                return Ok(false);
+            }
             0x12 if matches!(rs, 1 | 5) && op & 0x7fe == 0 => {
                 // QMFC2 / QMTC2 transfer a full vector.
                 if rs == 5 {
@@ -832,9 +855,10 @@ impl Machine {
                 return Ok(false);
             }
             0x12 if (rs == 2 && rd == 29 || matches!(rs, 2 | 6) && rd == 28) && op & 0x7fe == 0 => {
-                // FBRST reset/force-break strobes self-clear. VU1 is idle.
+                // FBRST reset/force-break strobes self-clear.
                 if rs == 2 {
-                    self.write64(rt, 0);
+                    let value = if rd == 29 { self.vpu_stat()? } else { 0 };
+                    self.write64(rt, sx(value));
                 } else {
                     for (id, setup) in self.io.setup.iter_mut().enumerate() {
                         if b & (2 << (id * 8)) != 0 {

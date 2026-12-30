@@ -208,6 +208,30 @@ fn start_kick(m: &mut Machine) {
 }
 
 #[test]
+fn cop2_branch_observes_completed_program_without_losing_path1_output() {
+    let code = [
+        0x4900_0002, // BC2F +2
+        0x2508_0001, // increment t0 once in the delay slot
+        0x2508_0002, // skipped
+        0x4849_e800, // CFC2 t1,VPU-STAT
+        13,
+    ];
+    let mut fast = machine(true, &code);
+    let mut reference = machine(false, &code);
+    for m in [&mut fast, &mut reference] {
+        load_program(m);
+        m.io.setup[1].data[144..160].copy_from_slice(&(0x61u128 << 64).to_le_bytes());
+        start_kick(m);
+        m.regs[9] = 1;
+        assert_eq!(m.run_slice(32).unwrap(), SliceResult::Break);
+        assert_eq!((m.regs[8], m.regs[9]), (1, 0));
+        assert_eq!(m.io.setup[1].vu.vi[3], 1);
+        assert_ne!(m.gs.read(0x1200_1000, 4).unwrap() & 2, 0);
+    }
+    same_state(&mut fast, &mut reference);
+}
+
+#[test]
 fn reverse_dma_waits_for_a_path1_transfer_setup() {
     let value = 0x1234_5678_89ab_cdef_abcd_ef01_2345_6789u128;
     for threaded in [true, false] {

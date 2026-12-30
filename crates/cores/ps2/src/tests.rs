@@ -694,6 +694,34 @@ mod card_tests {
 }
 
 #[test]
+fn cop2_branches_observe_idle_vu1_and_annul_only_untaken_likely_slots() {
+    for (op, taken, annul) in [
+        (0x4900_0009u32, true, false), // BC2F
+        (0x4901_0009, false, false),   // BC2T
+        (0x4902_0009, true, false),    // BC2FL
+        (0x4903_0009, false, true),    // BC2TL
+    ] {
+        let pc = 0x0016_3898;
+        let mut m = Machine::new(pc, vec![0; RAM_BYTES], vec![]);
+        m.mem.write(pc, &op.to_le_bytes()).unwrap();
+        m.mem.write(pc + 4, &0x2508_0001u32.to_le_bytes()).unwrap(); // addiu t0,t0,1
+        m.mem.write(pc + 8, &13u32.to_le_bytes()).unwrap();
+        m.mem.write(pc + 40, &13u32.to_le_bytes()).unwrap();
+        assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+        assert_eq!(m.delay, !annul);
+        assert_eq!(m.pc(), pc + if annul { 8 } else { 4 });
+        if !annul {
+            assert!(!m.step().unwrap());
+        }
+        assert_eq!(m.regs[8], u128::from(!annul));
+        assert_eq!(m.pc(), pc + if taken { 40 } else { 8 });
+        assert!(m.step().unwrap());
+    }
+    // No other rt values encode a COP2 branch.
+    assert!(rom(&[0x4904_0009]).step().is_err());
+}
+
+#[test]
 fn vu0_quadwords_vector_math_and_masked_aliases_survive_restore() {
     let mut m = rom(&[
         0xd8810000, // lqc2 vf1,0(a0)
@@ -750,6 +778,84 @@ fn scratch_dma_wraps_and_resumes_at_the_next_quadword() {
     }
     assert_eq!(m.io.read(0x1000e010).unwrap() & 0x300, 0x300);
     assert_eq!(m.mem.ram[0..32], m.mem.ram[32..64]);
+}
+
+#[test]
+fn vif1_fifo_tracks_reverse_readback_and_pads_the_last_word() {
+    let mut m = rom(&[
+        0x3c08_1000, // lui t0,0x1000
+        0x8d09_3c00, // lw t1,VIF1_STAT
+        0x790a_5000, // lq t2,VIF1_FIFO
+        0x8d0b_3c00,
+        0x790c_5000,
+        0x8d0d_3c00,
+        13,
+    ]);
+    m.io.write(0x1000_3c00, 1 << 23).unwrap();
+    m.gs.write(0x1200_1040, 1, 8).unwrap();
+    // Six PSMCT24 pixels occupy 24 bytes in VRAM but only 18 on the bus.
+    let ad = |reg: u128, value: u64| (reg << 64) | u128::from(value);
+    let tag = (14 << 64) | (1u128 << 60) | 3;
+    m.gs.begin_slice();
+    for word in [
+        tag,
+        ad(0x50, 1 << 48),
+        ad(0x52, (1 << 32) | 6),
+        ad(0x53, 0),
+        (2 << 58) | 2,
+        u128::from_le_bytes(std::array::from_fn(|i| i as u8)),
+        u128::from_le_bytes(std::array::from_fn(|i| i as u8 + 16)),
+        tag,
+        ad(0x50, (1 << 24) | (1 << 16)),
+        ad(0x52, (1 << 32) | 6),
+        ad(0x53, 1),
+    ] {
+        m.gs.push(word).unwrap();
+    }
+    assert_eq!(m.run_slice(32).unwrap(), SliceResult::Break);
+    assert_eq!(m.regs[9], 0x0280_0000);
+    assert_eq!(
+        m.regs[10].to_le_bytes(),
+        [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20]
+    );
+    assert_eq!(m.regs[11], 0x0180_0000);
+    assert_eq!(m.regs[12], 0x1615);
+    assert_eq!(m.regs[13], 0x0080_0000);
+}
+
+#[test]
+fn reverse_vif1_dma_wraps_at_the_end_of_scratchpad() {
+    let mut m = rom(&[13]);
+    let ad = |reg: u128, value: u64| (reg << 64) | u128::from(value);
+    let tag = (14 << 64) | (1u128 << 60) | 3;
+    let buffer = (0x31 << 24) | (1 << 16);
+    for word in [
+        tag,
+        ad(0x50, buffer << 32),
+        ad(0x52, (1 << 32) | 8),
+        ad(0x53, 0),
+        (2 << 58) | 2,
+        u128::from_le_bytes([1; 16]),
+        u128::from_le_bytes([2; 16]),
+        tag,
+        ad(0x50, buffer),
+        ad(0x52, (1 << 32) | 8),
+        ad(0x53, 1),
+    ] {
+        m.gs.push(word).unwrap();
+    }
+    m.gs.write(0x1200_1040, 1, 8).unwrap();
+    m.io.write(0x1000_3c00, 1 << 23).unwrap();
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_9010, 0x8000_3ff0).unwrap();
+    m.io.write(0x1000_9020, 2).unwrap();
+    m.io.write(0x1000_9000, 0x100).unwrap();
+    m.tick_devices().unwrap();
+    m.tick_devices().unwrap();
+    assert_eq!(&m.mem.scratch[0x3ff0..], &[1; 16]);
+    assert_eq!(&m.mem.scratch[..8], &[2; 8]);
+    assert_eq!(&m.mem.scratch[8..16], &[0; 8]);
+    assert_eq!(m.io.read(0x1000_9020).unwrap(), 0);
 }
 
 #[test]

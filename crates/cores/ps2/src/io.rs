@@ -83,7 +83,7 @@ pub(super) struct VifDma {
     ctrl: u32,
     addr: u32,
     count: u32,
-    reverse: bool,
+    pub(super) reverse: bool,
     direct: u32,
 }
 impl VifSetup {
@@ -369,7 +369,7 @@ impl VifDma {
                 if !self.reverse || !gs.busdir {
                     return Ok(false);
                 }
-                mem.write(self.addr, &gs.read_image()?)?;
+                mem.write(Io::dma_address(self.addr)?, &gs.read_image()?)?;
             } else {
                 let word = Io::dma_word(mem, self.addr)?;
                 let size = 4096 << (id * 2);
@@ -489,13 +489,17 @@ impl Io {
         Ok(done)
     }
 
+    // MADR bit 31 selects the wrapping 16 KiB scratchpad in either direction.
+    fn dma_address(address: u32) -> Result<u32, String> {
+        match address {
+            0..=0x01ff_ffff => Ok(address),
+            0x8000_0000..=0xffff_ffff => Ok(0x7000_0000 | (address & 0x3fff)),
+            _ => Err(format!("DMA outside RAM at {address:#010x}")),
+        }
+    }
+
     pub(super) fn dma_word(mem: &crate::memory::Memory, address: u32) -> Result<u128, String> {
-        let addr = match address {
-            0..=0x01ff_ffff => address,
-            0x8000_0000..=0xffff_ffff => 0x7000_0000 | (address & 0x3fff),
-            _ => return Err(format!("DMA outside RAM at {address:#010x}")),
-        };
-        Ok(u128::from_le_bytes(mem.read(addr)?))
+        Ok(u128::from_le_bytes(mem.read(Self::dma_address(address)?)?))
     }
 
     fn gif_chain(&mut self, mem: &crate::memory::Memory) -> Result<(), String> {

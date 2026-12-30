@@ -254,6 +254,47 @@ fn indexed8_row(v: usize, stride: usize) -> usize {
 }
 
 impl GsState {
+    // PSMCT24 and PSMZ24 both pack triples on the bus. Keep cursor in
+    // 32-bit storage coordinates, excluding row padding, in both directions.
+    fn transfer_24<const UPLOAD: bool>(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+        let buffer = if UPLOAD {
+            self.upload >> 32
+        } else {
+            self.upload
+        };
+        let width = (self.extent as usize & 4095) * 4;
+        let height = (self.extent >> 32) as usize & 4095;
+        let pitch = ((buffer >> 16) & 63) as usize * 256;
+        let storage = if buffer >> 24 & 63 == 0x31 {
+            &mut self.depth.data
+        } else {
+            &mut self.vram
+        };
+        for byte in bytes {
+            if self.cursor == self.end {
+                break;
+            }
+            if width == 0 {
+                return Err("empty GS transfer".into());
+            }
+            let row = (self.end - self.cursor - 1) / width;
+            if row >= height {
+                return Err("invalid GS transfer row".into());
+            }
+            let off = self.cursor + (height - 1 - row) * pitch.saturating_sub(width);
+            if UPLOAD {
+                *storage.get_mut(off).ok_or("GS transfer outside VRAM")? = *byte;
+            } else {
+                *byte = storage.get(off).copied().unwrap_or(0);
+            }
+            self.cursor += 1;
+            if self.cursor & 3 == 3 && self.cursor < self.end {
+                self.cursor += 1;
+            }
+        }
+        Ok(())
+    }
+
     // PSMT8 IMAGE data is packed in both directions. The VRAM side
     // uses DBW for uploads and SBW for reads. cursor/end count payload
     // bytes, so a qword can straddle rows or end partway through one.
@@ -1349,6 +1390,19 @@ impl Graphics {
         }
         Ok(())
     }
+    // Reverse VIF1 draws directly from the same transfer as reverse DMA.
+    // Model immediate refill, including a zero-padded final quadword.
+    pub(super) fn readback_qwords(&mut self) -> Result<u32, String> {
+        self.sync_native()?;
+        let st = &self.state;
+        let mut bytes = st.end - st.cursor;
+        if matches!(st.upload >> 24 & 63, 1 | 0x31) {
+            // A 24-bit transfer omits every fourth byte of the 32-bit storage.
+            bytes -= st.end / 4 - st.cursor / 4;
+        }
+        Ok(bytes.div_ceil(16).min(16) as u32)
+    }
+
     pub fn read_image(&mut self) -> Result<[u8; 16], String> {
         self.sync_native()?;
         self.record(Op::ReadImage);
@@ -1362,17 +1416,8 @@ impl Graphics {
             st.transfer_indexed::<false>(&mut word[..n])?;
             return Ok(word);
         }
-        if (st.upload >> 24) & 63 == 1 {
-            for byte in &mut word {
-                if st.cursor >= st.end {
-                    break;
-                }
-                *byte = st.vram[st.cursor];
-                st.cursor += 1;
-                if st.cursor & 3 == 3 && st.cursor < st.end {
-                    st.cursor += 1;
-                }
-            }
+        if matches!(st.upload >> 24 & 63, 1 | 0x31) {
+            st.transfer_24::<false>(&mut word)?;
             return Ok(word);
         }
         word[..n].copy_from_slice(&st.vram[st.cursor..st.cursor + n]);
@@ -1464,30 +1509,8 @@ impl Graphics {
                     self.remaining -= 1;
                     return Ok(());
                 }
-                if format == 1 {
-                    // PSMCT24 consumes RGB triples across qword boundaries, but
-                    // the upper byte belongs to the independent high textures.
-                    for byte in word.to_le_bytes() {
-                        if st.cursor == st.end {
-                            break;
-                        }
-                        let width = (st.extent as usize & 4095) * 4;
-                        let stride = ((st.upload >> 48) & 63) as usize * 256;
-                        if width == 0 {
-                            return Err("empty GS transfer".into());
-                        }
-                        let row = (st.end - st.cursor - 1) / width;
-                        let height = (st.extent >> 32) as usize & 4095;
-                        if row >= height {
-                            return Err("invalid GS transfer row".into());
-                        }
-                        let off = st.cursor + (height - 1 - row) * stride.saturating_sub(width);
-                        *st.vram.get_mut(off).ok_or("GS transfer outside VRAM")? = byte;
-                        st.cursor += 1;
-                        if st.cursor & 3 == 3 && st.cursor < st.end {
-                            st.cursor += 1;
-                        }
-                    }
+                if matches!(format, 1 | 0x31) {
+                    st.transfer_24::<true>(&mut word.to_le_bytes())?;
                     self.remaining -= 1;
                     return Ok(());
                 }
@@ -1754,7 +1777,7 @@ impl Graphics {
                     0x14 => 0,
                     0x13 => 1,
                     2 | 10 => 2,
-                    1 => 4,
+                    1 | 0x31 => 4,
                     format => {
                         return Err(format!(
                             "unsupported GS transfer {data} format {format:#x}, buffer {buffer:#x}, extent {:#x}",
@@ -1781,7 +1804,7 @@ impl Graphics {
                         size * pixels
                     };
                 let span = st.end
-                    + if (size == 1 || (data == 0 && buffer >> 24 & 63 == 1)) && width != 0 {
+                    + if (size == 1 || matches!(buffer >> 24 & 63, 1 | 0x31)) && width != 0 {
                         size * stride.saturating_sub(width) * height.saturating_sub(1)
                     } else {
                         0
@@ -1789,7 +1812,11 @@ impl Graphics {
                 if span > 4 * 1024 * 1024 {
                     return Err("GS upload exceeds VRAM".into());
                 }
-                if data == 0 {
+                if data == 0 && buffer >> 24 & 63 == 0x31 {
+                    if st.depth.data.len() < span {
+                        st.depth.data.resize(span, 0);
+                    }
+                } else if data == 0 {
                     let base = buffer as u16 & 0x3fff;
                     // A contiguous linear upload replaces tiled views inside
                     // its range too. Leave gaps in strided transfers alone.
@@ -3173,6 +3200,39 @@ mod tests {
             assert_eq!(gs.state.vram[0], expected);
         }
     }
+    #[test]
+    fn z24_transfers_pack_depth_across_rows_and_qwords() {
+        let mut gs = Graphics::new();
+        let buffer = (0x31 << 24) | (2 << 16) | 32;
+        let xy = (1 << 16) | 3;
+        gs.state.depth.buffer[0] = (1 << 24) | 1;
+        gs.state.depth.fill(0, 131, 0x030201, 3);
+        gs.state.depth.fill(0, 259, 0x060504, 3);
+        gs.register(0x50, buffer).unwrap();
+        gs.register(0x51, xy).unwrap();
+        gs.register(0x52, (2 << 32) | 3).unwrap();
+        gs.register(0x53, 1).unwrap();
+        assert_eq!(gs.readback_qwords().unwrap(), 2);
+        let first = gs.read_image().unwrap();
+        assert_eq!(first, [1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6, 4]);
+        assert_eq!(gs.readback_qwords().unwrap(), 1);
+        let last = gs.read_image().unwrap();
+        assert_eq!(&last[..2], &[5, 6]);
+        assert_eq!(&last[2..], &[0; 14]);
+        assert_eq!(gs.readback_qwords().unwrap(), 0);
+
+        gs.register(0x50, buffer << 32).unwrap();
+        gs.register(0x51, xy << 32).unwrap();
+        gs.register(0x53, 0).unwrap();
+        gs.push((2 << 58) | 2).unwrap();
+        gs.push(u128::from_le_bytes([7; 16])).unwrap();
+        gs.push(u128::from_le_bytes([8; 16])).unwrap();
+        let end = 8192 + 4 * 262;
+        assert_eq!(&gs.state.depth.data[end - 4..end], &[7, 8, 8, 0]);
+        assert_eq!(&gs.state.depth.data[end - 16..end - 12], &[0; 4]);
+        assert_eq!(&gs.state.vram[end - 4..end], &[0; 4]);
+    }
+
     #[test]
     fn rgb24_crosses_qwords_preserving_high_texture_nibbles() {
         let mut gs = Graphics::new();
