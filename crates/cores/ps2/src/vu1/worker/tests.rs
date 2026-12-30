@@ -100,6 +100,50 @@ fn same_state(fast: &mut Machine, reference: &mut Machine) -> Vec<u8> {
 }
 
 #[test]
+fn full_gif_queue_resumes_before_later_programs_finish() {
+    use super::{Path, QUEUED_OUTPUT, mpsc};
+
+    let mut m = machine(true, &[]);
+    let setup = &mut m.io.setup[1];
+    let worker = setup.worker.as_mut().unwrap();
+    let (first, ready) = mpsc::sync_channel(1);
+    let (second, pending) = mpsc::sync_channel(1);
+    first.send(Ok(vec![AD | 1, 0x61 << 64])).unwrap(); // FINISH
+    for output in [ready, pending] {
+        worker.queue.push_back(Path::Program {
+            output,
+            initial_words: Some(0),
+        });
+    }
+    worker
+        .queue
+        .resize_with(QUEUED_OUTPUT - 1, || Path::Word(0));
+
+    // Keep the second program pending until push_gif returns. On a full
+    // drain the timeout disconnects it instead of hanging the test.
+    let (resume, gate) = mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        gate.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        second.send(Ok(Vec::new())).unwrap();
+    });
+    setup.push_gif(&mut m.gs, AD | 1).unwrap();
+    assert_eq!(
+        setup.worker.as_ref().unwrap().queue.len(),
+        QUEUED_OUTPUT - 1
+    );
+    assert_ne!(m.gs.read(0x1200_1000, 4).unwrap() & 2, 0);
+    m.gs.write(0x1200_1000, 2, 4).unwrap();
+    resume.send(()).unwrap();
+    producer.join().unwrap();
+    setup.drain(&mut m.gs, true).unwrap();
+    assert!(!setup.has_queued());
+    // The final word queued behind the pending program was a GIF tag.
+    setup.push_gif(&mut m.gs, 0x61 << 64).unwrap();
+    assert_ne!(m.gs.read(0x1200_1000, 4).unwrap() & 2, 0);
+}
+
+#[test]
 fn gif_paths_keep_their_order_and_snapshots_match_at_every_boundary() {
     for slice in [1, 7, 40] {
         let (mut fast, mut reference) = (machine(true, &[]), machine(false, &[]));

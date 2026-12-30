@@ -236,10 +236,18 @@ impl Iop {
         Ok(())
     }
 
+    fn interrupt_asserted(&self) -> bool {
+        self.control[0] & self.control[1] != 0 && self.control[2] & 1 != 0
+    }
+
     // The EE scheduler only enters this path with both SIF links idle.
     fn quiet_ticks(&self, limit: u32) -> u32 {
-        if self.control[0] & self.control[1] != 0
-            || self.cop[13] & 0x400 != 0
+        // An interrupt can stay pending throughout its handler. Only a
+        // change to Cause.IP2 or a deliverable interrupt requires step().
+        // The RAM batch stops before COP0 and interrupt controller accesses.
+        let asserted = self.interrupt_asserted();
+        if asserted != (self.cop[13] & 0x400 != 0)
+            || (asserted && self.cop[12] & 0x401 == 0x401)
             || self.drive.interrupt()
             || self.sio2.dma[0][2] & (1 << 24) != 0
             || (self.dma[1] | self.dma[5]) & 0xff000000 != 0
@@ -420,7 +428,7 @@ impl Iop {
             }
         }
         self.cop[13] &= !0x400;
-        if self.control[0] & self.control[1] != 0 && self.control[2] & 1 != 0 {
+        if self.interrupt_asserted() {
             self.cop[13] |= 0x400;
             if self.cop[12] & 0x401 == 0x401 {
                 let (r, v) = std::mem::take(&mut self.pending);
@@ -809,6 +817,36 @@ mod tests {
         assert_eq!(iop.read(&mem, &io, 0x1f801494, 4).unwrap(), 0x2858);
         assert_eq!(iop.read(&mem, &io, 0x1f801494, 4).unwrap(), 0x2058);
     }
+    #[test]
+    fn masked_interrupt_batches_stop_at_status_write_and_cause_transitions() {
+        let mut mem = Memory::new(vec![], vec![]);
+        let mut io = Io::new();
+        let mut iop = Iop::reset();
+        iop.pc = 0;
+        iop.next = 4;
+        iop.control = [1, 1, 1];
+        iop.cop[12] = 0x400; // IP2 enabled, global interrupts disabled
+        iop.regs[8] = 0x401;
+        mem.write(RAM + 20, &0x4088_6000u32.to_le_bytes()).unwrap(); // mtc0 t0,Status
+
+        assert_eq!(iop.run_quiet(&mut mem, &mut io, 16).unwrap(), 0);
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_ne!(iop.cop[13] & 0x400, 0);
+        assert_eq!(iop.run_quiet(&mut mem, &mut io, 16).unwrap(), 4);
+        assert_eq!(iop.pc, 20);
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_eq!(iop.run_quiet(&mut mem, &mut io, 16).unwrap(), 0);
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_eq!(iop.cop[14], 24);
+        assert_eq!(iop.pc, 0x8000_0080);
+
+        iop.control[2] = 0;
+        assert_eq!(iop.quiet_ticks(16), 0);
+        iop.step(&mut mem, &mut io).unwrap();
+        assert_eq!(iop.cop[13] & 0x400, 0);
+        assert_eq!(iop.quiet_ticks(16), 16);
+    }
+
     #[test]
     fn timer_target_interrupt_saves_interrupted_pc() {
         let mut mem = Memory::new(vec![], vec![0; 8]);

@@ -14,8 +14,9 @@ const MEMORY: usize = 16384;
 const QUEUED_JOBS: usize = 1024;
 const RECYCLED_BUFFERS: usize = 256;
 const QUEUED_WRITES: usize = 2048;
-// Bounds both the words held back by a slow microprogram and its successors.
-const QUEUED_OUTPUT: usize = 65536;
+// Allow two 64K-word DMA bursts behind a slow microprogram. Count both
+// deferred words and programs toward the backpressure threshold.
+const QUEUED_OUTPUT: usize = 128 * 1024;
 const DISCONNECTED: &str = "VU1 worker disconnected";
 
 type Output = Result<Vec<u128>, String>;
@@ -359,7 +360,9 @@ impl VifSetup {
         };
         worker.queue.push_back(Path::Word(word));
         if worker.queue.len() >= QUEUED_OUTPUT {
-            self.drain(gs, true)?;
+            // Make room for more GIF traffic without waiting for every
+            // later microprogram to finish.
+            self.drain(gs, false)?;
         }
         Ok(())
     }
@@ -368,8 +371,8 @@ impl VifSetup {
         self.worker.as_ref().is_some_and(|w| !w.queue.is_empty())
     }
 
-    /// Send finished output to the GS in order. Block for the rest before
-    /// any operation which observes the GS.
+    /// Forward ready output in order, waiting only while the queue is full.
+    /// Operations that observe the GS must wait for all remaining output.
     pub(crate) fn drain(&mut self, gs: &mut Graphics, block: bool) -> Result<(), String> {
         let Some(worker) = &mut self.worker else {
             return Ok(());
@@ -392,7 +395,7 @@ impl Worker {
                     output,
                     initial_words,
                 } => {
-                    let words = if block {
+                    let words = if block || self.queue.len() >= QUEUED_OUTPUT {
                         output.recv().map_err(|_| DISCONNECTED)??
                     } else {
                         match output.try_recv() {

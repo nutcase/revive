@@ -53,6 +53,13 @@ pub(super) struct Graphics {
     #[serde(skip)]
     // One bit per 8 KiB FRAME base in the 4 MiB GS address space.
     rendered: [u64; 8],
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[serde(skip)]
+    texture: neon::Repeat8,
     pub state: GsState,
     #[serde(skip)]
     pub busdir: bool,
@@ -825,7 +832,6 @@ impl Raster {
         let min = (clamp >> (4 + axis * 20) & 1023) as i32;
         let max = (clamp >> (14 + axis * 20) & 1023) as i32;
         let mode = match MODE {
-            INDEXED_ADD => 0,
             INDEXED_CLAMP | RGBA_OVER => 2,
             INDEXED_REPEAT => 3,
             _ => clamp >> (axis * 2) & 3,
@@ -1295,6 +1301,12 @@ impl Graphics {
             metal_pending: false,
             sample_offset: (0, 0),
             rendered: [0; 8],
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            texture: Default::default(),
             state: GsState::default(),
             busdir: false,
             frame: [0; 2],
@@ -2120,7 +2132,8 @@ impl Graphics {
             }
             if format == 0x13 && raster.layout & 0x8000 == 0 {
                 match raster.blend {
-                    0x48 if raster.clamp & 15 == 0 => {
+                    // Both repeat and clamp use linear PSMT8 addressing.
+                    0x48 if matches!(raster.clamp & 15, 0 | 5) => {
                         return self.rasterize::<INDEXED_ADD>(tri, &raster);
                     }
                     SUBTRACT_SOURCE => return self.rasterize::<INDEXED_SUBTRACT>(tri, &raster),
@@ -2230,6 +2243,16 @@ impl Graphics {
         } else {
             None
         };
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let cached = matches!(MODE, INDEXED_SUBTRACT | LINEAR_OVER)
+            && x1 - x0 >= 12
+            && self
+                .texture
+                .prepare(raster, &self.state.vram, self.width, y1 as usize);
         let constant_z = tri.constant_depth();
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
         let perspective = MODE != GENERAL || raster.prim & 0x110 == 16;
@@ -2292,6 +2315,7 @@ impl Graphics {
                         raster,
                         ((x0 + span.start) as usize, y as usize),
                         groups,
+                        cached,
                         weights,
                         dx,
                     );
