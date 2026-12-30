@@ -30,14 +30,14 @@ impl Drop for Geometry {
 }
 
 pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, r: &Raster, t: Triangle) -> bool {
-    if !enabled() || (gs.metal_draws.is_empty() && !GPU.with(Option::is_some)) {
+    if !enabled() || (gs.worker_draws.is_empty() && !GPU.with(Option::is_some)) {
         return false;
     }
     // Submit a full list while the worker decodes the next one.
-    if gs.metal_draws.len() == 4096 {
+    if gs.worker_draws.len() == 4096 {
         drain(gs);
     }
-    gs.metal_draws.push(Deferred {
+    gs.worker_draws.push(Deferred {
         draw: Graphics::rasterize_cpu::<MODE>,
         tri: t,
         raster: *r,
@@ -48,10 +48,10 @@ pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, r: &Raster, t: Tri
 }
 
 pub(in crate::gs) fn drain(gs: &mut Graphics) {
-    let mut list = std::mem::take(&mut gs.metal_draws);
+    let mut list = std::mem::take(&mut gs.worker_draws);
     execute(gs, &list);
     list.clear();
-    gs.metal_draws = list;
+    gs.worker_draws = list;
 }
 
 pub(in crate::gs) fn wait(gs: &mut Graphics) {

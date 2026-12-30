@@ -5,6 +5,8 @@ use super::{
     LINEAR_OVER, RGBA_OVER, Raster, Triangle, indexed8_column, indexed8_combine, indexed8_row,
 };
 use std::arch::aarch64::*;
+#[cfg(target_os = "macos")]
+pub(in crate::gs) mod overlay;
 
 #[target_feature(enable = "neon")]
 fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4] {
@@ -150,6 +152,17 @@ fn subtract(old: uint8x16_t, down: uint8x16_t, alpha: uint8x16_t) -> uint8x16_t 
 }
 
 #[target_feature(enable = "neon")]
+fn broadcast_alpha(src: uint8x16_t) -> uint8x16_t {
+    // SAFETY: The shuffle table has one byte for every channel.
+    unsafe {
+        vqtbl1q_u8(
+            src,
+            vld1q_u8([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15].as_ptr()),
+        )
+    }
+}
+
+#[target_feature(enable = "neon")]
 fn blend_pixels<const MODE: u8>(
     dst: &mut [u8; 16],
     rgb: &mut [u8; 12],
@@ -168,10 +181,7 @@ fn blend_pixels<const MODE: u8>(
         } else {
             modulate(tex, vld1q_u8(colors.as_ptr().cast()))
         };
-        let alpha = vqtbl1q_u8(
-            src,
-            vld1q_u8([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15].as_ptr()),
-        );
+        let alpha = broadcast_alpha(src);
         let sum = if MODE == INDEXED_OPAQUE {
             src
         } else if MODE == INDEXED_ADD {
@@ -289,13 +299,27 @@ pub(super) struct Repeat8 {
 
 impl Repeat8 {
     pub(super) fn prepare(&mut self, r: &Raster, vram: &[u8], width: usize, bottom: usize) -> bool {
+        self.prepare_for_draws(r, vram, width, bottom, false)
+    }
+
+    fn prepare_for_draws(
+        &mut self,
+        r: &Raster,
+        vram: &[u8],
+        width: usize,
+        bottom: usize,
+        batch: bool,
+    ) -> bool {
         if !r.linear || r.tex >> 20 & 63 != 0x13 || !matches!(r.clamp & 15, 0 | 5) {
             return false;
         }
         let shift = (r.tex >> 26 & 15) as u32;
         let w = 1usize << shift;
         let h = 1usize << (r.tex >> 30 & 15);
-        if w != r.stride || w * h > 32 * 1024 {
+        // Only expand a full 256x256 texture when the entire batch can
+        // share one validation and the same cache of bilinear neighbors.
+        let limit = if batch { 64 * 1024 } else { 32 * 1024 };
+        if w != r.stride || w * h > limit {
             return false;
         }
         let Some((base, stride, _)) = r.target else {
@@ -308,7 +332,7 @@ impl Repeat8 {
         }
         // Avoid expanding textures used by a single primitive.
         let key = (r.base, pal, w, h);
-        if self.previous.replace(key) != Some(key) {
+        if self.previous.replace(key) != Some(key) && !batch {
             return false;
         }
         let Some(indices) = vram.get(r.base..r.base + w * h) else {

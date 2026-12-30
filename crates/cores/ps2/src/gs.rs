@@ -44,7 +44,8 @@ pub(super) struct Graphics {
     metal_batch: Option<Box<metal::Batch>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
-    metal_draws: Vec<Deferred>,
+    // The worker uses a single ordered queue. The backend is fixed at startup.
+    worker_draws: Vec<Deferred>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
     metal_pending: bool,
@@ -1296,7 +1297,7 @@ impl Graphics {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_batch: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            metal_draws: Vec::new(),
+            worker_draws: Vec::new(),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_pending: false,
             sample_offset: (0, 0),
@@ -1363,8 +1364,14 @@ impl Graphics {
             self.flush_draws();
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if !self.metal_draws.is_empty() {
-            metal::drain(self);
+        if !self.worker_draws.is_empty() {
+            #[cfg(all(target_feature = "neon", target_endian = "little"))]
+            if !metal::enabled() {
+                neon::overlay::drain(self);
+            }
+            if !self.worker_draws.is_empty() {
+                metal::drain(self);
+            }
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.metal_pending {
@@ -1768,7 +1775,7 @@ impl Graphics {
         // Only submit on actual state changes. Repeated register writes
         // are common between strips sharing the same texture and depth.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if reg == 0x53 && (!self.metal_draws.is_empty() || self.metal_pending) {
+        if reg == 0x53 && (!self.worker_draws.is_empty() || self.metal_pending) {
             self.flush_metal();
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2161,6 +2168,15 @@ impl Graphics {
         if self.metal_worker
             && self.metal_batch.is_none()
             && metal::queue::<MODE>(self, raster, tri)
+        {
+            return;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(all(target_feature = "neon", target_endian = "little"))]
+        if MODE == LINEAR_OVER
+            && self.metal_worker
+            && !metal::enabled()
+            && neon::overlay::queue(self, tri, raster)
         {
             return;
         }
