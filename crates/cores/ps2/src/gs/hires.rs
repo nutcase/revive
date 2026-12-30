@@ -244,6 +244,7 @@ impl Graphics {
         }
         let s = self.samples.as_mut().unwrap();
         s.draws.push(Deferred {
+            mode: MODE,
             draw: Graphics::rasterize_clipped::<MODE>,
             tri,
             raster: *raster,

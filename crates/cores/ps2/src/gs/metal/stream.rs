@@ -38,6 +38,7 @@ pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, r: &Raster, t: Tri
         drain(gs);
     }
     gs.worker_draws.push(Deferred {
+        mode: MODE,
         draw: Graphics::rasterize_cpu::<MODE>,
         tri: t,
         raster: *r,
@@ -615,6 +616,7 @@ mod tests {
             last: c.color,
         };
         Deferred {
+            mode: GENERAL,
             draw: Graphics::rasterize_cpu::<GENERAL>,
             tri,
             raster: r,

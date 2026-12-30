@@ -6,7 +6,9 @@ use super::{
 };
 use std::arch::aarch64::*;
 #[cfg(target_os = "macos")]
-pub(in crate::gs) mod overlay;
+mod overlay;
+#[cfg(target_os = "macos")]
+pub(in crate::gs) mod parallel;
 
 #[target_feature(enable = "neon")]
 fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4] {
@@ -538,6 +540,33 @@ fn interpolate_quad(u: [i32; 4], v: [i32; 4], [a, b, c, d]: [uint8x16_t; 4]) -> 
     unsafe { std::mem::transmute::<uint8x16_t, [[u8; 4]; 4]>(vcombine_u8(lo, hi)) }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn mix_stq(tri: &Triangle, w: [int32x4_t; 3], i: usize) -> float32x4_t {
+    let [wa, wb, wc] = w.map(|v| vcvtq_f32_s32(v));
+
+    vaddq_f32(
+        vaddq_f32(
+            vmulq_n_f32(wa, f32::from_bits(tri.a.stq[i])),
+            vmulq_n_f32(wb, f32::from_bits(tri.b.stq[i])),
+        ),
+        vmulq_n_f32(wc, f32::from_bits(tri.c.stq[i])),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn coord(st: float32x4_t, q: float32x4_t, scale: f32, linear: bool) -> [i32; 4] {
+    let uv = vcvtmq_s32_f32(vmulq_n_f32(vdivq_f32(st, q), scale));
+    let uv = if linear {
+        vqsubq_s32(uv, vdupq_n_s32(8))
+    } else {
+        uv
+    };
+    // SAFETY: The vector and array have the same four i32 lanes.
+    unsafe { std::mem::transmute::<int32x4_t, [i32; 4]>(uv) }
+}
+
 impl Graphics {
     #[target_feature(enable = "neon")]
     pub(super) fn draw_quads<const MODE: u8>(
@@ -552,6 +581,39 @@ impl Graphics {
     ) {
         let (base, stride, _) = raster.target.unwrap();
         let (x, y) = start;
+        let offset = y * stride + x;
+        if let Some(span) = BlendSpan::new::<MODE>(self, raster, offset, groups * 4) {
+            let at = base + offset * 4;
+            let pos = (y * self.width + x) * 3;
+            let z = span.depth_start;
+            let end = at + groups * 16;
+            let (dst, source) = self.state.vram.split_at_mut(end);
+            // Split on a whole GS block so both TEX0 bases stay representable.
+            let split = end.next_multiple_of(256);
+            let source = source.get(split - end..).unwrap_or_default();
+            let shader = Shader {
+                raster: raster.rebased(split, MODE),
+                source,
+                cache: cached.then_some(&self.texture),
+                z_mask: span.z_mask,
+                write_z: !super::Depth::write_masked(
+                    raster.test,
+                    self.state.depth.buffer[raster.ctx],
+                ),
+            };
+            self.dirty |= shader
+                .shade::<MODE>(
+                    tri,
+                    weights,
+                    dx,
+                    &mut dst[at..],
+                    &mut self.pixels[pos..pos + groups * 12],
+                    &mut self.state.depth.data[z..z + groups * 16],
+                )
+                .into_iter()
+                .any(|lane| lane != 0);
+            return;
+        }
         let inverse = u32::MAX / tri.area as u32 + 1;
         let sizes = raster.st_scale();
         // SAFETY: Four initialized i32 values are read from the array.
@@ -562,129 +624,156 @@ impl Graphics {
                 vmulq_n_s32(lanes, dx[i] as i32),
             )
         });
-        let blend = BlendSpan::new::<MODE>(self, raster, y * stride + x, groups * 4);
-        // Even a transparent fragment must copy the destination into
-        // the scanout if it passes the Q and depth tests.
-        let transparent =
-            matches!(MODE, INDEXED_ADD | INDEXED_SUBTRACT) && tri.flat && tri.last[3] == 0;
         for group in 0..groups {
-            let [wa, wb, wc] = w.map(|v| vcvtq_f32_s32(v));
-            let mix = |i: usize| {
-                vaddq_f32(
-                    vaddq_f32(
-                        vmulq_n_f32(wa, f32::from_bits(tri.a.stq[i])),
-                        vmulq_n_f32(wb, f32::from_bits(tri.b.stq[i])),
-                    ),
-                    vmulq_n_f32(wc, f32::from_bits(tri.c.stq[i])),
+            let q = mix_stq(tri, w, 2);
+            let uv = |i| coord(mix_stq(tri, w, i), q, sizes[i], raster.linear);
+            let z = depth(tri, w);
+            // SAFETY: The vector and array have the same four f32 lanes.
+            let q = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(q) };
+            let (u, v) = (uv(0), uv(1));
+            let rgba = colors(tri, w, inverse);
+            for lane in 0..4 {
+                if q[lane] == 0.0 {
+                    continue;
+                }
+                self.dirty = true;
+                let x = x + group * 4 + lane;
+                let offset = y * stride + x;
+                let Some(write) = self.state.depth.check(raster.ctx, offset, z[lane]) else {
+                    continue;
+                };
+                let pos = 3 * (y * self.width + x);
+                self.state.textured_fragment::<MODE>(
+                    raster,
+                    base / 4 + offset,
+                    write,
+                    &mut self.pixels[pos..pos + 3],
+                    rgba[lane],
+                    (u[lane], v[lane]),
+                );
+            }
+            for i in 0..3 {
+                w[i] = vaddq_s32(w[i], vdupq_n_s32(dx[i] as i32 * 4));
+            }
+        }
+    }
+}
+
+impl Raster {
+    // Only call after checking that all sampled addresses follow the
+    // destination. TEX0 stores its CLUT base in 256-byte units.
+    fn rebased(&self, split: usize, mode: u8) -> Self {
+        let mut r = *self;
+        r.base -= split;
+        if mode != RGBA_OVER {
+            r.tex -= ((split / 256) as u64) << 37;
+        }
+        r
+    }
+}
+
+// Both serial and banded draws use the same vector kernel. Read-only
+// texture memory is disjoint from all three mutable destinations.
+struct Shader<'a> {
+    raster: Raster,
+    source: &'a [u8],
+    cache: Option<&'a Repeat8>,
+    z_mask: u32,
+    write_z: bool,
+}
+
+impl Shader<'_> {
+    #[target_feature(enable = "neon")]
+    fn shade<const MODE: u8>(
+        &self,
+        tri: &Triangle,
+        weights: [i64; 3],
+        dx: [i64; 3],
+        dst: &mut [u8],
+        rgb: &mut [u8],
+        zs: &mut [u8],
+    ) -> [u32; 4] {
+        let raster = &self.raster;
+        let (source, cache, z_mask, write_z) = (self.source, self.cache, self.z_mask, self.write_z);
+        let inverse = u32::MAX / tri.area as u32 + 1;
+        let sizes = raster.st_scale();
+        // SAFETY: Four initialized i32 values are read from the array.
+        let lanes = unsafe { vld1q_s32([0, 1, 2, 3].as_ptr()) };
+        let mut w = std::array::from_fn(|i| {
+            vaddq_s32(
+                vdupq_n_s32(weights[i] as i32),
+                vmulq_n_s32(lanes, dx[i] as i32),
+            )
+        });
+        let mut dirty = vdupq_n_u32(0);
+        let transparent = matches!(MODE, INDEXED_ADD | INDEXED_SUBTRACT | LINEAR_OVER)
+            && tri.flat
+            && tri.last[3] == 0;
+        for ((out, scan), zbytes) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(rgb.as_chunks_mut::<12>().0)
+            .zip(zs.as_chunks_mut::<16>().0)
+        {
+            let q = mix_stq(tri, w, 2);
+            let uv = |i| coord(mix_stq(tri, w, i), q, sizes[i], raster.linear);
+            let valid = vmvnq_u32(vceqzq_f32(q));
+            dirty = vorrq_u32(dirty, valid);
+            let test = raster.test >> 17 & 3;
+            // SAFETY: A complete group contains four initialized Z words.
+            let old = unsafe { vreinterpretq_u32_u8(vld1q_u8(zbytes.as_ptr())) };
+            let z = if test == 1 && !write_z {
+                vdupq_n_u32(0)
+            } else {
+                // SAFETY: depth returns four u32 lanes.
+                vandq_u32(
+                    unsafe { vld1q_u32(depth(tri, w).as_ptr()) },
+                    vdupq_n_u32(z_mask),
                 )
             };
-            let q = mix(2);
-            let coord = |i: usize| {
-                let uv = vcvtmq_s32_f32(vmulq_n_f32(vdivq_f32(mix(i), q), sizes[i]));
-                let uv = if raster.linear {
-                    vqsubq_s32(uv, vdupq_n_s32(8))
-                } else {
-                    uv
-                };
-                // SAFETY: The vector and array have the same four i32 lanes.
-                unsafe { std::mem::transmute::<int32x4_t, [i32; 4]>(uv) }
+            let pass = match test {
+                2 => vandq_u32(valid, vcgeq_u32(z, old)),
+                3 => vandq_u32(valid, vcgtq_u32(z, old)),
+                _ => valid,
             };
-            let z = if matches!(MODE, INDEXED_ADD | INDEXED_SUBTRACT)
-                && raster.test >> 17 & 3 == 1
-                && blend.is_some()
-            {
-                [0; 4]
-            } else {
-                depth(tri, w)
-            };
-            if let Some(span) = &blend {
-                let at = span.depth_start + group * 16;
-                let zbytes = &mut self.state.depth.data[at..at + 16];
-                // SAFETY: The slices contain 16 initialized bytes each.
-                let (old, z) = unsafe {
-                    (
-                        vreinterpretq_u32_u8(vld1q_u8(zbytes.as_ptr())),
-                        vandq_u32(vld1q_u32(z.as_ptr()), vdupq_n_u32(span.z_mask)),
-                    )
-                };
-                let valid = vmvnq_u32(vceqzq_f32(q));
-                self.dirty |= vmaxvq_u32(valid) != 0;
-                let pass = if matches!(
-                    MODE,
-                    INDEXED_ADD | INDEXED_OPAQUE | RGBA_OVER | LINEAR_OVER | INDEXED_SUBTRACT
-                ) {
-                    match raster.test >> 17 & 3 {
-                        2 => vandq_u32(valid, vcgeq_u32(z, old)),
-                        3 => vandq_u32(valid, vcgtq_u32(z, old)),
-                        _ => valid,
-                    }
+            if vmaxvq_u32(pass) != 0 {
+                let tex = if transparent {
+                    [[0; 4]; 4]
                 } else {
-                    valid
-                };
-                if vmaxvq_u32(pass) != 0 {
-                    let vram = &mut self.state.vram;
-                    let tex = if transparent {
-                        [[0; 4]; 4]
-                    } else {
-                        let (u, v) = (coord(0), coord(1));
-                        if cached && (raster.clamp & 15 == 0 || self.texture.interior(u, v)) {
-                            self.texture.sample(u, v)
-                        } else {
-                            filter_quad::<MODE>(raster, vram, u, v)
-                        }
-                    };
-                    let x = x + group * 4;
-                    let at = base + 4 * (y * stride + x);
-                    let pos = 3 * (y * self.width + x);
-                    let write = blend_pixels::<MODE>(
-                        (&mut vram[at..at + 16]).try_into().unwrap(),
-                        (&mut self.pixels[pos..pos + 12]).try_into().unwrap(),
-                        tex,
-                        colors(tri, w, inverse),
-                        pass,
-                        raster.alpha_threshold::<MODE>(),
-                    );
-                    if !super::Depth::write_masked(raster.test, self.state.depth.buffer[raster.ctx])
+                    let (u, v) = (uv(0), uv(1));
+                    if let Some(cache) = cache
+                        && (raster.clamp & 15 == 0 || cache.interior(u, v))
                     {
-                        // SAFETY: The same 16-byte Z slice was loaded above.
-                        unsafe {
-                            vst1q_u8(
-                                zbytes.as_mut_ptr(),
-                                vreinterpretq_u8_u32(vbslq_u32(write, z, old)),
-                            )
-                        };
+                        cache.sample(u, v)
+                    } else {
+                        filter_quad::<MODE>(raster, source, u, v)
                     }
-                }
-            } else {
-                // SAFETY: The vector and array have the same four f32 lanes.
-                let q = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(q) };
-                let (u, v) = (coord(0), coord(1));
-                let rgba = colors(tri, w, inverse);
-                for lane in 0..4 {
-                    if q[lane] == 0.0 {
-                        continue;
+                };
+                let write = blend_pixels::<MODE>(
+                    out,
+                    scan,
+                    tex,
+                    colors(tri, w, inverse),
+                    pass,
+                    raster.alpha_threshold::<MODE>(),
+                );
+                if write_z {
+                    // SAFETY: The same 16-byte Z slice was loaded above.
+                    unsafe {
+                        vst1q_u8(
+                            zbytes.as_mut_ptr(),
+                            vreinterpretq_u8_u32(vbslq_u32(write, z, old)),
+                        )
                     }
-                    self.dirty = true;
-                    let x = x + group * 4 + lane;
-                    let offset = y * stride + x;
-                    let Some(write) = self.state.depth.check(raster.ctx, offset, z[lane]) else {
-                        continue;
-                    };
-                    let pos = 3 * (y * self.width + x);
-                    self.state.textured_fragment::<MODE>(
-                        raster,
-                        base / 4 + offset,
-                        write,
-                        &mut self.pixels[pos..pos + 3],
-                        rgba[lane],
-                        (u[lane], v[lane]),
-                    );
                 }
             }
             for i in 0..3 {
                 w[i] = vaddq_s32(w[i], vdupq_n_s32(dx[i] as i32 * 4));
             }
         }
+        // SAFETY: Four u32 lanes. The caller masks any padded tail lanes.
+        unsafe { std::mem::transmute::<uint32x4_t, [u32; 4]>(dirty) }
     }
 }
 

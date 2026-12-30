@@ -318,6 +318,7 @@ impl Batch {
             return false;
         }
         self.deferred.push(Deferred {
+            mode: MODE,
             draw: Graphics::rasterize_cpu::<MODE>,
             tri,
             raster: *raster,

@@ -82,18 +82,14 @@ impl Graphics {
         } else {
             None
         };
-        for y in y0..y1 {
+        let draw_row = |y: usize, out: &mut [[u8; 4]], pixels: &mut [[u8; 3]]| {
             let v = sprite.v_at(y as i32, dy);
             let row = |j| r.coord(j, 1) * r.stride;
             let a = row(v >> 4);
             let b = row((v >> 4) + 1);
             let fy = (v & 15) as u64;
-            let at = y * self.width + x0;
-            let pixels = &mut self.pixels.as_chunks_mut::<3>().0[at..at + xs.len()];
             let offset = (y - y0) * stride;
             let zs = depth.map(|data| &data[offset..offset + xs.len()]);
-            let at = base / 4 + y * stride + x0;
-            let out = &mut dst[at..at + xs.len()];
             let scalar_start = 0;
             #[cfg(all(
                 target_arch = "aarch64",
@@ -127,6 +123,44 @@ impl Graphics {
                 } else {
                     Raster::blend_rgb(&mut out[i], src, alpha, u64::from(alpha), &mut pixels[i]);
                 }
+            }
+        };
+        let width = self.width;
+        let pixels = self.pixels.as_chunks_mut::<3>().0;
+        // Band only large independent blits. High-resolution planes are
+        // already distributed to separate workers.
+        if (y1 - y0) * xs.len() >= 128 * 1024
+            && self.sample_offset == (0, 0)
+            && self.samples.is_none()
+            && stride >= x1
+            && base / 4 + y1 * stride <= dst.len()
+        {
+            let band = super::bands::Band {
+                y: y0,
+                color: &mut dst[base / 4 + y0 * stride..base / 4 + y1 * stride],
+                rgb: &mut pixels[y0 * width..y1 * width],
+                depth: &mut [],
+            };
+            super::bands::render(band, stride, width, |band| {
+                for (i, (out, line)) in band
+                    .color
+                    .chunks_mut(stride)
+                    .zip(band.rgb.chunks_mut(width))
+                    .enumerate()
+                {
+                    draw_row(band.y + i, &mut out[x0..x1], &mut line[x0..x1]);
+                }
+                true
+            });
+        } else {
+            for y in y0..y1 {
+                let at = base / 4 + y * stride + x0;
+                let pos = y * width + x0;
+                draw_row(
+                    y,
+                    &mut dst[at..at + xs.len()],
+                    &mut pixels[pos..pos + xs.len()],
+                );
             }
         }
         true
@@ -428,6 +462,50 @@ impl Layer {
 mod tests {
     use super::super::{GENERAL, Vertex, edge};
     use super::*;
+
+    #[test]
+    fn banded_sprite_matches_serial_rows_at_nonzero_origin() {
+        let mut gs = Graphics::new();
+        gs.width = 512;
+        gs.pixels.resize(512 * 300 * 3, 77);
+        let st = &mut gs.state;
+        st.prim = 0x156;
+        st.tex0 = 2560 | (2 << 14) | (7 << 26) | (7 << 30) | (1 << 34);
+        st.filter[0] = 32;
+        st.clamp[0] = 5;
+        st.blend[0] = 0x44;
+        st.depth.test[0] = 0x3000d;
+        st.depth.buffer[0] = 1 << 32;
+        st.vram = (0..(2560 * 256 + 128 * 128 * 4))
+            .map(|x| (x * 23 + x / 7) as u8)
+            .collect();
+        let sprite = Sprite {
+            raster: Raster::new(st, Some((0, 512, 0))),
+            rect: [0, 0, 8192, 4800],
+            bounds: [7, 3, 510, 296],
+            uv: [(-16, 0), (2048, 2048)],
+            frame: 8 << 16,
+            zbuf: 1 << 32,
+            z: 30,
+            color: [128, 128, 128, 81],
+            fog: 0,
+            linear: true,
+            rendered: false,
+        };
+        let mut serial = gs.clone();
+        assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
+        for (top, bottom) in [(3, 150), (150, 296)] {
+            assert!(serial.blend_scaled_rgb(
+                &Sprite {
+                    bounds: [7, top, 510, bottom],
+                    ..sprite
+                },
+                (0, 0)
+            ));
+        }
+        assert!(gs.pixels == serial.pixels);
+        assert!(gs.state.vram == serial.state.vram);
+    }
 
     #[test]
     fn scaled_rgb_matches_clipped_sprites_with_read_only_depth() {

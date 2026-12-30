@@ -1,4 +1,5 @@
 //! GIF paths, linear GS memory and RGB scanout.
+mod bands;
 mod hires;
 mod spans;
 mod storage;
@@ -157,7 +158,11 @@ impl Depth {
 
     #[inline]
     fn address(&self, ctx: usize, pos: usize, z: u32) -> (usize, u32) {
-        let buf = self.buffer[ctx];
+        Self::address_in(self.buffer[ctx], pos, z)
+    }
+
+    #[inline]
+    fn address_in(buf: u64, pos: usize, z: u32) -> (usize, u32) {
         let z = z & match buf >> 24 & 15 {
             1 => 0xffffff,
             2 | 10 => 0xffff,
@@ -458,6 +463,16 @@ impl GsState {
 // deferred command reads VRAM until the preceding result is published.
 #[derive(Clone)]
 struct Deferred {
+    #[cfg_attr(
+        not(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )),
+        allow(dead_code)
+    )]
+    mode: u8,
     draw: fn(&mut Graphics, Triangle, &Raster),
     tri: Triangle,
     raster: Raster,
@@ -1367,7 +1382,7 @@ impl Graphics {
         if !self.worker_draws.is_empty() {
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             if !metal::enabled() {
-                neon::overlay::drain(self);
+                neon::parallel::drain(self);
             }
             if !self.worker_draws.is_empty() {
                 metal::drain(self);
@@ -2173,10 +2188,10 @@ impl Graphics {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(all(target_feature = "neon", target_endian = "little"))]
-        if MODE == LINEAR_OVER
+        if MODE != GENERAL
             && self.metal_worker
             && !metal::enabled()
-            && neon::overlay::queue(self, tri, raster)
+            && neon::parallel::queue::<MODE>(self, tri, raster)
         {
             return;
         }

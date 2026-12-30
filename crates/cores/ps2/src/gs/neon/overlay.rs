@@ -1,138 +1,24 @@
-//! Ordered, flat-color overlays on the native CPU worker. With Z always
-//! passing and writes masked, rows are independent if the source texture
-//! and its palette are outside the target. Transfers, other draws and
-//! worker handoff all drain the same queue before observing its writes.
+//! Fast path for flat unit-Q overlays. Z always passes, so overlapping spans
+//! can publish RGB once after the last blend, including transparent fragments.
 use super::{Repeat8, broadcast_alpha, modulate, over};
-use crate::gs::{Deferred, Graphics, LINEAR_OVER, Raster, Triangle, covered_span, edge};
+use crate::gs::{Deferred, LINEAR_OVER, Raster, Triangle, covered_span, edge};
 use std::arch::aarch64::*;
 use std::ops::Range;
 
-pub(in crate::gs) fn queue(gs: &mut Graphics, tri: Triangle, r: &Raster) -> bool {
-    let Some((_, stride, 0)) = r.target else {
-        return false;
-    };
-    let zbuf = gs.state.depth.buffer[r.ctx];
-    if !tri.flat
-        || !r.linear
-        || r.tex >> 20 & 63 != 0x13
-        || r.clamp & 15 != 5
-        || r.test >> 16 != 3
-        || zbuf >> 32 == 0
-        || stride < gs.width
-        || tri.area > i32::MAX as i64
-        || gs.sample_offset != (0, 0)
-        || [tri.a, tri.b, tri.c]
+pub(super) fn eligible(tri: &Triangle, r: &Raster, zbuf: u64) -> bool {
+    tri.flat
+        && r.linear
+        && r.tex >> 20 & 63 == 0x13
+        && r.clamp & 15 == 5
+        && r.test >> 16 == 3
+        && zbuf >> 32 != 0
+        && [tri.a, tri.b, tri.c]
             .iter()
-            .any(|v| v.stq[2] != 1f32.to_bits())
-    {
-        return false;
-    }
-    let scissor = gs.triangle_bounds(tri);
-    let [left, right, top, bottom] = scissor;
-    if right < left || bottom < top {
-        return true;
-    }
-    if gs.worker_draws.len() >= 1024 || gs.worker_draws.first().is_some_and(|d| d.raster != *r) {
-        drain(gs);
-    }
-    gs.worker_draws.push(Deferred {
-        draw: Graphics::rasterize_clipped::<LINEAR_OVER>,
-        tri,
-        raster: *r,
-        scissor,
-        zbuf,
-    });
-    true
-}
-
-pub(in crate::gs) fn drain(gs: &mut Graphics) {
-    let mut draws = std::mem::take(&mut gs.worker_draws);
-    if !draw(gs, &draws) {
-        gs.draw_cpu_list(&draws);
-    }
-    draws.clear();
-    gs.worker_draws = draws;
-}
-
-fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
-    if draws.len() < 4 {
-        return false;
-    }
-    let work: usize = draws
-        .iter()
-        .map(|d| {
-            let [l, h, t, b] = d.scissor;
-            ((h - l + 1) * (b - t + 1)) as usize
-        })
-        .sum();
-    // Small lists cannot amortize the thread setup and texture expansion.
-    if work < 1_000_000 {
-        return false;
-    }
-    let r = &draws[0].raster;
-    let (base, stride, _) = r.target.unwrap();
-    let bottom = draws.iter().map(|d| d.scissor[3] as usize).max().unwrap();
-    let end = base + 4 * stride * (bottom + 1);
-    let width = gs.width;
-    if end > gs.state.vram.len()
-        || !gs
-            .texture
-            .prepare_for_draws(r, &gs.state.vram, width, bottom, true)
-    {
-        return false;
-    }
-    let tex = &gs.texture;
-    let rgba = gs.state.vram[base..end].as_chunks_mut::<4>().0;
-    let rgb = gs.pixels[..(bottom + 1) * width * 3].as_chunks_mut::<3>().0;
-    // Interleave short bands to balance uneven coverage. Borrow disjoint
-    // slices of both destinations and join before the next GS command.
-    const BAND: usize = 8;
-    let mut jobs: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
-    for (i, (pixels, out)) in rgba
-        .chunks_mut(stride * BAND)
-        .zip(rgb.chunks_mut(width * BAND))
-        .enumerate()
-    {
-        jobs[i % 4].push((i * BAND, pixels, out));
-    }
-    type Rows<'a> = (usize, &'a mut [[u8; 4]], &'a mut [[u8; 3]]);
-    let render = |rows: &mut Vec<Rows>| {
-        let mut dirty = false;
-        for (start, pixels, out) in rows.drain(..) {
-            for (i, (row, line)) in pixels
-                .chunks_mut(stride)
-                .zip(out.chunks_mut(width))
-                .enumerate()
-            {
-                // SAFETY: Compiled only on little-endian AArch64 with NEON.
-                dirty |= unsafe { draw_row(tex, draws, (start + i) as i32, row, line) };
-            }
-        }
-        dirty
-    };
-    let (local, helpers) = jobs.split_first_mut().unwrap();
-    gs.dirty |= std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for rows in helpers.iter_mut().filter(|rows| !rows.is_empty()) {
-            if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, || render(rows)) {
-                handles.push(h);
-            }
-        }
-        let mut dirty = render(local);
-        for h in handles {
-            dirty |= h.join().unwrap();
-        }
-        dirty
-    });
-    // A failed thread creation leaves the corresponding job untouched.
-    for rows in helpers {
-        gs.dirty |= render(rows);
-    }
-    true
+            .all(|v| v.stq[2] == 1f32.to_bits())
 }
 
 #[target_feature(enable = "neon")]
-fn draw_row(
+pub(super) fn draw_row(
     tex: &Repeat8,
     draws: &[Deferred],
     y: i32,
@@ -242,105 +128,5 @@ fn blend_span(tex: &Repeat8, d: &Deferred, dst: &mut [[u8; 4]], weights: [i32; 3
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gs::Vertex;
-
-    fn scene() -> (Graphics, Raster, Triangle) {
-        let mut gs = Graphics::new();
-        gs.width = 317;
-        gs.pixels.resize(317 * 237 * 3, 0);
-        gs.pixels.fill(77);
-        gs.scissor = [3, 315, 1, 236];
-        gs.frame[0] = 5 << 16;
-        let st = &mut gs.state;
-        st.prim = 0x53;
-        st.filter[0] = 32;
-        st.tex0 =
-            1280 | (4 << 14) | (0x13 << 20) | (8 << 26) | (8 << 30) | (1 << 34) | (1536 << 37);
-        st.clamp[0] = 5;
-        st.depth.test[0] = 0x3004d;
-        st.depth.buffer[0] = 1 << 32;
-        st.vram = (0..(1536 * 256 + 1024))
-            .map(|x| (x * 17 + x / 11) as u8)
-            .collect();
-        let target = gs.target();
-        let r = Raster::new(&gs.state, target);
-        let vertex = |x, y, s, t| Vertex {
-            x,
-            y,
-            z: 12,
-            uv: (0, 0),
-            fog: 255,
-            color: [128; 4],
-            stq: [s, t, 1.0].map(f32::to_bits),
-        };
-        let a = vertex(-25, -33, -0.25, -0.04);
-        let b = vertex(5300, 112, 1.45, 0.05);
-        let c = vertex(95, 3950, 0.2, 1.4);
-        (
-            gs,
-            r,
-            Triangle {
-                a,
-                b,
-                c,
-                flat: true,
-                area: edge(a, b, c.x, c.y),
-                last: [128; 4],
-            },
-        )
-    }
-
-    #[test]
-    fn parallel_overlays_match_ordered_draws_at_clamped_edges_and_in_gaps() {
-        let (mut gs, r, mut tri) = scene();
-        let mut reference = gs.clone();
-        for i in 0..36 {
-            let i = i % 24;
-            tri.last = [237, 83, i * 9, if i % 3 == 0 { 0 } else { i * 10 }];
-            gs.scissor = match i % 3 {
-                0 => [3, 154, 1, 236],
-                1 => [174, 315, 1, 236],
-                _ => [18, 150, 12, 185],
-            };
-            reference.scissor = gs.scissor;
-            reference.rasterize_cpu::<LINEAR_OVER>(tri, &r);
-            assert!(queue(&mut gs, tri, &r));
-        }
-        let draws = std::mem::take(&mut gs.worker_draws);
-        assert!(draw(&mut gs, &draws));
-        assert!(gs.dirty);
-        assert_eq!(gs.pixels, reference.pixels);
-        assert_eq!(gs.state.vram, reference.state.vram);
-        assert_eq!(gs.state.depth.data, reference.state.depth.data);
-    }
-
-    #[test]
-    fn overlapping_sources_and_depth_dependencies_use_ordered_path() {
-        let (mut gs, mut r, mut tri) = scene();
-        gs.state.depth.buffer[0] = 0;
-        assert!(!queue(&mut gs, tri, &r));
-        gs.state.depth.buffer[0] = 1 << 32;
-        tri.b.stq[2] = 0.0f32.to_bits();
-        assert!(!queue(&mut gs, tri, &r));
-        tri.b.stq[2] = 1.0f32.to_bits();
-        r.base = 0;
-        r.tex &= !0x3fff;
-        let mut reference = gs.clone();
-        for _ in 0..16 {
-            assert!(queue(&mut gs, tri, &r));
-            reference.rasterize_cpu::<LINEAR_OVER>(tri, &r);
-        }
-        let draws = std::mem::take(&mut gs.worker_draws);
-        assert!(!draw(&mut gs, &draws));
-        gs.worker_draws = draws;
-        drain(&mut gs);
-        assert_eq!(gs.pixels, reference.pixels);
-        assert_eq!(gs.state.vram, reference.state.vram);
     }
 }
