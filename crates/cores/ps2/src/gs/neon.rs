@@ -1,7 +1,8 @@
 //! Interpolate four covered samples in parallel. Overlapping texture and
 //! framebuffer accesses still retire left to right.
 use super::{
-    Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, Raster, Triangle,
+    Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, LINEAR_OVER, RGBA_OVER,
+    Raster, Triangle, indexed8_column, indexed8_combine, indexed8_row,
 };
 use std::arch::aarch64::*;
 
@@ -94,13 +95,14 @@ impl BlendSpan {
         count: usize,
     ) -> Option<Self> {
         let depth = &gs.state.depth;
-        // Additive passes use GREATER without Z writes. For tiled
-        // alpha blending handle ALWAYS with writes to existing Z storage.
+        // Masked Z passes still compare against the old depth. Only the
+        // unmasked modes below may update the depth vector.
         let masked = depth.buffer[raster.ctx] >> 32 != 0;
         let test = raster.test >> 16 & 7;
         let supported = match MODE {
             INDEXED_ADD => test == 7 && masked,
-            INDEXED_OPAQUE => matches!(test, 3 | 5 | 7) && !masked,
+            INDEXED_OPAQUE | RGBA_OVER => matches!(test, 3 | 5 | 7) && !masked,
+            LINEAR_OVER => matches!(test, 3 | 5 | 7) && masked,
             INDEXED_CLAMP | INDEXED_REPEAT => test == 3 && !masked,
             _ => false,
         };
@@ -111,7 +113,7 @@ impl BlendSpan {
         let palette = ((raster.tex >> 37) & 0x3fff) as usize * 256;
         let (depth_start, z_mask) = depth.address(raster.ctx, offset, u32::MAX);
         if end > raster.base
-            || end > palette
+            || MODE != RGBA_OVER && end > palette
             || depth_start + 4 * count > depth.data.len().min(1 << 22)
         {
             return None;
@@ -156,10 +158,12 @@ fn blend_pixels<const MODE: u8>(
     // exactly 12 bytes, so only copy the packed prefix of the result.
     unsafe {
         let old = vld1q_u8(dst.as_ptr());
-        let src = modulate(
-            vld1q_u8(tex.as_ptr().cast()),
-            vld1q_u8(colors.as_ptr().cast()),
-        );
+        let tex = vld1q_u8(tex.as_ptr().cast());
+        let src = if MODE == RGBA_OVER {
+            tex
+        } else {
+            modulate(tex, vld1q_u8(colors.as_ptr().cast()))
+        };
         let alpha = vqtbl1q_u8(
             src,
             vld1q_u8([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15].as_ptr()),
@@ -193,6 +197,93 @@ fn blend_pixels<const MODE: u8>(
         rgb.copy_from_slice(&prev[..12]);
         vreinterpretq_u32_u8(write)
     }
+}
+
+// Each vector holds four RGBA texels, one per output pixel. Keep the
+// horizontal sums in 16-bit lanes until both axes have been applied.
+// The largest intermediate is 255 * 16 * 16, so no lane can overflow.
+#[inline]
+#[target_feature(enable = "neon")]
+fn filter_quad<const MODE: u8>(r: &Raster, vram: &[u8], u: [i32; 4], v: [i32; 4]) -> [[u8; 4]; 4] {
+    if !r.linear
+        || (matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT)
+            && (!r.stride.is_multiple_of(128) || r.coord(i32::MAX, 0) >= r.stride))
+    {
+        return std::array::from_fn(|i| r.texel::<MODE>(vram, u[i], v[i]));
+    }
+    let x0 = u.map(|x| r.texture_coord::<MODE>(x >> 4, 0));
+    let x1 = u.map(|x| r.texture_coord::<MODE>((x >> 4) + 1, 0));
+    let y0 = v.map(|y| r.texture_coord::<MODE>(y >> 4, 1));
+    let y1 = v.map(|y| r.texture_coord::<MODE>((y >> 4) + 1, 1));
+    // Share the two row and column calculations across all four taps.
+    // The fast mapping requires complete PSMT8 pages and no row overflow.
+    let (x0, x1, y0, y1) = if matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT) {
+        let row = |y| indexed8_row(y, r.stride);
+        (
+            x0.map(indexed8_column),
+            x1.map(indexed8_column),
+            y0.map(row),
+            y1.map(row),
+        )
+    } else {
+        (x0, x1, y0, y1)
+    };
+    let gather = |x: [usize; 4], y: [usize; 4]| {
+        let taps: [[u8; 4]; 4] = std::array::from_fn(|i| {
+            if matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT) {
+                r.fetch_indexed::<MODE>(vram, indexed8_combine(x[i], y[i]))
+            } else {
+                r.fetch::<MODE>(vram, x[i], y[i])
+            }
+        });
+        // SAFETY: Four RGBA texels fill the 16-byte vector.
+        unsafe { vld1q_u8(taps.as_ptr().cast()) }
+    };
+    let a = gather(x0, y0);
+    let b = gather(x1, y0);
+    let c = gather(x0, y1);
+    let d = gather(x1, y1);
+    let weights = |coords: [i32; 4]| {
+        // SAFETY: Four input coordinates are initialized.
+        let frac = vandq_u32(
+            unsafe { vld1q_u32(coords.as_ptr().cast()) },
+            vdupq_n_u32(15),
+        );
+        vreinterpretq_u8_u32(vmulq_n_u32(frac, 0x01010101))
+    };
+    let fx = weights(u);
+    let inv = vsubq_u8(vdupq_n_u8(16), fx);
+    let fy = weights(v);
+    let half = |a, b, c, d, x, ix, y| {
+        let top = vmlal_u8(vmull_u8(a, ix), b, x);
+        let bottom = vmlal_u8(vmull_u8(c, ix), d, x);
+        // The high byte is the final, truncated channel value.
+        vshrn_n_u16::<8>(vmlaq_u16(
+            vmulq_u16(top, vmovl_u8(vsub_u8(vdup_n_u8(16), y))),
+            bottom,
+            vmovl_u8(y),
+        ))
+    };
+    let lo = half(
+        vget_low_u8(a),
+        vget_low_u8(b),
+        vget_low_u8(c),
+        vget_low_u8(d),
+        vget_low_u8(fx),
+        vget_low_u8(inv),
+        vget_low_u8(fy),
+    );
+    let hi = half(
+        vget_high_u8(a),
+        vget_high_u8(b),
+        vget_high_u8(c),
+        vget_high_u8(d),
+        vget_high_u8(fx),
+        vget_high_u8(inv),
+        vget_high_u8(fy),
+    );
+    // SAFETY: Four RGBA pixels use exactly the same 16 bytes as the vector.
+    unsafe { std::mem::transmute::<uint8x16_t, [[u8; 4]; 4]>(vcombine_u8(lo, hi)) }
 }
 
 impl Graphics {
@@ -257,7 +348,7 @@ impl Graphics {
                 self.dirty |= vmaxvq_u32(valid) != 0;
                 let pass = if MODE == INDEXED_ADD {
                     vandq_u32(valid, vcgtq_u32(z, old))
-                } else if MODE == INDEXED_OPAQUE {
+                } else if matches!(MODE, INDEXED_OPAQUE | RGBA_OVER | LINEAR_OVER) {
                     match raster.test >> 17 & 3 {
                         2 => vandq_u32(valid, vcgeq_u32(z, old)),
                         3 => vandq_u32(valid, vcgtq_u32(z, old)),
@@ -268,7 +359,7 @@ impl Graphics {
                 };
                 if vmaxvq_u32(pass) != 0 {
                     let vram = &mut self.state.vram;
-                    let tex = std::array::from_fn(|i| raster.texel::<MODE>(vram, u[i], v[i]));
+                    let tex = filter_quad::<MODE>(raster, vram, u, v);
                     let x = x + group * 4;
                     let at = base + 4 * (y * stride + x);
                     let pos = 3 * (y * self.width + x);
@@ -284,7 +375,7 @@ impl Graphics {
                             0
                         },
                     );
-                    if MODE != INDEXED_ADD {
+                    if !matches!(MODE, INDEXED_ADD | LINEAR_OVER) {
                         // SAFETY: The same 16-byte Z slice was loaded above.
                         unsafe {
                             vst1q_u8(
@@ -355,6 +446,46 @@ mod tests {
     use crate::gs::{GENERAL, Vertex, edge};
 
     #[test]
+    fn quad_filter_matches_scalar_for_every_fraction_and_texture_edge() {
+        let mut gs = Graphics::new();
+        gs.state.vram = (0..34816).map(|i| (i * 113 + i / 7) as u8).collect();
+        let mut r = Raster::new(&gs.state, None);
+        r.stride = 256;
+        r.base = 0;
+        r.linear = true;
+        fn check<const MODE: u8>(r: &Raster, vram: &[u8]) {
+            for f in 0..256 {
+                let (x, y) = (f & 15, f >> 4);
+                let u = [-16 + x, 127 * 16 + y, 255 * 16 + x, 7 * 16 + 15 - x];
+                let v = [63 * 16 + y, -16 + x, 2 * 16 + y, 3 * 16 + 15 - y];
+                // SAFETY: This module requires little-endian AArch64 NEON.
+                let got = unsafe { filter_quad::<MODE>(r, vram, u, v) };
+                let want = std::array::from_fn(|i| r.texel::<MODE>(vram, u[i], v[i]));
+                assert_eq!(got, want, "mode {MODE}, fraction {f}");
+            }
+        }
+        let vram = &gs.state.vram;
+        r.clamp = 10 | (255 << 14) | (63 << 34);
+        check::<RGBA_OVER>(&r, vram);
+        r.tex = (0x13 << 20) | (132 << 37);
+        check::<INDEXED_CLAMP>(&r, vram);
+        r.clamp = 15 | (255 << 4) | (63 << 24);
+        check::<INDEXED_REPEAT>(&r, vram);
+        check::<INDEXED_OPAQUE>(&r, vram);
+        r.stride = 384;
+        r.clamp = 10 | (383 << 14) | (63 << 34);
+        check::<INDEXED_CLAMP>(&r, vram);
+        r.clamp = 15 | (255 << 4) | (63 << 24);
+        r.stride = 128; // Region repeat may extend into the next page.
+        check::<INDEXED_REPEAT>(&r, vram);
+        r.tex = (0x14 << 20) | (132 << 37) | (3 << 56);
+        r.swap_palette = true;
+        check::<LINEAR_OVER>(&r, vram);
+        r.linear = false;
+        check::<LINEAR_OVER>(&r, vram);
+    }
+
+    #[test]
     fn additive_quads_match_scalar_with_partial_coverage_and_masked_z() {
         check_indexed_quads::<INDEXED_ADD>((7 << 16) | 0xd);
     }
@@ -366,6 +497,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filtered_blending_matches_scalar_with_and_without_depth_writes() {
+        for z in [3, 5, 7] {
+            check_indexed_quads::<RGBA_OVER>((z << 16) | 0xd);
+            check_indexed_quads::<LINEAR_OVER>((z << 16) | 0xd);
+        }
+    }
+
     fn check_indexed_quads<const MODE: u8>(test: u32) {
         let mut gs = Graphics::new();
         gs.frame[0] = 1 << 16;
@@ -373,14 +512,21 @@ mod tests {
         gs.pixels.fill(71);
         let st = &mut gs.state;
         st.prim = if MODE == INDEXED_OPAQUE { 0x1b } else { 0x5b };
-        if MODE == INDEXED_OPAQUE {
+        if MODE != INDEXED_ADD {
             st.filter[0] = 0x60;
         }
-        st.blend[0] = 0x48;
+        if MODE == INDEXED_ADD {
+            st.blend[0] = 0x48;
+        }
         st.tex0 = 32 | (0x13 << 20) | (3 << 26) | (3 << 30) | (1 << 34) | (33 << 37);
+        if MODE == RGBA_OVER {
+            st.clamp[0] = 10 | (7 << 14) | (7 << 34);
+            st.tex0 = 32 | (3 << 26) | (3 << 30) | (1 << 34);
+        }
         st.vram = (0..9472).map(|i| (i * 31 + i / 8) as u8).collect();
         st.depth.test[0] = test;
-        st.depth.buffer[0] = (u64::from(MODE == INDEXED_ADD) << 32) | (2 << 24);
+        st.depth.buffer[0] =
+            (u64::from(matches!(MODE, INDEXED_ADD | LINEAR_OVER)) << 32) | (2 << 24);
         st.depth.data = (0..2048u32).flat_map(|i| (i % 5).to_le_bytes()).collect();
         let target = gs.target();
         let raster = Raster::new(&gs.state, target);
@@ -391,7 +537,7 @@ mod tests {
             y,
             z: 0x10003,
             stq: [0.7, 0.4, q].map(f32::to_bits),
-            color: c,
+            color: if MODE == RGBA_OVER { [128; 4] } else { c },
             uv: (0, 0),
         };
         // Q vanishes at x=4.5. Adjacent lanes include rejected, equal
@@ -419,9 +565,11 @@ mod tests {
         let mut alias = raster;
         alias.base = 128;
         assert!(BlendSpan::new::<MODE>(&gs, &alias, 0, 64).is_none());
-        alias.base = 8192;
-        alias.tex &= !(0x3fff << 37);
-        assert!(BlendSpan::new::<MODE>(&gs, &alias, 0, 64).is_none());
+        if MODE != RGBA_OVER {
+            alias.base = 8192;
+            alias.tex &= !(0x3fff << 37);
+            assert!(BlendSpan::new::<MODE>(&gs, &alias, 0, 64).is_none());
+        }
     }
 
     #[test]

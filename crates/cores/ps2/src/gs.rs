@@ -233,9 +233,24 @@ fn indexed8_offset(u: usize, v: usize, stride: usize) -> usize {
     if u >= stride || !stride.is_multiple_of(128) {
         return indexed_word(u, v, stride, false).0;
     }
-    let word_y = (v >> 2) * 2 + (v & 1);
-    let word_x = (u >> 4) * 8 + ((u & 7) ^ (((v >> 1 ^ v >> 2) & 1) << 2));
-    (word_y * (stride / 2) + word_x) * 4 + (u >> 3 & 1) * 2 + (v >> 1 & 1)
+    indexed8_combine(indexed8_column(u), indexed8_row(v, stride))
+}
+
+// Bit 4 of the row toggles the corresponding column bit. Higher
+// address bits must add because the pitch need not be a power of two.
+#[inline(always)]
+fn indexed8_combine(column: usize, row: usize) -> usize {
+    (row & !16) + (column ^ (row & 16))
+}
+
+#[inline(always)]
+fn indexed8_column(u: usize) -> usize {
+    (u >> 4) * 32 + (u & 7) * 4 + (u >> 3 & 1) * 2
+}
+
+#[inline(always)]
+fn indexed8_row(v: usize, stride: usize) -> usize {
+    ((v >> 2) * 2 + (v & 1)) * (stride * 2) + (((v >> 1 ^ v >> 2) & 1) << 4) + (v >> 1 & 1)
 }
 
 impl GsState {
@@ -586,6 +601,11 @@ impl Raster {
         } else {
             indexed8_offset(u, v, self.stride)
         };
+        self.fetch_indexed::<MODE>(vram, offset)
+    }
+
+    #[inline(always)]
+    fn fetch_indexed<const MODE: u8>(&self, vram: &[u8], offset: usize) -> [u8; 4] {
         let entry = if MODE == INDEXED_OPAQUE || MODE == LINEAR_OVER {
             self.linear_entry(vram, offset)
         } else {
