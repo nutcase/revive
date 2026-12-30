@@ -157,14 +157,16 @@ kernel void stream_triangles(device uint *ram [[buffer(0)]],
             color+=select(uint4(0),uint4(1),bool4(prod+area<=n));
         }
         int4 src=min((tex*int4(color))>>7,255);
-        if(!alphaPass(src.a,test) || ((d.flags&64) && !src.a))continue;
+        if(!alphaPass(src.a,test) || ((d.flags&64) && !src.a && d.blend!=0x81))continue;
         if(d.flags&32){
             uint4 f=uint4(as_type<uchar4>(d.fog));
             int fog=int(quotient(ulong(w.x)*f.x+ulong(w.y)*f.y+ulong(w.z)*f.z,area));
             int3 distant=int3(as_type<uchar4>(d.distant).rgb);
             if(fog<255)src.rgb=fog?((src.rgb*fog)>>8)+((distant*(255-fog))>>8):distant;
         }
-        if(d.flags&64){
+        if((d.flags&64) && d.blend==0x81){
+            src.rgb=clamp(((old-src.rgb)*src.a)>>7,0,255);
+        }else if(d.flags&64){
             int3 delta=d.blend==0x48?src.rgb:(d.blend==0x42?-src.rgb:src.rgb-old);
             src.rgb=clamp(old+((delta*src.a)>>7),0,255);
         }

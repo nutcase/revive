@@ -1,5 +1,6 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod hires;
+mod spans;
 mod storage;
 use storage::Storage;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -21,6 +22,7 @@ pub const HEIGHT: usize = 240;
 // Keep the marker outside the pitch range and distinct from tiled pages.
 const CLUT_8X2: u16 = 0x4000;
 const FGE: u64 = 1 << 5;
+const SCALED_DIFFERENCE: u64 = 0x81; // (Cd - Cs) * As / 128
 const SUBTRACT_SOURCE: u64 = 0x42; // (0 - Cs) * As / 128 + Cd
 pub(super) const BLANK_END: u32 = 22 * 18743;
 pub(super) const FIELD_TICKS: u32 = 4_920_115;
@@ -401,12 +403,7 @@ impl GsState {
         } else {
             u32::from(tex[3])
         };
-        let pass = if MODE == INDEXED_OPAQUE {
-            alpha > (raster.test >> 4 & 255)
-        } else {
-            alpha != 0
-        };
-        if pass {
+        if alpha > u32::from(raster.alpha_threshold::<MODE>()) {
             if MODE != RGBA_OVER {
                 let mut src = std::array::from_fn(|k| {
                     ((tex[k] as u32 * color[k] as u32) >> 7).min(255) as u8
@@ -414,10 +411,14 @@ impl GsState {
                 src[3] = alpha as u8;
                 if MODE == INDEXED_OPAQUE {
                     dst = src;
-                } else if MODE == INDEXED_ADD {
+                } else if matches!(MODE, INDEXED_ADD | INDEXED_SUBTRACT) {
                     for k in 0..3 {
-                        dst[k] =
-                            (u32::from(dst[k]) + ((u32::from(src[k]) * alpha) >> 7)).min(255) as u8;
+                        let product = u32::from(src[k]) * alpha;
+                        dst[k] = if MODE == INDEXED_SUBTRACT {
+                            u32::from(dst[k]).saturating_sub(product.div_ceil(128)) as u8
+                        } else {
+                            (u32::from(dst[k]) + (product >> 7)).min(255) as u8
+                        };
                     }
                     dst[3] = alpha as u8;
                 } else {
@@ -483,6 +484,30 @@ struct Raster {
     linear: bool,
 }
 impl Raster {
+    // Keep fast paths in sync with the fallback blend equation in shade().
+    #[inline]
+    fn alpha_threshold<const MODE: u8>(&self) -> u8 {
+        let reference = (self.test >> 4) as u8;
+        if MODE == INDEXED_OPAQUE {
+            reference
+        } else if MODE == LINEAR_OVER {
+            // Source-over already skips zero alpha. Express GEQUAL as
+            // GREATER for the shared scalar and vector comparison.
+            match self.test & 0x300f {
+                0xb => reference.saturating_sub(1),
+                0xd => reference,
+                _ => 0,
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn uses_source_over(&self) -> bool {
+        !matches!(self.blend, 0x48 | SUBTRACT_SOURCE | SCALED_DIFFERENCE)
+    }
+
     fn new(st: &GsState, target: Option<(usize, usize, u32)>) -> Self {
         let ctx = (st.prim >> 9 & 1) as usize;
         let tex = st.texture();
@@ -543,12 +568,14 @@ impl Raster {
     // R, B, G, A occupy independent 16-bit lanes. Keeping all four
     // fractional bits per axis gives a maximum lane sum of 255 * 256.
     #[inline(always)]
+    fn expand(rgba: [u8; 4]) -> u64 {
+        let c = u64::from(u32::from_le_bytes(rgba));
+        (c & 0x00ff_00ff) | ((c & 0xff00_ff00) << 24)
+    }
+
+    #[inline(always)]
     fn column(top: [u8; 4], bottom: [u8; 4], fy: u64) -> u64 {
-        let expand = |rgba| {
-            let c = u64::from(u32::from_le_bytes(rgba));
-            (c & 0x00ff_00ff) | ((c & 0xff00_ff00) << 24)
-        };
-        expand(top) * (16 - fy) + expand(bottom) * fy
+        Self::expand(top) * (16 - fy) + Self::expand(bottom) * fy
     }
 
     #[inline(always)]
@@ -637,7 +664,10 @@ impl Raster {
                 .copied()
                 .unwrap_or_default();
         }
-        let offset = if MODE == INDEXED_OPAQUE || MODE == LINEAR_OVER || MODE == INDEXED_ADD {
+        let offset = if matches!(
+            MODE,
+            INDEXED_OPAQUE | LINEAR_OVER | INDEXED_ADD | INDEXED_SUBTRACT
+        ) {
             v * self.stride + u
         } else {
             indexed8_offset(u, v, self.stride)
@@ -703,13 +733,14 @@ impl Raster {
         } else {
             128
         };
-        if alpha == 0 {
+        let blend = self.blend;
+        // With D=zero an alpha of zero writes black instead of preserving Cd.
+        if alpha == 0 && blend != SCALED_DIFFERENCE {
             return None;
         }
-        let blend = self.blend;
         if self.prim & FGE == 0
             && color[..3] == [128; 3]
-            && (self.prim & 0x40 == 0 || (alpha == 128 && !matches!(blend, 0x48 | SUBTRACT_SOURCE)))
+            && (self.prim & 0x40 == 0 || (alpha == 128 && self.uses_source_over()))
         {
             dst.copy_from_slice(&tex[..3]);
             return Some(out_alpha as u8);
@@ -729,6 +760,8 @@ impl Raster {
             let old = dst[c] as i32;
             dst[c] = if self.prim & 0x40 == 0 {
                 src as u8
+            } else if blend == SCALED_DIFFERENCE {
+                (((old - src) * alpha) >> 7).clamp(0, 255) as u8
             } else if blend == SUBTRACT_SOURCE {
                 (old + ((-src * alpha) >> 7)).max(0) as u8
             } else if blend == 0x48 {
@@ -780,7 +813,7 @@ impl Raster {
             || (self.test & (1 << 16) != 0
                 && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
             || mask & 0xffffff != 0
-            || (self.prim & 0x40 != 0 && matches!(self.blend, 0x48 | SUBTRACT_SOURCE))
+            || (self.prim & 0x40 != 0 && !self.uses_source_over())
         {
             return false;
         }
@@ -1058,6 +1091,7 @@ const INDEXED_CLAMP: u8 = 4;
 const INDEXED_REPEAT: u8 = 5;
 const INDEXED_OPAQUE: u8 = 6;
 const LINEAR_OVER: u8 = 7;
+const INDEXED_SUBTRACT: u8 = 8;
 
 #[derive(Clone, Copy)]
 struct Triangle {
@@ -1067,6 +1101,33 @@ struct Triangle {
     area: i64,
     last: [u8; 4],
     flat: bool,
+}
+
+impl Triangle {
+    // Constant Z is exact only while the weighted sum fits f64's mantissa.
+    #[inline(always)]
+    fn constant_depth(&self) -> bool {
+        self.a.z == self.b.z && self.b.z == self.c.z && self.area <= 1 << 21
+    }
+
+    #[inline(always)]
+    fn depth(&self, [w0, w1, w2]: [i64; 3]) -> u32 {
+        ((w0 as f64 * self.a.z as f64 + w1 as f64 * self.b.z as f64 + w2 as f64 * self.c.z as f64)
+            / self.area as f64) as u32
+    }
+
+    #[inline(always)]
+    fn color(&self, [w0, w1, w2]: [i64; 3], reciprocal: u64) -> [u8; 4] {
+        if self.flat {
+            return self.last;
+        }
+        std::array::from_fn(|i| {
+            let sum = w0 * i64::from(self.a.color[i])
+                + w1 * i64::from(self.b.color[i])
+                + w2 * i64::from(self.c.color[i]);
+            color_quotient(sum, self.area, reciprocal)
+        })
+    }
 }
 
 // For area <= 2^28 the color numerator n <= 255 * area, so
@@ -1956,9 +2017,6 @@ impl Graphics {
             std::mem::swap(&mut b, &mut c);
             area = -area;
         }
-        // A zero-alpha fragment is discarded for both blending and
-        // the GREATER 0 alpha test. As in shade(), a nonzero AFAIL
-        // currently allows writes even when the alpha test fails.
         let flat = self.state.prim & 8 == 0 || (a.color == b.color && b.color == c.color);
         let tri = Triangle {
             a,
@@ -1979,21 +2037,25 @@ impl Graphics {
         {
             return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
         }
+        // Blends that always discard zero alpha can also use GREATER 0.
+        // Linear indexed source-over handles other thresholds explicitly.
         if let Some((_, _, 0)) = target
             && raster.prim & 0x150 == 0x50
-            && (raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0)
         {
             let format = raster.tex >> 20 & 63;
-            if matches!(format, 0x13 | 0x14 | 0x1b)
+            let skip_zero =
+                raster.test & 1 == 0 || raster.test & 0x3fff == 0xd || raster.test & 0x3000 != 0;
+            if (skip_zero || matches!(raster.test & 0x300f, 0xb | 0xd))
+                && matches!(format, 0x13 | 0x14 | 0x1b)
                 && raster.layout & 0x8000 == 0
-                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
+                && raster.uses_source_over()
             {
                 return self.rasterize::<LINEAR_OVER>(tri, &raster);
             }
-            if format == 0x13
-                && raster.layout & 0x8000 != 0
-                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
-            {
+            if !skip_zero {
+                return self.rasterize::<GENERAL>(tri, &raster);
+            }
+            if format == 0x13 && raster.layout & 0x8000 != 0 && raster.uses_source_over() {
                 // Specialize the common region modes once per triangle.
                 // Mixed U/V addressing still uses the per-axis decoder.
                 return match raster.clamp & 15 {
@@ -2002,17 +2064,19 @@ impl Graphics {
                     _ => self.rasterize::<INDEXED_OVER>(tri, &raster),
                 };
             }
-            if format == 0x13
-                && raster.layout & 0x8000 == 0
-                && raster.clamp & 15 == 0
-                && raster.blend == 0x48
-            {
-                return self.rasterize::<INDEXED_ADD>(tri, &raster);
+            if format == 0x13 && raster.layout & 0x8000 == 0 {
+                match raster.blend {
+                    0x48 if raster.clamp & 15 == 0 => {
+                        return self.rasterize::<INDEXED_ADD>(tri, &raster);
+                    }
+                    SUBTRACT_SOURCE => return self.rasterize::<INDEXED_SUBTRACT>(tri, &raster),
+                    _ => (),
+                }
             }
             if format == 0
                 && raster.clamp & 15 == 10
                 && raster.tex & (1 << 34) != 0
-                && !matches!(raster.blend, 0x48 | SUBTRACT_SOURCE)
+                && raster.uses_source_over()
                 && last == [128; 4]
                 && flat
             {
@@ -2101,9 +2165,18 @@ impl Graphics {
         // unbiased weights for interpolation and bias only coverage tests.
         let dx = [b.y - c.y, c.y - a.y, a.y - b.y].map(|dy| i64::from(dy) * 16);
         let bias = [inclusive(b, c), inclusive(c, a), inclusive(a, b)].map(|v| i64::from(!v));
-        // Only bypass the floating point calculation if the weighted
-        // sum is exactly representable even for large, off-screen triangles.
-        let constant_z = a.z == b.z && b.z == c.z && area <= (1 << 21);
+        let layer = if MODE == GENERAL && x1 - x0 >= 16 {
+            spans::Layer::new(
+                tri,
+                raster,
+                dx,
+                (x1, y1),
+                self.state.depth.buffer[raster.ctx],
+            )
+        } else {
+            None
+        };
+        let constant_z = tri.constant_depth();
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
         let perspective = MODE != GENERAL || raster.prim & 0x110 == 16;
         // Filtered coordinates retain four fractional bits, relative to
@@ -2120,11 +2193,34 @@ impl Graphics {
             let py = y * 16 + 8 + self.sample_offset.1;
             let mut weights = [edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)];
             let mut span = 0..x1 - x0 + 1;
-            if MODE != GENERAL || span.end >= 32 {
+            if MODE != GENERAL || span.end >= 32 || layer.is_some() {
                 span = covered_span(weights, dx, bias, span.end);
                 for k in 0..3 {
                     weights[k] += i64::from(span.start) * dx[k];
                 }
+            }
+            if let Some(layer) = &layer {
+                if !span.is_empty() {
+                    self.dirty = true;
+                    let x = (x0 + span.start) as usize;
+                    let (base, stride, _) = raster.target.unwrap();
+                    let offset = y as usize * stride + x;
+                    let pos = base / 4 + offset;
+                    let at = y as usize * self.width + x;
+                    let pixels = &mut self.pixels.as_chunks_mut::<3>().0[at..at + span.len()];
+                    let color = tri.color(weights, reciprocal);
+                    let uv = std::array::from_fn(|k| weights[k] + uv_bias[k]);
+                    layer.write_depth(
+                        &mut self.state.depth,
+                        raster.ctx,
+                        tri,
+                        weights,
+                        dx,
+                        offset..offset + pixels.len(),
+                    );
+                    layer.draw(&mut self.state.vram, raster, tri, uv, color, pos, pixels);
+                }
+                continue;
             }
             #[cfg(all(
                 target_arch = "aarch64",
@@ -2172,8 +2268,7 @@ impl Graphics {
                 let z = if constant_z {
                     a.z
                 } else {
-                    ((w0 as f64 * a.z as f64 + w1 as f64 * b.z as f64 + w2 as f64 * c.z as f64)
-                        / area as f64) as u32
+                    tri.depth([w0, w1, w2])
                 };
                 // Reject occluded fragments before interpolating color and
                 // dividing S/T by Q. Even rejected samples mark the field
@@ -2192,15 +2287,10 @@ impl Graphics {
                 let interp = |s: i32, t: i32, u: i32| {
                     ((w0 * s as i64 + w1 * t as i64 + w2 * u as i64) / area) as i32
                 };
-                let color = if MODE == RGBA_OVER || flat {
+                let color = if MODE == RGBA_OVER {
                     last
                 } else {
-                    std::array::from_fn(|i| {
-                        let sum = w0 * i64::from(a.color[i])
-                            + w1 * i64::from(b.color[i])
-                            + w2 * i64::from(c.color[i]);
-                        color_quotient(sum, area, reciprocal)
-                    })
+                    tri.color([w0, w1, w2], reciprocal)
                 };
                 let (u, v) = if perspective {
                     let coord = |idx: usize| {
@@ -2304,8 +2394,11 @@ impl Graphics {
             raster.prim &= !FGE;
         }
         self.dirty = true;
-        // A fully transparent textured sprite cannot modify the RGB surface.
-        if self.state.prim & 0x50 == 0x50 && self.state.alpha == 0 {
+        // Skip transparent sprites only for blends that preserve the destination.
+        if self.state.prim & 0x50 == 0x50
+            && self.state.alpha == 0
+            && raster.blend != SCALED_DIFFERENCE
+        {
             return;
         }
         // When blitting a rendered surface, its texels already belong
@@ -2359,6 +2452,11 @@ impl Graphics {
             self.sample_offset
         };
 
+        let double_width = linear
+            && raster.prim & FGE == 0
+            && rgb == [128; 3]
+            && (i64::from(uv1.0) - i64::from(uv0.0)) * 2 == i64::from(x1 - x0)
+            && (dx - x0) & 1 == 0;
         let unit_u = raster.prim & FGE == 0
             && rgb == [128; 3]
             && alpha == 128
@@ -2465,6 +2563,17 @@ impl Graphics {
             let v = interp(y, y0, y1, uv0.1, uv1.1, dy);
             let (u0, u1) = (uv0.0, uv1.0);
             let u_at = |x| interp(x, x0, x1, u0, u1, dx);
+            if double_width
+                && raster.double_width_row(
+                    st,
+                    pixels,
+                    (x0_px as usize, y as usize),
+                    (u_at(x0_px), v),
+                    alpha,
+                )
+            {
+                continue;
+            }
             if unit_u {
                 let u = u_at(x0_px);
                 let xy = (x0_px as usize, y as usize);
@@ -2684,6 +2793,7 @@ mod tests {
     fn check_textured_triangles(filter: u64) {
         for (mode, format) in [
             (INDEXED_ADD, 0x13u64),
+            (INDEXED_SUBTRACT, 0x13),
             (INDEXED_OPAQUE, 0x13),
             (INDEXED_OPAQUE, 0x14),
             (INDEXED_OPAQUE, 0x1b),
@@ -2724,7 +2834,11 @@ mod tests {
                     } else if matches!(mode, INDEXED_OPAQUE | LINEAR_OVER) {
                         st.clamp[0] = 10 | (7 << 14) | (7 << 34);
                     } else {
-                        st.blend[0] = 0x48;
+                        st.blend[0] = if mode == INDEXED_SUBTRACT {
+                            SUBTRACT_SOURCE
+                        } else {
+                            0x48
+                        };
                     }
                 } else {
                     st.clamp[0] = 10 | (7 << 14) | (7 << 34);
@@ -2732,6 +2846,8 @@ mod tests {
                 st.depth.test[0] = (7 << 16)
                     | if tiled {
                         0x1001
+                    } else if mode == LINEAR_OVER {
+                        0x878b
                     } else if mode == INDEXED_OPAQUE {
                         0x40d
                     } else {
@@ -2794,6 +2910,32 @@ mod tests {
             assert_eq!(fast.state.vram, reference.state.vram);
             assert_eq!(fast.state.depth.data, reference.state.depth.data);
         }
+    }
+
+    #[test]
+    fn scaled_difference_fades_from_black_to_the_framebuffer() {
+        let mut gs = Graphics::new();
+        gs.frame[0] = 1 << 16;
+        gs.scissor = [0, 63, 0, 0];
+        gs.register(0x42, 0x81).unwrap();
+        gs.register(0, 0x46).unwrap();
+        for (i, alpha) in [0u8, 8, 64, 120, 128, 255].into_iter().enumerate() {
+            let x = i as i32 * 16;
+            let at = 4 * i;
+            gs.state.vram.resize(at + 4, 0);
+            gs.state.vram[at..at + 4].copy_from_slice(&[240, 127, 60, 42]);
+            gs.register(1, u64::from(alpha) << 24).unwrap();
+            gs.rectangle(x, 0, x + 16, 16, 1);
+            let expected = [240u32, 127, 60].map(|c| ((c * u32::from(alpha)) >> 7).min(255) as u8);
+            assert_eq!(&gs.pixels[3 * i..3 * i + 3], &expected);
+            assert_eq!(&gs.state.vram[at..at + 3], &expected);
+            assert_eq!(gs.state.vram[at + 3], alpha);
+        }
+        gs.state.vram[..4].copy_from_slice(&[220, 40, 90, 0]);
+        gs.register(1, u32::from_le_bytes([20, 60, 10, 64]) as u64)
+            .unwrap();
+        gs.rectangle(0, 0, 16, 16, 1);
+        assert_eq!(&gs.state.vram[..4], &[100, 0, 40, 64]);
     }
 
     #[test]

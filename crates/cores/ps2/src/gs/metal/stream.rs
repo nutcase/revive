@@ -587,7 +587,7 @@ mod tests {
             10 | (2 << 4) | (80 << 14) | (5 << 24) | (47 << 34),
             15 | (63 << 4) | (32 << 14) | (31 << 24),
         ][i as usize / 2 % 4];
-        state.blend[0] = [0x44, 0x48, 0x42][i as usize / 3 % 3];
+        state.blend[0] = [0x44, 0x48, 0x42, 0x81][i as usize / 3 % 4];
         state.depth.test[0] = ((3 + (i % 3) * 2) << 16) | ((i % 8) * 2 + 1) | (43 << 4);
         state.fog_color = [17, 55, 91];
         let r = Raster::new(
