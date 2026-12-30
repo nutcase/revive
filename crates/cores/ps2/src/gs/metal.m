@@ -1,13 +1,21 @@
 #import <Metal/Metal.h>
 #import <mach/mach_time.h>
+#import <pthread/qos.h>
+
+void revive_gs_sample_qos(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+}
 
 // Each Graphics owns its surfaces, including across worker handoffs.
 // Only the command queue and small command buffers are thread-local.
 @interface ReviveGS : NSObject
-@property(nonatomic, strong) id<MTLCommandBuffer> pending;
+// Only passes with immutable geometry can follow one another without a
+// CPU fence. Keep all statuses until collection, including earlier failures.
+@property(nonatomic, strong) NSMutableArray<id<MTLCommandBuffer>> *pending;
+@property(nonatomic, strong) id<MTLBuffer> ram, depth, rgb;
 @property(nonatomic) uint64_t waitTicks, waits, promoted, commands;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
-@property(nonatomic, strong) id<MTLComputePipelineState> pipeline, triangles, indexed;
+@property(nonatomic, strong) id<MTLComputePipelineState> pipeline, triangles, indexed, stream;
 @property(nonatomic, strong) id<MTLBuffer> dirty, vertices, tiles;
 @end
 @implementation ReviveGS
@@ -46,9 +54,12 @@ void *revive_gs_create(const char *source) {
             if (indexed) gs.indexed = pipeline;
             else gs.triangles = pipeline;
         }
+        fn = [library newFunctionWithName:@"stream_triangles"];
+        if (fn) gs.stream = [device newComputePipelineStateWithFunction:fn error:&error];
         gs.queue = [device newCommandQueue];
+        gs.pending = [NSMutableArray arrayWithCapacity:8];
         gs.dirty = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        if (!gs.dirty || !gs.indexed || !gs.triangles || !gs.pipeline || !gs.queue) {
+        if (!gs.pending || !gs.stream || !gs.dirty || !gs.indexed || !gs.triangles || !gs.pipeline || !gs.queue) {
             NSLog(@"PS2 Metal initialization failed: %@", error);
             return NULL;
         }
@@ -85,18 +96,44 @@ void revive_gs_free(void *buffer) {
     CFBridgingRelease(buffer);
 }
 
-bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
-                      const uint32_t *params, const uint32_t *tiles,
-                      const uint32_t *vertices, const uint32_t *batch) {
+// Immutable for the lifetime of all sample passes. Metal retains this buffer
+// independently for every command buffer that references it.
+void *revive_gs_geometry(void *handle, const uint32_t *vertices, size_t vertexBytes,
+                         const uint32_t *tiles, size_t tileBytes) {
     @autoreleasepool {
         ReviveGS *gs = (__bridge ReviveGS *)handle;
-        if (gs.pending) return false;
+        id<MTLBuffer> buf = [gs.queue.device newBufferWithLength:vertexBytes + tileBytes
+                                                       options:MTLResourceStorageModeShared];
+        if (!buf) return NULL;
+        memcpy(buf.contents, vertices, vertexBytes);
+        memcpy((uint8_t *)buf.contents + vertexBytes, tiles, tileBytes);
+        gs.commands += vertexBytes + tileBytes;
+        return (__bridge_retained void *)buf;
+    }
+}
+
+bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
+                      const uint32_t *params, const uint32_t *tiles,
+                      const uint32_t *vertices, const uint32_t *batch, bool stream, void *geometry) {
+    @autoreleasepool {
+        ReviveGS *gs = (__bridge ReviveGS *)handle;
+        bool append = !ram && !depth && !pixels;
+        if (append != (gs.pending.count != 0)) return false;
+        if (!append && (!ram || !depth || !pixels)) return false;
+        if (append && (!geometry || !stream || !gs.ram || gs.pending.count >= 8))
+            return false;
         id<MTLBuffer> vram = (__bridge id<MTLBuffer>)ram;
         id<MTLBuffer> zbuf = (__bridge id<MTLBuffer>)depth;
         id<MTLBuffer> rgb = (__bridge id<MTLBuffer>)pixels;
         id<MTLDevice> device = gs.queue.device;
         uint32_t w = params[0], h = params[1];
-        *(uint32_t *)gs.dirty.contents = 0;
+        if (append) {
+            vram = gs.ram;
+            zbuf = gs.depth;
+            rgb = gs.rgb;
+        } else {
+            *(uint32_t *)gs.dirty.contents = 0;
+        }
         id<MTLCommandBuffer> cmd = [gs.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc;
         if (w) {
@@ -112,32 +149,45 @@ bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
             [enc endEncoding];
         }
         if (batch[4]) {
-            size_t vertexBytes = (size_t)batch[4]*22*sizeof(uint32_t);
-            if (gs.vertices.length < vertexBytes)
-                gs.vertices = [device newBufferWithLength:vertexBytes options:MTLResourceStorageModeShared];
-            size_t tileBytes = ((batch[0]+31)/32)*((batch[1]+15)/16)*8;
-            if (gs.tiles.length < tileBytes)
-                gs.tiles = [device newBufferWithLength:tileBytes options:MTLResourceStorageModeShared];
-            if (!gs.vertices || !gs.tiles) return false;
-            memcpy(gs.tiles.contents, tiles, tileBytes);
-            gs.commands += tileBytes + vertexBytes + 22*sizeof(uint32_t);
-            memcpy(gs.vertices.contents, vertices, vertexBytes);
+            size_t vertexBytes = (size_t)batch[4]*(stream ? 40 : 22)*sizeof(uint32_t);
+            id<MTLBuffer> shared = (__bridge id<MTLBuffer>)geometry;
+            if (shared) {
+                if (shared.device != device || shared.length < vertexBytes + (size_t)batch[5]*4)
+                    return false;
+            } else {
+                if (gs.vertices.length < vertexBytes)
+                    gs.vertices = [device newBufferWithLength:vertexBytes options:MTLResourceStorageModeShared];
+                size_t tileBytes = stream ? (size_t)batch[5]*4 : ((batch[0]+31)/32)*((batch[1]+15)/16)*8;
+                if (gs.tiles.length < tileBytes)
+                    gs.tiles = [device newBufferWithLength:tileBytes options:MTLResourceStorageModeShared];
+                if (!gs.vertices || !gs.tiles) return false;
+                memcpy(gs.tiles.contents, tiles, tileBytes);
+                gs.commands += tileBytes + vertexBytes;
+                memcpy(gs.vertices.contents, vertices, vertexBytes);
+            }
+            gs.commands += 22*sizeof(uint32_t);
             // The second encoder reads the masked sprite result directly.
             enc = [cmd computeCommandEncoder];
             if (!enc) return false;
-            [enc setComputePipelineState:(w ? gs.triangles : gs.indexed)];
+            [enc setComputePipelineState:(stream ? gs.stream : (w ? gs.triangles : gs.indexed))];
             [enc setBuffer:vram offset:0 atIndex:0];
             [enc setBuffer:zbuf offset:0 atIndex:1];
             [enc setBuffer:rgb offset:0 atIndex:5];
             [enc setBuffer:gs.dirty offset:0 atIndex:6];
             [enc setBytes:batch length:22*sizeof(uint32_t) atIndex:2];
-            [enc setBuffer:gs.tiles offset:0 atIndex:4];
-            [enc setBuffer:gs.vertices offset:0 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((batch[0]+15)/16, (batch[1]+7)/8, 1)
-                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            [enc setBuffer:(shared ?: gs.tiles) offset:(shared ? vertexBytes : 0) atIndex:4];
+            [enc setBuffer:(shared ?: gs.vertices) offset:0 atIndex:3];
+            NSUInteger tw = stream ? 8 : 16;
+            [enc dispatchThreadgroups:MTLSizeMake((batch[0]+tw-1)/tw, (batch[1]+7)/8, 1)
+                threadsPerThreadgroup:MTLSizeMake(tw, 8, 1)];
             [enc endEncoding];
         }
-        gs.pending = cmd;
+        if (!append && geometry && stream) {
+            gs.ram = vram;
+            gs.depth = zbuf;
+            gs.rgb = rgb;
+        }
+        [gs.pending addObject:cmd];
         [cmd commit];
         return true;
     }
@@ -146,19 +196,27 @@ bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
 int32_t revive_gs_collect(void *handle) {
     @autoreleasepool {
         ReviveGS *gs = (__bridge ReviveGS *)handle;
-        id<MTLCommandBuffer> cmd = gs.pending;
+        id<MTLCommandBuffer> cmd = gs.pending.lastObject;
         if (!cmd) return -1;
-        gs.pending = nil;
+        // Every pass is committed to the same serial Metal command queue.
         if (cmd.status < MTLCommandBufferStatusCompleted) {
             uint64_t start = mach_absolute_time();
             [cmd waitUntilCompleted];
             gs.waitTicks += mach_absolute_time() - start;
             gs.waits++;
         }
-        if (cmd.status != MTLCommandBufferStatusCompleted) {
-            NSLog(@"PS2 Metal execution failed: %@", cmd.error);
-            return -1;
+        bool ok = true;
+        for (id<MTLCommandBuffer> pass in gs.pending) {
+            if (pass.status < MTLCommandBufferStatusCompleted) [pass waitUntilCompleted];
+            if (pass.status != MTLCommandBufferStatusCompleted) {
+                NSLog(@"PS2 Metal execution failed: %@", pass.error);
+                ok = false;
+            }
         }
-        return *(uint32_t *)gs.dirty.contents;
+        [gs.pending removeAllObjects];
+        gs.ram = nil;
+        gs.depth = nil;
+        gs.rgb = nil;
+        return ok ? (int32_t)*(uint32_t *)gs.dirty.contents : -1;
     }
 }

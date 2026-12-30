@@ -208,23 +208,38 @@ impl InstructionCache {
         let mut at = self
             .translate(ee, pc)
             .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
-        let ram = (at as usize) < crate::RAM_BYTES;
-        let end = if ram {
-            *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4)
-        } else {
-            *elapsed
-        };
+        if at as usize >= crate::RAM_BYTES {
+            return ee
+                .execute_mapped(at, cursor, ticks)
+                .map_err(|e| format!("EE at {pc:#010x}: {e}"));
+        }
+        let end = *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if end - *elapsed + 1 >= crate::jit::MIN_WORDS
+            && !cursor.delay
+            && cursor.next == pc.wrapping_add(4)
+            && let Some((count, next)) = ee.jit.run(
+                pc,
+                crate::jit::Memory {
+                    ram: &mut ee.mem.ram,
+                    cop0: &mut ee.cop0,
+                    code: at as usize,
+                },
+                &mut ee.regs,
+                end - *elapsed + 1,
+            )
+        {
+            *elapsed += count - 1;
+            *ticks = *elapsed;
+            cursor.pc = next;
+            cursor.next = next.wrapping_add(4);
+            return Ok(false);
+        }
         loop {
             let current = cursor.pc;
             // Reload each word after the previous instruction's stores,
             // including stores through another mapping of the code page.
-            let word = if ram {
-                ee.mem.ram.as_chunks::<4>().0[at as usize / 4]
-            } else {
-                ee.mem
-                    .read(at)
-                    .map_err(|e| format!("EE at {current:#010x}: {e}"))?
-            };
+            let word = ee.mem.ram.as_chunks::<4>().0[at as usize / 4];
             *ticks = *elapsed;
             let stopped = ee
                 .execute_word(u32::from_le_bytes(word), cursor, ticks)
@@ -348,7 +363,6 @@ impl Machine {
         let y = b as u32;
         let result = match op & 63 {
             0x03 => ((y as i32) >> sh) as u64,
-            0x04 => sx(y << (x & 31)),
             0x06 => sx(y >> (x & 31)),
             0x07 => ((y as i32) >> (x & 31)) as u64,
             0x09 => {
@@ -367,7 +381,6 @@ impl Machine {
                 self.redirect(vector);
                 return Ok(());
             }
-            0x0f => return Ok(()), // SYNC: single coherent memory view
             0x10 => self.hi,
             0x11 => {
                 self.hi = a;
@@ -392,7 +405,6 @@ impl Machine {
             0x22 => sx((x as i32).checked_sub(y as i32).ok_or("SUB overflow")? as u32),
             0x26 => a ^ b,
             0x27 => !(a | b),
-            0x2a => ((a as i64) < (b as i64)) as u64,
             0x2c => (a as i64).checked_add(b as i64).ok_or("DADD overflow")? as u64,
             0x28 => self.sa as u64,
             0x29 => {
@@ -454,6 +466,18 @@ impl Machine {
         result
     }
 
+    // Keep the ROM and scratchpad path out of the sequential RAM loop.
+    #[inline(never)]
+    fn execute_mapped(
+        &mut self,
+        at: u32,
+        cursor: &mut Cursor,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        let op = u32::from_le_bytes(self.mem.read(at)?);
+        self.execute_word(op, cursor, ticks)
+    }
+
     // Keep common operations in the fetch loop. Single stepping and cached
     // execution share the same instruction semantics.
     #[inline(always)]
@@ -465,19 +489,31 @@ impl Machine {
     ) -> Result<bool, String> {
         let current = *cursor;
         cursor.advance();
+        if op == 0 {
+            return Ok(false);
+        }
         let kind = op >> 26;
         let rt = (op >> 16 & 31) as usize;
         let rs = (op >> 21 & 31) as usize;
         let rd = (op >> 11 & 31) as usize;
+        // ADDIU only reads rs. VU0 macro arithmetic uses no scalar GPRs.
+        if kind == 9 {
+            self.write64(
+                rt,
+                sx((self.regs[rs] as u32).wrapping_add_signed(op as i16 as i32)),
+            );
+            return Ok(false);
+        }
+        if kind == 0x12 && rs >= 16 && !matches!(op & 63, 56 | 57) {
+            self.vu0.execute(op)?;
+            return Ok(false);
+        }
         let x = self.regs[rs] as u64;
         let y = self.regs[rt] as u64;
         let mut dest = rt;
         let imm = op as i16 as i32;
         let addr = (x as u32).wrapping_add_signed(imm);
         let value = match kind {
-            0 if op == 0 => {
-                return Ok(false);
-            }
             0 => {
                 dest = rd;
                 match op & 63 {
@@ -487,6 +523,9 @@ impl Machine {
                         cursor.branch(true, false, x as u32);
                         return Ok(false);
                     }
+                    0x04 => sx((y as u32) << (x & 31)),
+                    0x0f => return Ok(false), // SYNC: single coherent memory view
+                    0x2a => ((x as i64) < (y as i64)) as u64,
                     0x23 => sx((x as u32).wrapping_sub(y as u32)),
                     0x24 => x & y,
                     0x2b => (x < y) as u64,
@@ -519,7 +558,6 @@ impl Machine {
                 );
                 return Ok(false);
             }
-            9 => sx(addr),
             10 => ((x as i64) < imm as i64) as u64,
             11 => (x < imm as u64) as u64,
             12 => x & u64::from(op as u16),
@@ -576,6 +614,7 @@ impl Machine {
             }
             // Frequent word transfers share the same alignment, TLB and
             // device checks as other widths, without decoding twice.
+            0x25 => self.load::<2>(addr, ticks)?,
             0x37 => {
                 let value = self.load::<8>(addr, ticks)?;
                 self.write64(rt, value);
@@ -600,10 +639,6 @@ impl Machine {
                 return Ok(false);
             }
             0x2f | 0x33 => {
-                return Ok(false);
-            }
-            0x12 if rs >= 16 && !matches!(op & 63, 56 | 57) => {
-                self.vu0.execute(op)?;
                 return Ok(false);
             }
             _ => return self.execute_slow(op, current, cursor, ticks),
@@ -937,7 +972,6 @@ impl Machine {
                 return Ok(false);
             }
             0x24 => self.load::<1>(addr, ticks)?,
-            0x25 => self.load::<2>(addr, ticks)?,
             0x27 => self.load::<4>(addr, ticks)?,
 
             0x28 | 0x29 => {

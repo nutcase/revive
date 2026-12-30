@@ -1,6 +1,8 @@
 //! Interpolate four covered samples in parallel. Overlapping texture and
 //! framebuffer accesses still retire left to right.
-use super::{Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_REPEAT, Raster, Triangle};
+use super::{
+    Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, Raster, Triangle,
+};
 use std::arch::aarch64::*;
 
 #[target_feature(enable = "neon")]
@@ -98,6 +100,7 @@ impl BlendSpan {
         let test = raster.test >> 16 & 7;
         let supported = match MODE {
             INDEXED_ADD => test == 7 && masked,
+            INDEXED_OPAQUE => matches!(test, 3 | 5 | 7) && !masked,
             INDEXED_CLAMP | INDEXED_REPEAT => test == 3 && !masked,
             _ => false,
         };
@@ -147,6 +150,7 @@ fn blend_pixels<const MODE: u8>(
     tex: [[u8; 4]; 4],
     colors: [[u8; 4]; 4],
     pass: uint32x4_t,
+    reference: u8,
 ) -> uint32x4_t {
     // SAFETY: The input arrays each hold a full 16-byte vector. RGB24 has
     // exactly 12 bytes, so only copy the packed prefix of the result.
@@ -160,14 +164,19 @@ fn blend_pixels<const MODE: u8>(
             src,
             vld1q_u8([3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15].as_ptr()),
         );
-        let sum = if MODE == INDEXED_ADD {
+        let sum = if MODE == INDEXED_OPAQUE {
+            src
+        } else if MODE == INDEXED_ADD {
             vqaddq_u8(old, modulate(src, alpha))
         } else {
             over(old, src, alpha)
         };
-        // A zero alpha leaves VRAM unchanged, but still copies its RGB to
+        // A failed alpha test leaves VRAM unchanged, but still copies its RGB to
         // the display. A rejected Z or Q leaves both destinations untouched.
-        let write = vbicq_u8(vreinterpretq_u8_u32(pass), vceqzq_u8(alpha));
+        let write = vandq_u8(
+            vreinterpretq_u8_u32(pass),
+            vcgtq_u8(alpha, vdupq_n_u8(reference)),
+        );
         let mixed = vbslq_u8(vreinterpretq_u8_u32(vdupq_n_u32(0xff000000)), src, sum);
         let out = vbslq_u8(write, mixed, old);
         vst1q_u8(dst.as_mut_ptr(), out);
@@ -248,6 +257,12 @@ impl Graphics {
                 self.dirty |= vmaxvq_u32(valid) != 0;
                 let pass = if MODE == INDEXED_ADD {
                     vandq_u32(valid, vcgtq_u32(z, old))
+                } else if MODE == INDEXED_OPAQUE {
+                    match raster.test >> 17 & 3 {
+                        2 => vandq_u32(valid, vcgeq_u32(z, old)),
+                        3 => vandq_u32(valid, vcgtq_u32(z, old)),
+                        _ => valid,
+                    }
                 } else {
                     valid
                 };
@@ -263,6 +278,11 @@ impl Graphics {
                         tex,
                         colors(tri, w, inverse),
                         pass,
+                        if MODE == INDEXED_OPAQUE {
+                            (raster.test >> 4) as u8
+                        } else {
+                            0
+                        },
                     );
                     if MODE != INDEXED_ADD {
                         // SAFETY: The same 16-byte Z slice was loaded above.
@@ -336,21 +356,35 @@ mod tests {
 
     #[test]
     fn additive_quads_match_scalar_with_partial_coverage_and_masked_z() {
+        check_indexed_quads::<INDEXED_ADD>((7 << 16) | 0xd);
+    }
+
+    #[test]
+    fn opaque_quads_match_scalar_with_alpha_and_depth_tests() {
+        for z in [3, 5, 7] {
+            check_indexed_quads::<INDEXED_OPAQUE>((z << 16) | 0x40d);
+        }
+    }
+
+    fn check_indexed_quads<const MODE: u8>(test: u32) {
         let mut gs = Graphics::new();
         gs.frame[0] = 1 << 16;
         gs.scissor = [0, 63, 0, 31];
         gs.pixels.fill(71);
         let st = &mut gs.state;
-        st.prim = 0x5b;
+        st.prim = if MODE == INDEXED_OPAQUE { 0x1b } else { 0x5b };
+        if MODE == INDEXED_OPAQUE {
+            st.filter[0] = 0x60;
+        }
         st.blend[0] = 0x48;
         st.tex0 = 32 | (0x13 << 20) | (3 << 26) | (3 << 30) | (1 << 34) | (33 << 37);
         st.vram = (0..9472).map(|i| (i * 31 + i / 8) as u8).collect();
-        st.depth.test[0] = (7 << 16) | 0xd;
-        st.depth.buffer[0] = (1 << 32) | (2 << 24);
+        st.depth.test[0] = test;
+        st.depth.buffer[0] = (u64::from(MODE == INDEXED_ADD) << 32) | (2 << 24);
         st.depth.data = (0..2048u32).flat_map(|i| (i % 5).to_le_bytes()).collect();
         let target = gs.target();
         let raster = Raster::new(&gs.state, target);
-        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &raster, 0, 64).is_some());
+        assert!(BlendSpan::new::<MODE>(&gs, &raster, 0, 64).is_some());
         let vertex = |x, y, q, c| Vertex {
             fog: 0,
             x,
@@ -384,10 +418,10 @@ mod tests {
         assert_eq!(gs.state.depth.data, reference.state.depth.data);
         let mut alias = raster;
         alias.base = 128;
-        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &alias, 0, 64).is_none());
+        assert!(BlendSpan::new::<MODE>(&gs, &alias, 0, 64).is_none());
         alias.base = 8192;
         alias.tex &= !(0x3fff << 37);
-        assert!(BlendSpan::new::<INDEXED_ADD>(&gs, &alias, 0, 64).is_none());
+        assert!(BlendSpan::new::<MODE>(&gs, &alias, 0, 64).is_none());
     }
 
     #[test]

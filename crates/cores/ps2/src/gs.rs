@@ -10,7 +10,7 @@ mod metal;
     target_endian = "little"
 ))]
 mod neon;
-use hires::Command;
+use hires::Op;
 pub(super) use hires::{Display2x, Feed};
 
 /// Initial dimensions before a guest configures DISPLAY1.
@@ -29,6 +29,8 @@ pub(super) const FIELD_TICKS: u32 = 4_920_115;
 pub(super) struct Graphics {
     #[serde(skip)]
     pub(super) feed: Option<Feed>,
+    #[serde(skip)]
+    pub(super) samples: Option<Box<hires::Samples>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
     metal_worker: bool,
@@ -38,6 +40,12 @@ pub(super) struct Graphics {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
     metal_batch: Option<Box<metal::Batch>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    metal_draws: Vec<Deferred>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    metal_pending: bool,
     #[serde(skip)]
     sample_offset: (i32, i32),
     #[serde(skip)]
@@ -372,6 +380,32 @@ impl GsState {
     fn sample(&self, u: i32, v: i32) -> [u8; 4] {
         Raster::new(self, None).sample(&self.vram, u, v)
     }
+}
+
+// The decoder may run ahead while the GPU owns the shared buffers. No
+// deferred command reads VRAM until the preceding result is published.
+#[derive(Clone)]
+struct Deferred {
+    draw: fn(&mut Graphics, Triangle, &Raster),
+    tri: Triangle,
+    raster: Raster,
+    scissor: [i32; 4],
+    zbuf: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Sprite {
+    raster: Raster,
+    rect: [i32; 4],
+    bounds: [i32; 4],
+    uv: [(i32, i32); 2],
+    frame: u64,
+    zbuf: u64,
+    z: u32,
+    color: [u8; 4],
+    fog: u8,
+    linear: bool,
+    rendered: bool,
 }
 
 // Capture registers once per primitive. Pixel and palette data stay live
@@ -1080,12 +1114,17 @@ impl Graphics {
     fn empty() -> Self {
         Self {
             feed: None,
+            samples: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_worker: false,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_fault: false,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_batch: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_draws: Vec::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_pending: false,
             sample_offset: (0, 0),
             rendered: [0; 8],
             state: GsState::default(),
@@ -1140,6 +1179,17 @@ impl Graphics {
     }
 
     fn flush_metal(&mut self) {
+        if self.samples.as_ref().is_some_and(|s| !s.draws.is_empty()) {
+            self.flush_draws();
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if !self.metal_draws.is_empty() {
+            metal::drain(self);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_pending {
+            metal::wait(self);
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(batch) = self.metal_batch.take() {
             batch.finish(self);
@@ -1189,7 +1239,8 @@ impl Graphics {
             return None;
         }
         let disp = self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }];
-        if disp & 511 == frame & 511 && (disp >> 9 & 63) == (frame >> 16 & 63) {
+        if !self.scan && disp & 511 == frame & 511 && (disp >> 9 & 63) == (frame >> 16 & 63) {
+            self.record(Op::Scan);
             self.scan = true;
         }
         let h = (self.scissor[3] as usize + 1).min(self.pixels.len() / 3 / self.width);
@@ -1201,6 +1252,7 @@ impl Graphics {
         self.rendered[page / 64] |= 1 << (page % 64);
         if end > self.state.vram.len() {
             self.flush_metal();
+            self.record(Op::Grow(end));
             self.state.vram.resize(end, 0);
         }
         Some((
@@ -1218,16 +1270,8 @@ impl Graphics {
         self.field_ticks == BLANK_END
     }
 
-    #[inline]
-    fn record(&mut self, cmd: Command) {
-        if let Some(feed) = &mut self.feed {
-            feed.record(cmd);
-        }
-    }
-
     pub fn reset_fifo(&mut self) -> Result<(), String> {
         self.sync_native()?;
-        self.record(Command::ResetFifo);
         self.remaining = 0;
         Ok(())
     }
@@ -1242,7 +1286,7 @@ impl Graphics {
     }
     pub fn write(&mut self, p: u32, data: u64, size: usize) -> Result<(), String> {
         self.sync_native()?;
-        self.record(Command::Write(p, data, size));
+        self.record(Op::Write(p, data, size));
         match p {
             0x12001040 => self.busdir = data & 1 != 0,
             0x12001004 if size == 4 => (),
@@ -1255,7 +1299,10 @@ impl Graphics {
                     }
                     *self = Self {
                         feed: self.feed.take(),
+                        samples: self.samples.take(),
                         sample_offset: self.sample_offset,
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        metal_worker: self.metal_worker,
                         ..Self::new()
                     };
                 }
@@ -1284,7 +1331,7 @@ impl Graphics {
     }
     pub fn read_image(&mut self) -> Result<[u8; 16], String> {
         self.sync_native()?;
-        self.record(Command::ReadImage);
+        self.record(Op::ReadImage);
         let st = &mut self.state;
         let n = (st.end - st.cursor).min(16);
         if n == 0 {
@@ -1317,7 +1364,6 @@ impl Graphics {
         if self.feed.as_ref().is_some_and(|f| f.batching) {
             return self.queue_gif(word);
         }
-        self.record(Command::Gif(word));
         if self.remaining == 0 {
             let loops = word as u16 & 0x7fff;
             if loops == 0 {
@@ -1360,6 +1406,9 @@ impl Graphics {
                 }
             }
             2 => {
+                if self.samples.is_some() {
+                    self.record_image(word);
+                }
                 // A contiguous PSMCT32 upload can replace the texture being
                 // sampled. Queue the new bytes until the GPU is done.
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1538,8 +1587,20 @@ impl Graphics {
     }
 
     fn register(&mut self, reg: u8, mut data: u64) -> Result<(), String> {
+        if reg == 0x53 && self.samples.is_some() {
+            self.record(Op::Transfer {
+                upload: self.state.upload,
+                pos: self.trxpos,
+                extent: self.state.extent,
+                direction: data,
+            });
+        }
         // Only submit on actual state changes. Repeated register writes
         // are common between strips sharing the same texture and depth.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if reg == 0x53 && (!self.metal_draws.is_empty() || self.metal_pending) {
+            self.flush_metal();
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.metal_batch.is_some() {
             match reg {
@@ -1915,6 +1976,16 @@ impl Graphics {
     }
 
     fn rasterize<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
+        if self.samples.is_some() {
+            return self.share_triangle::<MODE>(tri, raster);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_worker
+            && self.metal_batch.is_none()
+            && metal::queue::<MODE>(self, raster, tri)
+        {
+            return;
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if MODE == INDEXED_CLAMP && metal::indexed(self, raster, tri) {
             return;
@@ -1944,16 +2015,8 @@ impl Graphics {
         self.rasterize_cpu::<MODE>(tri, raster);
     }
 
-    fn rasterize_cpu<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
-        let Triangle {
-            a,
-            b,
-            c,
-            area,
-            last,
-            flat,
-        } = tri;
-        let inclusive = |p: Vertex, q: Vertex| q.y < p.y || (p.y == q.y && q.x > p.x);
+    fn triangle_bounds(&self, tri: Triangle) -> [i32; 4] {
+        let Triangle { a, b, c, .. } = tri;
         let [left, right, top, bottom] = self.scissor;
         let x0 = (a.x.min(b.x).min(c.x) >> 4).max(left);
         let x1 = (a.x.max(b.x).max(c.x) >> 4)
@@ -1963,9 +2026,30 @@ impl Graphics {
         let y1 = (a.y.max(b.y).max(c.y) >> 4)
             .min(bottom)
             .min((self.pixels.len() / 3 / self.width) as i32 - 1);
-        if x0 > x1 || y0 > y1 {
-            return;
+        [x0, x1, y0, y1]
+    }
+
+    fn rasterize_cpu<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
+        let saved = self.scissor;
+        let [l, r, t, b] = self.triangle_bounds(tri);
+        if l <= r && t <= b {
+            self.scissor = [l, r, t, b];
+            self.rasterize_clipped::<MODE>(tri, raster);
+            self.scissor = saved;
         }
+    }
+
+    fn rasterize_clipped<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
+        let Triangle {
+            a,
+            b,
+            c,
+            area,
+            last,
+            flat,
+        } = tri;
+        let inclusive = |p: Vertex, q: Vertex| q.y < p.y || (p.y == q.y && q.x > p.x);
+        let [x0, x1, y0, y1] = self.scissor;
         // Move each edge by one pixel with an integer addition. Keep
         // unbiased weights for interpolation and bias only coverage tests.
         let dx = [b.y - c.y, c.y - a.y, a.y - b.y].map(|dy| i64::from(dy) * 16);
@@ -2133,7 +2217,7 @@ impl Graphics {
 
     fn rectangle(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, z: u32) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.metal_batch.is_some() && self.state.prim & 16 == 0 {
+        if self.samples.is_none() && self.metal_batch.is_some() && self.state.prim & 16 == 0 {
             self.submit_metal(true);
             if let Some(mut batch) = self.metal_batch.take() {
                 let queued = batch.clear(self, [x0, y0, x1, y1], z);
@@ -2182,20 +2266,61 @@ impl Graphics {
         let page = raster.base / 8192;
         let rendered =
             raster.tex >> 20 & 63 <= 1 && self.rendered[page / 64] & (1 << (page % 64)) != 0;
+        let sprite = Sprite {
+            raster,
+            rect: [x0, y0, x1, y1],
+            bounds: [x0_px, y0_px, x1_px, y1_px],
+            uv: self.sprite_uv(),
+            frame: self.frame[raster.ctx],
+            zbuf: self.state.depth.buffer[raster.ctx],
+            z,
+            color: [
+                self.color[0],
+                self.color[1],
+                self.color[2],
+                self.state.alpha,
+            ],
+            fog,
+            linear,
+            rendered,
+        };
+        if self.samples.is_some() {
+            self.record(Op::Sprite(Box::new(sprite)));
+        }
+        self.draw_sprite(sprite);
+    }
+
+    fn draw_sprite(&mut self, sprite: Sprite) {
+        let Sprite {
+            raster,
+            rect: [x0, y0, x1, y1],
+            bounds: [x0_px, y0_px, x1_px, y1_px],
+            uv: [uv0, uv1],
+            frame,
+            zbuf: _,
+            z,
+            color: [r, g, b, alpha],
+            fog,
+            linear,
+            rendered,
+        } = sprite;
+        let rgb = [r, g, b];
+        let target = raster.target;
         let (dx, dy) = if rendered || !linear {
             (0, 0)
         } else {
             self.sample_offset
         };
-        let [uv0, uv1] = self.sprite_uv();
+
         let unit_u = raster.prim & FGE == 0
-            && self.color == [128; 3]
-            && self.state.alpha == 128
+            && rgb == [128; 3]
+            && alpha == 128
             && i64::from(uv1.0) - i64::from(uv0.0) == i64::from(x1 - x0);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if linear
+        if self.samples.is_none()
+            && linear
             && unit_u
-            && self.state.prim & 16 != 0
+            && raster.prim & 16 != 0
             && i64::from(uv1.1) - i64::from(uv0.1) == i64::from(y1 - y0)
             && (x1_px - x0_px) * (y1_px - y0_px) >= 16384
             && metal::sprite(
@@ -2214,21 +2339,16 @@ impl Graphics {
             let row = y as usize * self.width;
             let range = (row + x0_px as usize) * 3..(row + x1_px as usize) * 3;
             let pixels = self.pixels[range].as_chunks_mut::<3>().0;
-            let ctx = (self.state.prim >> 9 & 1) as usize;
+            let ctx = raster.ctx;
             let test = self.state.depth.test[ctx];
-            if self.state.prim & 0x10 == 0 {
+            if raster.prim & 0x10 == 0 {
                 // Keep plain fills fast. For conditional writes, test each
                 // fragment against the existing Z buffer just like triangles.
                 if raster.prim & (FGE | 0x40) != 0
                     || test & 1 != 0
                     || (test & (1 << 16) != 0 && (test >> 17) & 3 != 1)
                 {
-                    let color = [
-                        self.color[0],
-                        self.color[1],
-                        self.color[2],
-                        self.state.alpha,
-                    ];
+                    let color = sprite.color;
                     for (x, dst) in (x0_px..x1_px).zip(pixels) {
                         self.state.draw::<false>(
                             &raster,
@@ -2252,13 +2372,12 @@ impl Graphics {
                         pixels.len(),
                     );
                 }
-                let mask = (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) as u32;
+                let mask = (frame >> 32) as u32;
                 if mask & 0xffffff == 0 {
-                    pixels.fill(self.color);
+                    pixels.fill(rgb);
                 }
                 // Mirror flat sprites to the active FRAME buffer for local
                 // copies and reverse VIF1 transfers. GS memory is linear here.
-                let frame = self.frame[((self.state.prim >> 9) & 1) as usize];
                 let stride = ((frame >> 16) & 63) as usize * 64;
                 if stride != 0 {
                     let base = (frame as usize & 511) * 8192 + y as usize * stride * 4;
@@ -2269,14 +2388,14 @@ impl Graphics {
                         if end > st.vram.len() {
                             st.vram.resize(end, 0);
                         }
-                        let [r, g, b] = self.color;
+                        let [r, g, b] = rgb;
                         for pixel in st.vram[start..end].as_chunks_mut::<4>().0 {
                             let keep = if frame & (1 << 24) != 0 {
                                 mask | 0xff000000
                             } else {
                                 mask
                             };
-                            let rgba = u32::from_le_bytes([r, g, b, st.alpha]);
+                            let rgba = u32::from_le_bytes([r, g, b, alpha]);
                             *pixel = ((u32::from_le_bytes(*pixel) & keep) | (rgba & !keep))
                                 .to_le_bytes();
                         }
@@ -2284,7 +2403,7 @@ impl Graphics {
                 }
                 continue;
             }
-            if (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) & 0xffffff == 0xffffff {
+            if (frame >> 32) & 0xffffff == 0xffffff {
                 continue;
             }
             let st = &mut self.state;
@@ -2311,7 +2430,7 @@ impl Graphics {
                     continue;
                 }
             }
-            let color = [self.color[0], self.color[1], self.color[2], st.alpha];
+            let color = sprite.color;
             for (x, dst) in (x0_px..x1_px).zip(pixels) {
                 let u = u_at(x);
                 let xyz = (x as usize, y as usize, z, fog);

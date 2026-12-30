@@ -1116,6 +1116,41 @@ fn ee_blocks_match_step_across_page_delay_and_budget_boundaries() {
 }
 
 #[test]
+fn ee_block_crosses_from_ram_to_scratchpad_with_nop_delay() {
+    let mut m = rom(&[]);
+    m.pc = 0x8000_0000;
+    m.next_pc = m.pc + 4;
+    m.regs[4] = 0x7000_0000;
+    m.regs[5] = 31;
+    m.regs[6] = 1;
+    m.regs[7] = 7 << 64;
+    let ram = [
+        0x00a6_3804u32, // SLLV a3,a2,a1
+        0x00e0_402a,    // SLT t0,a3,zero
+        0x9489_0020,    // LHU t1,32(a0)
+        0x0000_000f,    // SYNC
+        0x0080_0008,    // JR a0
+        0,
+    ];
+    m.mem
+        .write(0, ram.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    m.mem
+        .write(0x7000_0000, &0x2529_0001u32.to_le_bytes())
+        .unwrap();
+    m.mem.write(0x7000_0020, &0xffffu16.to_le_bytes()).unwrap();
+    assert_eq!(m.run_quiet(5).unwrap(), (5, false));
+    assert!(m.delay);
+    assert_eq!(m.regs[7], (7 << 64) | 0xffff_ffff_8000_0000);
+    assert_eq!(m.regs[8], 1);
+    assert_eq!(m.regs[9], 65535);
+    assert_eq!(m.run_quiet(2).unwrap(), (2, false));
+    assert_eq!(m.pc, 0x7000_0004);
+    assert_eq!(m.regs[9], 65536);
+    assert!(!m.delay);
+}
+
+#[test]
 fn ee_block_fault_reports_the_failing_instruction() {
     let mut m = rom(&[]);
     m.pc = 0x8000_0000;

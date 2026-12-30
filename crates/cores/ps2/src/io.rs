@@ -134,6 +134,56 @@ impl VifSetup {
         }
     }
 
+    // A complete DMA qword contains two V4-16 vectors, or four
+    // V4-8 / V2-16 vectors. Expand once before applying STCYCL gaps.
+    #[inline(never)]
+    fn unpack_quad(&mut self, vif: &[u32; 2], word: u128, size: usize) -> Result<(), String> {
+        let unsigned = self.vu.pack & 4 != 0;
+        let pack = self.vu.pack & 11;
+        let bytes = word.to_le_bytes();
+        let mut vectors = [0; 4];
+        let count = if pack == 2 {
+            for (dst, v) in vectors.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = u128::from_le_bytes(
+                    v.map(|x| if unsigned { x as u32 } else { x as i8 as u32 })
+                        .map(u32::to_le_bytes)
+                        .as_flattened()
+                        .try_into()
+                        .unwrap(),
+                );
+            }
+            4
+        } else {
+            let mut lanes = [0u32; 8];
+            for (lane, b) in lanes.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                let x = u16::from_le_bytes(*b);
+                *lane = if unsigned { x as u32 } else { x as i16 as u32 };
+            }
+            if pack == 9 {
+                for (dst, &[x, y]) in vectors.iter_mut().zip(lanes.as_chunks::<2>().0) {
+                    let pair = x as u128 | (y as u128) << 32;
+                    *dst = pair | (pair << 64);
+                }
+                4
+            } else {
+                for (dst, v) in vectors.iter_mut().zip(lanes.as_chunks::<4>().0) {
+                    *dst = u128::from_le_bytes(
+                        v.map(u32::to_le_bytes).as_flattened().try_into().unwrap(),
+                    );
+                }
+                2
+            }
+        };
+        for &vector in &vectors[..count] {
+            let upload = self.payload.as_mut().unwrap();
+            let at = upload.offset & (size - 16);
+            upload.offset = at + 16;
+            self.write_vector(at, size, vector)?;
+            self.advance_upload(vif, if pack == 1 { 2 } else { 1 });
+        }
+        Ok(())
+    }
+
     fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
         if let Some(mut upload) = self.payload.take() {
             let size = 4096 << (id * 2);
@@ -323,9 +373,21 @@ impl VifDma {
             } else {
                 let word = Io::dma_word(mem, self.addr)?;
                 let size = 4096 << (id * 2);
-                // V4-32 can straddle two vectors. A split transfer is
-                // contiguous only if STCYCL does not skip a destination.
-                if let Some(upload) = &mut setup.payload
+                // A DIRECT qword aligned with the GIF FIFO needs no assembly.
+                if self.direct != 0 && setup.vu.parts == 0 && setup.vu.partial == 0 {
+                    crate::vu1::Vu1::check_gif_len(setup.vu.gif.len() + 1)?;
+                    setup.vu.gif.push(word);
+                    self.direct -= 1;
+                } else if let Some(upload) = &setup.payload
+                    && self.direct == 0
+                    && !upload.micro
+                    && upload.words >= 4
+                    && upload.offset & 15 == 0
+                    && matches!(setup.vu.pack & 11, 1 | 2 | 9)
+                    && (setup.vu.pack & 11 != 1 || upload.words.is_multiple_of(2))
+                {
+                    setup.unpack_quad(vif, word, size)?;
+                } else if let Some(upload) = &mut setup.payload
                     && self.direct == 0
                     && !upload.micro
                     && setup.vu.pack & 11 == 0
@@ -335,6 +397,8 @@ impl VifDma {
                         || setup.vu.cycle.wrapping_add(1) != (vif[0] >> 8) as u16)
                     && (upload.offset & (size - 4)) <= size - 16
                 {
+                    // V4-32 can straddle two vectors. A split transfer is
+                    // contiguous only if STCYCL does not skip a destination.
                     let at = upload.offset & (size - 4);
                     upload.offset = at + 16;
                     // Four words cross exactly one vector boundary, even
@@ -923,31 +987,41 @@ mod tests {
     #[test]
     fn aligned_unpack_matches_single_words_across_cycle_gaps_and_wrap() {
         for id in 0..=1 {
-            let mut dma = VifDma {
-                ctrl: DMA_START | 1,
-                count: 3,
-                ..Default::default()
-            };
-            let mut mem = crate::memory::Memory::new(vec![0; 64], vec![]);
-            let mut gs = crate::gs::Graphics::new();
-            let mut vif = [0x103, 0];
-            let mut fast = VifSetup::default();
-            let mut slow = VifSetup::default();
-            for setup in [&mut fast, &mut slow] {
-                setup.command(&mut vif, id, 0x6c03_03ff).unwrap();
-            }
-            for i in 0..3 {
-                let words = [i + 1u32, i + 10, i + 100, u32::MAX];
-                mem.write(i * 16, words.map(u32::to_le_bytes).as_flattened())
-                    .unwrap();
-                dma.tick(&mut mem, &mut gs, id, &mut fast, &mut vif)
-                    .unwrap();
-                for word in words {
-                    slow.command(&mut vif, id, word).unwrap();
+            for (cmd, cycle) in [
+                (0x6c03_03ff, 0x103),
+                (0x650c_03ff, 0x203),
+                (0x650c_43ff, 0x101),
+                (0x6d06_03ff, 0x103),
+                (0x6d06_43ff, 0x203),
+                (0x6e0c_03ff, 0x203),
+                (0x6e0c_43ff, 0x103),
+            ] {
+                let mut dma = VifDma {
+                    ctrl: DMA_START | 1,
+                    count: 3,
+                    ..Default::default()
+                };
+                let mut mem = crate::memory::Memory::new(vec![0; 64], vec![]);
+                let mut gs = crate::gs::Graphics::new();
+                let mut vif = [cycle, 0];
+                let mut fast = VifSetup::default();
+                let mut slow = VifSetup::default();
+                for setup in [&mut fast, &mut slow] {
+                    setup.command(&mut vif, id, cmd).unwrap();
                 }
-                assert_eq!(fast.data, slow.data);
-                assert_eq!(fast.vu.cycle, slow.vu.cycle);
-                assert_eq!(fast.payload.is_none(), i == 2);
+                for i in 0..3 {
+                    let words = [i + 1u32, 0xff80_7f02, 0x80ff_8032, u32::MAX];
+                    mem.write(i * 16, words.map(u32::to_le_bytes).as_flattened())
+                        .unwrap();
+                    dma.tick(&mut mem, &mut gs, id, &mut fast, &mut vif)
+                        .unwrap();
+                    for word in words {
+                        slow.command(&mut vif, id, word).unwrap();
+                    }
+                    assert_eq!(fast.data, slow.data);
+                    assert_eq!(fast.vu.cycle, slow.vu.cycle);
+                    assert_eq!(fast.payload.is_none(), i == 2);
+                }
             }
         }
     }

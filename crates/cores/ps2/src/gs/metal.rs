@@ -1,8 +1,10 @@
 //! Apple Silicon compute path for bilinear sprites and dependent triangles.
-use super::{Graphics, INDEXED_CLAMP, RGBA_OVER, Raster, Triangle};
+mod stream;
+use super::{Deferred, Graphics, INDEXED_CLAMP, RGBA_OVER, Raster, Triangle};
 use std::ffi::{c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+pub(super) use stream::{Plan, drain, queue, wait};
 
 unsafe extern "C" {
     fn revive_gs_create(source: *const c_char) -> *mut c_void;
@@ -16,6 +18,8 @@ unsafe extern "C" {
         tiles: *const u32,
         vertices: *const u32,
         batch: *const u32,
+        stream: bool,
+        geometry: *mut c_void,
     ) -> bool;
     fn revive_gs_collect(handle: *mut c_void) -> i32;
 }
@@ -29,7 +33,11 @@ struct Renderer {
 }
 impl Renderer {
     fn new() -> Option<Self> {
-        const SOURCE: &str = concat!(include_str!("sprite.metal"), "\0");
+        const SOURCE: &str = concat!(
+            include_str!("sprite.metal"),
+            include_str!("stream.metal"),
+            "\0"
+        );
         // SAFETY: static, NUL-terminated shader source. The handle is retained.
         NonNull::new(unsafe { revive_gs_create(SOURCE.as_ptr().cast()) }).map(|handle| Self {
             handle,
@@ -147,6 +155,8 @@ impl Renderer {
                 mesh.tiles.as_ptr().cast(),
                 mesh.vertices.as_ptr().cast(),
                 mesh.params.as_ptr(),
+                false,
+                std::ptr::null_mut(),
             )
         };
         if submitted {
@@ -221,16 +231,6 @@ pub(super) struct Batch {
     registers: Option<([i32; 4], u32, u64)>,
 }
 
-// The decoder may run ahead while the GPU owns the shared buffers. No
-// deferred command reads VRAM until the preceding result is published.
-#[derive(Clone)]
-struct Deferred {
-    draw: fn(&mut Graphics, Triangle, &Raster),
-    tri: Triangle,
-    raster: Raster,
-    scissor: [i32; 4],
-    zbuf: u64,
-}
 // An untextured clear needs only the latched color, frame and depth
 // state. Replay it before the next sprite resolves its source page.
 #[derive(Clone)]
@@ -467,14 +467,8 @@ impl Batch {
             saved.restore(gs);
         }
         if !self.deferred.is_empty() {
-            let saved = (gs.scissor, gs.state.depth.test, gs.state.depth.buffer);
-            for cmd in self.deferred {
-                gs.scissor = cmd.scissor;
-                gs.state.depth.test[cmd.raster.ctx] = cmd.raster.test;
-                gs.state.depth.buffer[cmd.raster.ctx] = cmd.zbuf;
-                (cmd.draw)(gs, cmd.tri, &cmd.raster);
-            }
-            (gs.scissor, gs.state.depth.test, gs.state.depth.buffer) = saved;
+            stream::execute(gs, &self.deferred);
+            stream::wait(gs);
         }
     }
 
@@ -645,7 +639,7 @@ struct Mesh {
 
 thread_local! {static GPU: Option<Renderer> = Renderer::new();}
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("REVIVE_PS2_METAL").as_deref() == Ok("1"))
 }

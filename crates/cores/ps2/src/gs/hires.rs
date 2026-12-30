@@ -1,33 +1,18 @@
 //! A 2x1 or 2x2 sample grid, with independent color and Z for each sample.
 //! Only the native GS handles guest readback and save states. Workers consume
-//! the same ordered GIF stream while the EE continues to run.
-use super::Graphics;
+//! prepared primitives and transfers. Only the native worker decodes GIF.
+use super::{Deferred, Graphics, Raster, Sprite, Triangle};
 use crate::RenderScale;
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, SyncSender},
 };
 
-#[derive(Clone, Copy)]
-pub(super) enum Command {
-    Gif(u128),
-    Vertex {
-        stq: [u32; 3],
-        rgba: [u8; 4],
-        xyz: u64,
-        kick: bool,
-    },
-    Write(u32, u64, usize),
-    ReadImage,
-    ResetFifo,
-    Present,
-}
-
-type Batch = Arc<Vec<Command>>;
+type Batch = Vec<u128>;
 const BATCH_SIZE: usize = 2048;
 // A large filtered primitive can keep the native worker busy while
-// the EE submits a burst of GIF packets. Allow up to 16 MiB of command
-// payload per queue. Workers share batches by Arc. Native readback and
+// the EE submits a burst of GIF packets. Allow up to 8 MiB of command
+// payload for the native worker. Native readback and
 // field boundaries still fence the native queue.
 const QUEUE_BATCHES: usize = 256;
 
@@ -37,76 +22,6 @@ enum Job {
     Start(Box<Graphics>),
     Draw(Batch),
     Sync(mpsc::Sender<(Box<Graphics>, Result<(), String>)>),
-}
-
-// Track only packet boundaries in the producer. Leave tag validation,
-// register latches and all errors to the GS workers. An in-flight packet
-// from a snapshot or synchronous transfer stays raw until the next fence.
-#[derive(Clone, Copy, Default)]
-struct Packets {
-    words: usize,
-    vertices: bool,
-}
-
-impl Packets {
-    fn append(&mut self, pending: &mut Vec<Command>, word: u128) {
-        if self.words == 0 {
-            let loops = word as usize & 0x7fff;
-            let n = (word >> 60) as usize & 15;
-            let registers = loops * if n == 0 { 16 } else { n };
-            let format = word >> 58 & 3;
-            self.words = match format {
-                0 => registers,
-                1 => registers.div_ceil(2),
-                _ => loops,
-            };
-            // PACKED ST, RGBAQ, XYZF2. Ignore unused register selectors.
-            self.vertices = format == 0 && n == 3 && (word >> 64) & 0xfff == 0x412;
-        } else {
-            self.words -= 1;
-            if self.vertices
-                && self.words.is_multiple_of(3)
-                && let [.., Command::Gif(st), Command::Gif(color)] = pending.as_slice()
-            {
-                // If the triple crosses a batch boundary, fewer than two
-                // words remain here and both batches use the raw path.
-                let (xyz, kick) = super::packed_xyz(word, 4);
-                let cmd = Command::Vertex {
-                    stq: super::packed_stq(*st),
-                    rgba: super::packed_rgba(*color),
-                    xyz,
-                    kick,
-                };
-                pending.truncate(pending.len() - 2);
-                pending.push(cmd);
-                return;
-            }
-        }
-        pending.push(Command::Gif(word));
-    }
-}
-
-impl Graphics {
-    fn draw_command(&mut self, cmd: Command) -> Result<(), String> {
-        match cmd {
-            Command::Gif(word) => self.push(word),
-            Command::Vertex {
-                stq,
-                rgba,
-                xyz,
-                kick,
-            } => {
-                self.stq = stq;
-                self.color = [rgba[0], rgba[1], rgba[2]];
-                self.state.alpha = rgba[3];
-                self.register(if kick { 4 } else { 12 }, xyz)?;
-                self.remaining -= 1;
-                Ok(())
-            }
-            _ => unreachable!("only GIF data is asynchronous"),
-        }?;
-        self.check_metal()
-    }
 }
 
 fn native_worker(input: Receiver<Job>) {
@@ -122,7 +37,7 @@ fn native_worker(input: Receiver<Job>) {
                     // Preserve the first error and return the actual GS even
                     // on failure. Later commands cannot retire past the fault.
                     if result.is_ok() {
-                        result = batch.iter().try_for_each(|&cmd| gs.draw_command(cmd));
+                        result = gs.consume_gif(&batch);
                     }
                 }
                 Job::Sync(reply) => {
@@ -147,13 +62,11 @@ const DISCONNECTED: &str = "Native GS worker disconnected";
 
 #[derive(Clone)]
 pub(crate) struct Feed {
-    senders: Vec<SyncSender<Batch>>,
-    pending: Vec<Command>,
+    pending: Batch,
     pub(crate) stale: bool,
     native: SyncSender<Job>,
     pub(super) batching: bool,
     busy: bool,
-    packets: Option<Packets>,
 }
 
 impl Feed {
@@ -163,43 +76,19 @@ impl Feed {
             .name("ps2-gs-native".into())
             .spawn(move || native_worker(input))?;
         Ok(Self {
-            senders: Vec::new(),
             pending: Vec::with_capacity(BATCH_SIZE),
             stale: false,
             native: native_tx,
             batching: false,
             busy: false,
-            packets: None,
         })
     }
 
-    fn flush(&mut self) -> Batch {
-        let batch = Arc::new(std::mem::replace(
-            &mut self.pending,
-            Vec::with_capacity(BATCH_SIZE),
-        ));
-        for sender in &self.senders {
-            let _ = sender.send(Arc::clone(&batch));
-        }
-        batch
-    }
-
     fn submit_gif(&mut self) -> Result<(), String> {
-        let batch = self.flush();
+        let batch = std::mem::replace(&mut self.pending, Vec::with_capacity(BATCH_SIZE));
         self.native
             .send(Job::Draw(batch))
             .map_err(|_| DISCONNECTED.into())
-    }
-
-    pub(super) fn record(&mut self, cmd: Command) {
-        // Synchronous commands already executed on the native GS.
-        if self.senders.is_empty() {
-            return;
-        }
-        self.pending.push(cmd);
-        if self.pending.len() == BATCH_SIZE || matches!(cmd, Command::Present) {
-            self.flush();
-        }
     }
 }
 
@@ -220,17 +109,12 @@ impl Graphics {
     pub(crate) fn push_gif_words(&mut self, words: &[u128]) -> Result<(), String> {
         // Native rendering consumes raw GIF words. Copy each contiguous
         // run into the current batch, preserving packet order across
-        // boundaries. The first word and 2x packet decoding use push().
-        if let Some(feed) = self
-            .feed
-            .as_mut()
-            .filter(|f| f.batching && f.busy && f.senders.is_empty())
-        {
+        // boundaries. The first word starts the worker via push().
+        if let Some(feed) = self.feed.as_mut().filter(|f| f.batching && f.busy) {
             let mut rest = words;
             while !rest.is_empty() {
                 let n = rest.len().min(BATCH_SIZE - feed.pending.len());
-                feed.pending
-                    .extend(rest[..n].iter().copied().map(Command::Gif));
+                feed.pending.extend_from_slice(&rest[..n]);
                 rest = &rest[n..];
                 if feed.pending.len() == BATCH_SIZE {
                     feed.submit_gif()?;
@@ -247,14 +131,9 @@ impl Graphics {
     pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
         let feed = self.feed.as_mut().unwrap();
         if !feed.busy {
-            // Flush earlier synchronous commands to the sample workers only.
-            if !feed.pending.is_empty() {
-                feed.flush();
-            }
             // Only these registers are observed by the EE between fences.
             // GIF commands cannot change them. MMIO stays synchronous.
             feed.busy = true;
-            feed.packets = (self.remaining == 0 && !feed.senders.is_empty()).then(Packets::default);
             let mut shell = Self::empty();
             shell.busdir = self.busdir;
             shell.frames = self.frames;
@@ -265,11 +144,7 @@ impl Graphics {
             feed.native.send(Job::Start(gs)).map_err(|_| DISCONNECTED)?;
         }
         let feed = self.feed.as_mut().unwrap();
-        if let Some(packets) = &mut feed.packets {
-            packets.append(&mut feed.pending, word);
-        } else {
-            feed.pending.push(Command::Gif(word));
-        }
+        feed.pending.push(word);
         if feed.pending.len() == BATCH_SIZE {
             feed.submit_gif()?;
         }
@@ -306,25 +181,299 @@ impl Graphics {
     }
 }
 
+// Keep large drawing records out of the transfer stream. A batch is immutable
+// after publication, including its Metal tile lists. Color and Z remain private
+// to a plane so that reads from earlier render targets stay sample accurate.
+#[derive(Clone)]
+pub(super) enum Op {
+    Write(u32, u64, usize),
+    Transfer {
+        upload: u64,
+        pos: u64,
+        extent: u64,
+        direction: u64,
+    },
+    Image(u128),
+    Upload {
+        at: usize,
+        bytes: Vec<u8>,
+    },
+    ReadImage,
+    Grow(usize),
+    Scan,
+    Sprite(Box<Sprite>),
+    Present,
+}
+
+enum Work {
+    Ops(Vec<Op>),
+    Triangles {
+        draws: Vec<Deferred>,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        plan: std::sync::OnceLock<super::metal::Plan>,
+    },
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Samples {
+    senders: Vec<SyncSender<Arc<Work>>>,
+    ops: Vec<Op>,
+    pub(super) draws: Vec<Deferred>,
+}
+
+impl Samples {
+    fn publish(&self, work: Arc<Work>) {
+        for sender in &self.senders {
+            let _ = sender.send(work.clone());
+        }
+    }
+
+    fn flush_ops(&mut self) {
+        if !self.ops.is_empty() {
+            let ops = std::mem::take(&mut self.ops);
+            self.publish(Arc::new(Work::Ops(ops)));
+        }
+    }
+}
+
+impl Graphics {
+    pub(super) fn share_triangle<const MODE: u8>(&mut self, tri: Triangle, raster: &Raster) {
+        let [x0, x1, y0, y1] = self.triangle_bounds(tri);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let s = self.samples.as_mut().unwrap();
+        s.draws.push(Deferred {
+            draw: Graphics::rasterize_clipped::<MODE>,
+            tri,
+            raster: *raster,
+            scissor: [x0, x1, y0, y1],
+            zbuf: self.state.depth.buffer[raster.ctx],
+        });
+        if s.draws.len() == 2048 {
+            self.flush_draws();
+        }
+    }
+
+    // Process contiguous IMAGE payloads in one copy, including a final
+    // partially used qword. Do not consume the following GIF tag. Strided
+    // indexed transfers and high-bit formats still use the per-word path.
+    fn consume_gif(&mut self, mut words: &[u128]) -> Result<(), String> {
+        while let Some((&word, rest)) = words.split_first() {
+            #[cfg(target_endian = "little")]
+            if self.remaining != 0
+                && self.state.format == 2
+                && self.samples.is_some()
+                && self.linear_upload()
+            {
+                self.flush_metal();
+                self.check_metal()?;
+                let count = words.len().min(self.remaining as usize);
+                let n = (self.state.end - self.state.cursor).min(count * 16);
+                // SAFETY: u128 has no padding, and on little-endian hosts
+                // the native byte layout is identical to GIF wire order.
+                let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
+                if n != 0 {
+                    self.record_upload(bytes);
+                    let at = self.state.cursor;
+                    self.state.vram[at..at + n].copy_from_slice(bytes);
+                    self.state.cursor += n;
+                }
+                self.remaining -= count as u16;
+                words = &words[count..];
+                continue;
+            }
+            self.push(word)?;
+            self.check_metal()?;
+            words = rest;
+        }
+        Ok(())
+    }
+
+    fn linear_upload(&self) -> bool {
+        let st = &self.state;
+        match st.upload >> 56 & 63 {
+            0 | 2 | 10 | 0x14 => true,
+            0x13 => (st.upload >> 48 & 63) * 64 <= (st.extent & 4095),
+            _ => false,
+        }
+    }
+
+    // Linear transfers dominate texture uploads. Resolve the destination once
+    // and publish contiguous bytes instead of replaying a GIF word per 16 bytes.
+    pub(super) fn record_image(&mut self, word: u128) {
+        let st = &self.state;
+        if !self.linear_upload() {
+            return self.record(Op::Image(word));
+        }
+        let n = (st.end - st.cursor).min(16);
+        if n == 0 {
+            return;
+        }
+        self.record_upload(&word.to_le_bytes()[..n]);
+    }
+
+    fn record_upload(&mut self, payload: &[u8]) {
+        let st = &self.state;
+        let at = st.cursor;
+        let samples = self.samples.as_mut().unwrap();
+        if samples.draws.is_empty()
+            && let Some(Op::Upload { at: start, bytes }) = samples.ops.last_mut()
+            && *start + bytes.len() == at
+            && bytes.len() + payload.len() <= 65536
+        {
+            bytes.extend_from_slice(payload);
+            return;
+        }
+        let mut bytes = Vec::with_capacity((st.end - at).min(4096).max(payload.len()));
+        bytes.extend_from_slice(payload);
+        self.record(Op::Upload { at, bytes });
+    }
+
+    #[inline]
+    pub(super) fn record(&mut self, op: Op) {
+        let Some(s) = self.samples.as_ref() else {
+            return;
+        };
+        if !s.draws.is_empty() {
+            self.flush_draws();
+        }
+        let s = self.samples.as_mut().unwrap();
+        // Let expensive blits run in parallel with the native draw. Batch
+        // small sprites to avoid waking every worker for individual glyphs.
+        let immediate = match &op {
+            Op::Present => true,
+            Op::Sprite(sp) => {
+                let [x0, y0, x1, y1] = sp.bounds;
+                (x1 - x0) * (y1 - y0) >= 4096
+            }
+            _ => false,
+        };
+        if matches!(s.ops.last(), Some(Op::Upload { .. })) {
+            s.flush_ops();
+        }
+        s.ops.push(op);
+        if immediate || s.ops.len() >= 2048 {
+            s.flush_ops();
+        }
+    }
+
+    pub(super) fn flush_draws(&mut self) {
+        let s = self.samples.as_mut().unwrap();
+        s.flush_ops();
+        let draws = std::mem::take(&mut s.draws);
+        let work = Arc::new(Work::Triangles {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            plan: std::sync::OnceLock::new(),
+            draws,
+        });
+        // Keep the native plane on the CPU while display workers build
+        // and submit the shared Metal plan. EE readback never waits for a
+        // display GPU fence. The native draw also handles non-Metal hosts.
+        s.publish(work.clone());
+        let Work::Triangles { draws, .. } = &*work else {
+            unreachable!()
+        };
+        self.draw_cpu_list(draws);
+    }
+
+    fn draw_list(&mut self, work: &Work) {
+        let Work::Triangles {
+            draws,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            plan,
+        } = work
+        else {
+            unreachable!()
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            if let Some(batch) = self.metal_batch.take() {
+                batch.finish(self);
+            }
+            plan.get_or_init(|| super::metal::Plan::new(self, draws))
+                .execute(self, draws);
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        self.draw_cpu_list(draws);
+    }
+
+    pub(super) fn draw_cpu_list(&mut self, list: &[Deferred]) {
+        let saved = (self.scissor, self.state.depth.test, self.state.depth.buffer);
+        for d in list {
+            self.scissor = d.scissor;
+            self.state.depth.test[d.raster.ctx] = d.raster.test;
+            self.state.depth.buffer[d.raster.ctx] = d.zbuf;
+            (d.draw)(self, d.tri, &d.raster);
+        }
+        (self.scissor, self.state.depth.test, self.state.depth.buffer) = saved;
+    }
+}
+
 fn render(
     mut gs: Graphics,
-    input: Receiver<Batch>,
+    input: Receiver<Arc<Work>>,
     output: SyncSender<Vec<u8>>,
 ) -> Result<(), String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         gs.metal_worker = true;
+        unsafe extern "C" {
+            fn revive_gs_sample_qos();
+        }
+        // SAFETY: affects only this presentation worker, never the caller.
+        if !super::metal::enabled() {
+            unsafe { revive_gs_sample_qos() };
+        }
     }
     for batch in input {
-        for &cmd in batch.iter() {
-            match cmd {
-                Command::Gif(_) | Command::Vertex { .. } => gs.draw_command(cmd)?,
-                Command::Write(p, data, size) => gs.write(p, data, size)?,
-                Command::ReadImage => {
+        let Work::Ops(ops) = &*batch else {
+            gs.draw_list(&batch);
+            gs.check_metal()?;
+            continue;
+        };
+        for op in ops {
+            match *op {
+                Op::Write(p, data, size) => gs.write(p, data, size)?,
+                Op::Transfer {
+                    upload,
+                    pos,
+                    extent,
+                    direction,
+                } => {
+                    gs.flush_metal();
+                    gs.state.upload = upload;
+                    gs.trxpos = pos;
+                    gs.state.extent = extent;
+                    gs.register(0x53, direction)?;
+                }
+                Op::Upload { at, ref bytes } => {
+                    gs.flush_metal();
+                    let end = at + bytes.len();
+                    gs.state.vram[at..end].copy_from_slice(bytes);
+                    gs.state.cursor = end;
+                }
+                Op::Image(word) => {
+                    gs.state.format = 2;
+                    gs.remaining = 1;
+                    gs.push(word)?;
+                }
+                Op::ReadImage => {
                     gs.read_image()?;
                 }
-                Command::ResetFifo => gs.reset_fifo()?,
-                Command::Present => {
+                Op::Scan => gs.scan = true,
+                Op::Grow(end) => {
+                    gs.flush_metal();
+                    gs.state.vram.resize(end, 0);
+                }
+                Op::Sprite(ref sprite) => {
+                    gs.flush_metal();
+                    let ctx = sprite.raster.ctx;
+                    gs.state.depth.test[ctx] = sprite.raster.test;
+                    gs.state.depth.buffer[ctx] = sprite.zbuf;
+                    gs.draw_sprite(**sprite);
+                }
+                Op::Present => {
                     gs.present();
                     gs.check_metal()?;
                     if output.send(gs.pixels.to_vec()).is_err() {
@@ -334,7 +483,8 @@ fn render(
             }
         }
     }
-    Ok(())
+    gs.flush_metal();
+    gs.check_metal()
 }
 
 fn interleave_row(dst: &mut [u8], a: &[u8], b: &[u8]) {
@@ -377,7 +527,8 @@ pub(crate) struct Display2x {
 impl Display2x {
     pub(crate) fn start(native: &mut Graphics, scale: RenderScale) -> std::io::Result<Self> {
         let mut outputs = Vec::new();
-        let mut feed = Feed::start()?;
+        let feed = Feed::start()?;
+        let mut samples = Samples::default();
         // Offsets in GS 12.4 fixed point, relative to the native sample.
         let offsets: &[_] = match scale {
             RenderScale::Horizontal2x => &[(-4, 0), (4, 0)],
@@ -387,7 +538,7 @@ impl Display2x {
         for &offset in offsets {
             let mut gs = native.clone();
             gs.sample_offset = offset;
-            let (send, input) = mpsc::sync_channel(QUEUE_BATCHES);
+            let (send, input) = mpsc::sync_channel(128);
             let (output, recv) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name("ps2-gs".into())
@@ -396,9 +547,10 @@ impl Display2x {
                         eprintln!("PS2 2x rendering stopped: {e}");
                     }
                 })?;
-            feed.senders.push(send);
+            samples.senders.push(send);
             outputs.push(recv);
         }
+        native.samples = Some(Box::new(samples));
         native.feed = Some(feed);
         Ok(Self {
             scale,
@@ -415,7 +567,7 @@ impl Display2x {
     pub(crate) fn field(&mut self, native: &mut Graphics, drawn: bool) -> Option<()> {
         self.collect(native)?;
         if drawn {
-            native.record(Command::Present);
+            native.record(Op::Present);
             self.pending = true;
         }
         Some(())
@@ -479,51 +631,117 @@ mod tests {
     }
 
     #[test]
-    fn shared_vertices_match_raw_gif_at_every_batch_split() {
+    fn split_gif_packets_keep_native_and_sample_planes_in_order() {
         let tag = (0xf412u128 << 64) | (3 << 60) | (3 << 47) | (1 << 46) | 4;
-        let mut words = vec![
-            // An odd REGLIST consumes two words. Ignore its unused half.
-            (0xfffu128 << 64) | (3 << 60) | (1 << 58) | 1,
-            tag,
-            tag,
-            tag,
-        ];
+        let mut words = vec![tag];
         for (x, y, adc) in [(0, 0, 0), (160, 0, 0), (0, 160, 0), (80, 80, 1)] {
             words.extend([
-                0x1234_5678_9abc_def0_7654_3210,
+                1u128 << 90,
                 (128 << 96) | (170 << 64) | (12 << 32) | 233,
                 x | (y << 32) | (0xabc123 << 68) | (0x92 << 100) | (adc << 111),
             ]);
         }
-        let mut raw = Graphics::new();
-        for &word in &words {
-            raw.push(word).unwrap();
+        // Follow the strip with a sprite and a linear transfer spanning two qwords.
+        words.extend([
+            (14 << 64) | (1 << 60) | 7,
+            6,
+            (1 << 64) | 0x80402010,
+            (5 << 64) | (16 << 16) | 16,
+            (5 << 64) | (32 << 16) | 32,
+            (0x50 << 64) | (1 << 32),
+            (0x52 << 64) | (1 << 32) | 7,
+            (0x53 << 64),
+            (2 << 58) | 2,
+            0x12345678,
+            0x99887766,
+        ]);
+        let mut native = Graphics::new();
+        let mut display = Display2x::start(&mut native, RenderScale::Double).unwrap();
+        let mut reference = Graphics::new();
+        for word in &words {
+            native.begin_slice();
+            native.push(*word).unwrap();
+            native.end_batch().unwrap();
+            reference.push(*word).unwrap();
         }
-        for split in 0..=words.len() {
-            let mut gs = Graphics::new();
-            let mut packets = Packets::default();
-            let mut vertices = 0;
-            for chunk in [&words[..split], &words[split..]] {
-                let mut batch = Vec::new();
-                for &word in chunk {
-                    packets.append(&mut batch, word);
-                }
-                for cmd in batch {
-                    vertices += usize::from(matches!(cmd, Command::Vertex { .. }));
-                    gs.draw_command(cmd).unwrap();
-                }
+        assert_eq!(reference.pixels, native.pixels);
+        assert_eq!(reference.state.vram, native.state.vram);
+        assert!(native.strip.is_empty());
+        assert_ne!(&native.pixels[..3], &[0; 3]);
+        display.field(&mut native, true).unwrap();
+        display.collect(&mut native).unwrap();
+        for (i, offset) in [(-4, -4), (4, -4), (-4, 4), (4, 4)].into_iter().enumerate() {
+            let mut plane = Graphics::new();
+            plane.sample_offset = offset;
+            for word in &words {
+                plane.push(*word).unwrap();
             }
-            assert!(vertices >= 3);
-            gs.finish().unwrap();
-            assert_eq!(gs.state.index, 0);
-            assert_eq!(gs.pixels, raw.pixels);
-            assert_eq!(gs.stq, raw.stq);
-            assert_eq!(gs.color, raw.color);
-            assert_eq!(gs.state.alpha, raw.state.alpha);
-            assert_eq!(gs.strip[0].z, raw.strip[0].z);
-            assert_eq!(gs.strip[0].z, 0xabc123);
-            assert_eq!(gs.strip[0].fog, 0x92);
-            assert_eq!(gs.state.fog, raw.state.fog);
+            for (j, expected) in plane.pixels.chunks_exact(3).enumerate() {
+                let x = 2 * (j % plane.width) + i % 2;
+                let y = 2 * (j / plane.width) + i / 2;
+                let at = 3 * (y * display.width + x);
+                assert_eq!(&display.rgb[at..at + 3], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_image_batches_skip_padding_and_resume_at_next_tag() {
+        let mut gs = Graphics::new();
+        gs.samples = Some(Box::default());
+        let ad = (14u128 << 64) | (1 << 60);
+        gs.consume_gif(&[
+            ad | 3,
+            (0x50 << 64) | (0x13 << 56) | (1 << 48),
+            (0x52 << 64) | (1 << 32) | 67,
+            0x53 << 64,
+            (2 << 58) | 6,
+        ])
+        .unwrap();
+        gs.consume_gif(&[1, 2, 3]).unwrap();
+        gs.consume_gif(&[4, 0x00cc_bbaa, u128::MAX, ad | 1, 0x61 << 64])
+            .unwrap();
+        assert_eq!(gs.remaining, 0);
+        assert_eq!(gs.csr & 2, 2);
+        assert_eq!(&gs.state.vram[64..67], &[0xaa, 0xbb, 0xcc]);
+        let Some(Op::Upload { at, bytes }) = gs.samples.as_ref().unwrap().ops.last() else {
+            panic!("expected contiguous indexed upload");
+        };
+        assert_eq!(*at, 0);
+        assert_eq!(&bytes[..], &gs.state.vram[..67]);
+    }
+
+    #[test]
+    fn shared_upload_is_visible_before_a_sprite_and_after_a_reset() {
+        let mut gs = Graphics::new();
+        let mut display = Display2x::start(&mut gs, RenderScale::Horizontal2x).unwrap();
+        for red in [49u128, 123] {
+            gs.write(0x12001000, 512, 8).unwrap();
+            gs.begin_slice();
+            let ad = (14u128 << 64) | (1 << 60);
+            gs.push_gif_words(&[
+                ad | 3,
+                (0x50 << 64) | (1 << 32),
+                (0x52 << 64) | (1 << 32) | 7,
+                0x53 << 64,
+                (2 << 58) | 2,
+                0,
+                red | 0x80000000,
+                ad | 7,
+                0x116,
+                (6 << 64) | (1 << 14) | (3 << 26) | (1 << 34) | 1,
+                (1 << 64) | 0x80808080,
+                (3 << 64) | 64,
+                5 << 64,
+                (3 << 64) | 80 | (16 << 16),
+                (5 << 64) | (16 << 16) | 16,
+            ])
+            .unwrap();
+            gs.end_batch().unwrap();
+            assert_eq!(gs.pixels[0], red as u8);
+            display.field(&mut gs, true).unwrap();
+            display.collect(&mut gs).unwrap();
+            assert_eq!(&display.rgb[..6], &[red as u8, 0, 0, red as u8, 0, 0]);
         }
     }
 

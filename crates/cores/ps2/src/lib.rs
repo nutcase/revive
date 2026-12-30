@@ -10,6 +10,8 @@ mod idle;
 mod io;
 mod iop;
 mod ipu;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod jit;
 mod memory;
 mod mpeg;
 mod sif;
@@ -49,6 +51,9 @@ pub enum SliceResult {
 pub struct Machine {
     mem: memory::Memory,
     regs: [u128; 32],
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    jit: jit::Engine,
     hi1: u64,
     lo1: u64,
     sa: u32,
@@ -160,6 +165,8 @@ impl Machine {
         Self {
             mem: memory::Memory::new(ram, rom),
             regs: [0; 32],
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            jit: jit::Engine::default(),
             hi1: 0,
             lo1: 0,
             sa: 0,
@@ -242,6 +249,7 @@ impl Machine {
             return Ok(());
         }
         self.gs.feed = None;
+        self.gs.samples = None;
         self.display_2x = if scale != RenderScale::Native {
             gs::Display2x::start(&mut self.gs, scale)
                 .map_err(|e| eprintln!("PS2 2x unavailable: {e}"))

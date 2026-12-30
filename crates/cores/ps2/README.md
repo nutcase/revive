@@ -212,12 +212,22 @@ An IOP write that arms a SIF transfer ends the batch before the next IOP
 tick.
 
 The EE translation cache separates fetches, data reads and writes,
-tracks ASID and is discarded on TLB writes and state loads. During a
-batch the interpreter also reuses one aligned 16-byte instruction line
-from EE main RAM. Stores invalidate the line, including partial writes
-through aliases. DMA, interrupts and COP0 operations end the batch.
-The line is temporary interpreter state and adds no guest cache timing
-or save-state data.
+tracks ASID and is discarded on TLB writes and state loads. Sequential
+RAM blocks reuse the page translation and fetch each instruction after
+the preceding stores, including stores through aliases.
+
+On Apple Silicon macOS, set `REVIVE_PS2_JIT=1` before launch to try the
+experimental ARM64 EE recompiler. It translates hot integer blocks and
+selected branches with their delay slots. It supports scalar GPR loads and
+stores and 128-bit LQ/SQ transfers to EE main RAM. Each call checks live
+instruction bytes, address translations, alignment and write permissions.
+Constant-stride loops stop at page boundaries. Writes overlapping the
+executing block and accesses using a modified base fall back to the
+interpreter. Device events, graphics DMA, unsupported operations
+and unavailable executable memory use the interpreter. The code cache is
+host-only and is never included in save states. Leave the variable unset
+for the default interpreter. Short blocks can cost more to look up and
+validate than to interpret.
 
 On little-endian AArch64 builds with NEON, VU0 and VU1 share four-lane
 implementations of add, subtract, multiply, multiply-add/subtract, MAX
@@ -232,22 +242,37 @@ uses an exact integer reciprocal where the area permits it. Eligible sprites
 use row copies or row blending. Overlapping rows preserve pixel order.
 
 On Apple Silicon macOS, `REVIVE_PS2_METAL=1` enables experimental Metal
-compute for large 1:1 bilinear 24/32-bit sprites with fractional U and
-up to 64 dependent RGBA triangles. Sprites covering at most 65,536 pixels
-stay on the CPU when fewer than 16 triangles sample them, avoiding a GPU
-round trip for short batches. Metal also handles batches of 10–64 tiled
-PSMT8 triangles with region clamp, bilinear filtering, source alpha blending
-and writable ALWAYS depth. Indexed textures use full 128-pixel pages and
-a 256-entry CLUT. Palette lookup precedes filtering and Gouraud modulation.
+compute for triangles and large filtered sprites. At native resolution the
+decoder queues up to 4,096 triangles. Enhanced modes group up to 2,048
+visible triangles per batch. The compute kernel processes
+ordered lists for 8×8 tiles. A single dispatch can mix textures, scissor
+rectangles, alpha and depth tests, color masks, fog, opaque draws, source
+alpha blending, addition and subtraction. It supports fixed UV and ST/Q,
+nearest and bilinear sampling, clamp and repeat, 24/32-bit color and
+4/8-bit indexed textures. Palette lookup precedes filtering.
+
+Changes to the render target or depth base, texture feedback, VRAM transfers
+and readback split the work. Small or sparse batches, unsafe address ranges
+and coordinates outside the shader's precision bounds use the CPU. A full
+queue can run on the GPU while the worker decodes the next commands.
+Large 1:1 bilinear sprites with fractional U can still run together with
+up to 64 dependent RGBA triangles on a separate specialized path.
 
 On first use each GS instance moves VRAM, depth and RGB into shared Metal
 buffers. CPU fallback draws use the same storage after a fence. The GPU reads
 textures and palettes in place and writes directly to the buffers. Only
-parameters, vertices and tile masks are uploaded per dispatch. Save states
-contain the original byte arrays. A larger display can reallocate RGB.
+parameters, vertices and tile lists are uploaded. Enhanced sample planes
+share one immutable Metal buffer for the vertices and tile lists of a pass.
+Each plane supplies its own sample offset and checks its depth allocation
+before dispatch. Each sample worker can enqueue up to eight consecutive
+passes on its Metal queue. It fences the queue before CPU access and checks
+the completion status of every pass. For larger triangles the shared tile
+list omits tiles entirely outside any triangle edge, accounting for all
+sample offsets. Save states contain the original byte arrays. A larger
+display can reallocate RGB.
 
-Each GS worker can submit one command buffer and continue decoding while
-it runs. The worker can queue a contiguous PSMCT32 upload (up to 64 KiB),
+At native resolution the GS can submit one command buffer and continue
+decoding while it runs. The worker can queue a contiguous PSMCT32 upload (up to 64 KiB),
 one untextured clear and up to 8192 triangles in that order. It publishes
 the GPU result before replaying queued work, readback, presentation, changes
 that require synchronization or returning ownership to the EE. Unsupported
@@ -259,9 +284,14 @@ of collection, initial surface copies, command bytes and cumulative wait time
 per worker on exit.
 
 The GUI defaults to native (1×) resolution. Set `REVIVE_PS2_SCALE=2` for 2×.
-Both modes run a native GS worker. At 2×, four additional
-workers share its ordered GIF batches. Once a complete 2× image is available,
-`run_slice` can yield for input while rendering continues. `rgb()` and
+The native GS worker alone decodes GIF, assembles primitives, clips triangles
+and latches sprite state. At 2× it sends prepared draws and ordered transfers
+to four sample workers (two for horizontal 2×). They share the draw list,
+contiguous texture uploads and Metal tile preparation. Each sample keeps
+its own color, VRAM and depth for subsequent texture reads. The CPU draws
+the native plane concurrently for guest readback and save states.
+Once a complete 2× image is available, `run_slice` can yield for input
+while rendering continues. `rgb()` and
 `dimensions()` then refer to that completed image. At 1×, after a GS reset
 or resize, and before the first 2× image, the EE waits for native drawing
 before returning so callers can read the native image.
