@@ -162,6 +162,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 13 saves both VIF DMA return stacks, row and column registers,
+  and partial register uploads. Older snapshots start with these cleared.
   Version 12 saves the IOP ticks until the next CD/DVD sector. Older snapshots
   resume a pending transfer with the first sector ready.
   Version 11 saves the current card directory. Older snapshots start at the root.
@@ -377,8 +379,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   supports one pad on port 0 with FIFO and DMA transfers. Direct polls
   support configuration, both sticks, L3/R3 and binary pressure values.
   The firmware's built-in pad RPC service remains digital.
-- VIF0 and VIF1 handle MPG and unmasked V2-16 and V4-32/16/8 UNPACK
-  with sign extension and destination skipping. VIF1 MSCAL, MSCALF and
+- VIF0, VIF1 and GIF support two levels of CALL/RET in DMA source chains.
+  VIF0 and VIF1 handle MPG, STROW, STCOL, masked V3-32 and unmasked
+  V2-16 and V4-32/16/8 UNPACK with destination skipping. VIF1 MSCAL, MSCALF and
   MSCNT run microcode synchronously. The interpreter handles a subset
   of vector pairs, MTIR and MFIR register transfers, integer branches,
   delay slots, double buffering and XGKICK. It has an instruction limit

@@ -799,7 +799,9 @@ impl Raster {
         let blend = self.blend;
         // With D=zero an alpha of zero writes black instead of preserving Cd.
         if alpha == 0 && blend != SCALED_DIFFERENCE {
-            return None;
+            // A flat sprite can clear framebuffer alpha while blending
+            // leaves RGB intact. A later texture read sees the stored alpha.
+            return (self.prim & 0x17 == 6).then_some(0);
         }
         if self.prim & FGE == 0
             && color[..3] == [128; 3]
@@ -3556,6 +3558,22 @@ mod tests {
             assert_eq!(gs.state.vram, reference.state.vram);
             assert_eq!(gs.pixels, reference.pixels);
             assert_eq!(gs.state.depth.data, reference.state.depth.data);
+        }
+    }
+
+    #[test]
+    fn transparent_flat_sprite_clears_only_unmasked_alpha() {
+        let mut gs = Graphics::new();
+        gs.state.prim = 0x46; // sprite, alpha blending enabled
+        gs.state.blend[0] = 0x44;
+        gs.state.alpha = 0;
+        gs.state.depth.test[0] = 0x30003; // alpha and depth always pass
+        gs.state.vram = [17, 33, 55, 128].repeat(64).into();
+        for (mask, alpha) in [(0xff00_0000u64, 128), (0, 0)] {
+            gs.frame[0] = (mask << 32) | (1 << 16);
+            gs.rectangle(0, 0, 16, 16, 0);
+            assert_eq!(&gs.state.vram[..4], &[17, 33, 55, alpha]);
+            assert_eq!(gs.state.vram[7], 128);
         }
     }
 

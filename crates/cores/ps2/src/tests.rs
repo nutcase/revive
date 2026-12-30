@@ -341,6 +341,110 @@ fn sif_chain_waits_for_receiver_and_delivers_reply() {
 }
 
 #[test]
+fn gif_chain_accepts_tte_without_feeding_tag_words_to_path3() {
+    let mut m = rom(&[]);
+    // Upper tag data must not become a GIF packet ahead of FINISH.
+    let chain = [
+        (u128::MAX << 64) | 0x7000_0002,
+        (14 << 64) | (1 << 60) | 0x8001,
+        0x61 << 64,
+    ];
+    m.mem
+        .write(0, chain.map(u128::to_le_bytes).as_flattened())
+        .unwrap();
+    m.io.write(0x1000_e000, 1).unwrap();
+    m.io.write(0x1000_a000, 0x145).unwrap();
+    for count in [2, 1, 0] {
+        m.tick_devices().unwrap();
+        assert_eq!(m.io.read(0x1000_a020).unwrap(), count);
+        assert_eq!(m.io.read(0x1000_e010).unwrap() & 4 != 0, count == 0);
+    }
+    assert_eq!(m.io.read(0x1000_a000).unwrap(), 0x7000_0045);
+    assert_ne!(m.gs.read(0x1200_1000, 4).unwrap() & 2, 0);
+    assert!(m.io.write(0x1000_a000, 0x109).is_err());
+}
+
+#[test]
+fn vif_chains_restore_nested_calls_and_skip_inline_payload_on_return() {
+    let mut m = rom(&[]);
+    m.io.write(0x1000_e000, 1).unwrap();
+    for (at, tag) in [
+        (0, (0x80u128 << 32) | 0x5000_0001), // CALL, then inline NOPs
+        (0x20, (0x0700_1234 << 64) | 0x7000_0000), // END with MARK
+        (0x80, (0x100 << 32) | 0x5000_0000),
+        (0x90, 0x6000_0000), // RET
+        (0x100, 0x6000_0000),
+    ] {
+        m.mem.write(at, &tag.to_le_bytes()).unwrap();
+    }
+    for base in [0x1000_8000, 0x1000_9000] {
+        m.io.write(base, 0x145).unwrap();
+    }
+    for _ in 0..3 {
+        m.tick_devices().unwrap();
+    }
+    let saved = m.save_state().unwrap();
+    for base in [0x1000_8000, 0x1000_9000] {
+        m.io.write(base + 0x40, 0).unwrap();
+        m.io.write(base + 0x50, 0).unwrap();
+    }
+    m.load_state(&saved).unwrap();
+    for base in [0x1000_8000, 0x1000_9000] {
+        assert_eq!(m.io.read(base + 0x40).unwrap(), 0x20);
+        assert_eq!(m.io.read(base + 0x50).unwrap(), 0x90);
+    }
+    for (next, depth) in [(0x90, 1), (0x20, 0), (0x30, 0)] {
+        m.tick_devices().unwrap();
+        for base in [0x1000_8000, 0x1000_9000] {
+            assert_eq!(m.io.read(base + 0x30).unwrap(), next);
+            assert_eq!(m.io.read(base).unwrap() >> 4 & 3, depth);
+        }
+    }
+    assert_eq!(m.io.read(0x1000_3830).unwrap(), 0x1234);
+    assert_eq!(m.io.read(0x1000_3c30).unwrap(), 0x1234);
+}
+
+#[test]
+fn vif_masked_xyz_preserves_lanes_and_resumes_partial_row() {
+    let mut m = rom(&[]);
+    let feed = |m: &mut Machine, words: [u32; 4]| {
+        let q = u128::from_le_bytes(
+            words
+                .map(u32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        );
+        m.io.vif_fifo(0x1000_5000, q).unwrap();
+    };
+    feed(&mut m, [0x0100_0203, 0x3000_0000, 1, 2]);
+    let saved = m.save_state().unwrap();
+    m.load_state(&saved).unwrap();
+    feed(&mut m, [3, 0x3f80_0000, 0x3100_0000, 8]);
+    feed(&mut m, [9, 10, 11, 0x2000_0000]);
+    assert_eq!(m.io.read(0x1000_3d30).unwrap(), 0x3f80_0000);
+    assert_eq!(m.io.read(0x1000_3d50).unwrap(), 9);
+    m.io.setup[1].data = vec![0xff; 16384];
+    // First W comes from ROW. Second Y uses COL, Z remains protected.
+    feed(&mut m, [0x0000_7840, 0x7803_03ff, 10, 20]);
+    feed(&mut m, [30, 40, 50, 60]);
+    feed(&mut m, [70, 80, 90, 0x0700_4321]);
+    let data = &m.io.setup[1].data;
+    for (index, expected) in [
+        (1023, [10u32, 20, 30, 0x3f80_0000]),
+        (0, [40, 9, u32::MAX, 0x3f80_0000]),
+        (1, [u32::MAX; 4]),
+        (2, [70, 80, 90, 0x3f80_0000]),
+    ] {
+        assert_eq!(
+            &data[index * 16..index * 16 + 16],
+            expected.map(u32::to_le_bytes).as_flattened()
+        );
+    }
+    assert_eq!(m.io.read(0x1000_3c30).unwrap(), 0x4321);
+}
+
+#[test]
 fn gif_chain_ref_and_end_issue_finish_before_dma_completion() {
     let mut m = rom(&[]);
     // REF points at the packet header. END contains FINISH and NOP inline.
@@ -439,13 +543,23 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
     // No IOP in this fixture, so the v9 DSP suffix is None.
-    let v11 = raw.strip_suffix(&[0][..]).unwrap();
+    let vif = bincode::Options::serialize(
+        bincode::options(),
+        &(
+            [m.io.vif0.stack, m.io.vif1.stack],
+            m.io.setup.each_ref().map(|s| &s.registers),
+        ),
+    )
+    .unwrap();
+    let v12 = raw.strip_suffix(vif.as_slice()).unwrap();
+    let v11 = v12.strip_suffix(&[0][..]).unwrap();
     let v10 = v11.strip_suffix(&[0][..]).unwrap();
     let v9 = v10.strip_suffix(&[0, 0][..]).unwrap();
     let v8 = v9.strip_suffix(&[0][..]).unwrap();
     let v7 = v8.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
     let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
     for (version, body, expected) in [
+        (b"RVPS2STC", v12, filters),
         (b"RVPS2STB", v11, filters),
         (b"RVPS2STA", v10, filters),
         (b"RVPS2ST9", v9, filters),
@@ -461,7 +575,7 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         assert_eq!(m.gs.state.filter, expected);
         if matches!(
             version,
-            b"RVPS2ST8" | b"RVPS2ST9" | b"RVPS2STA" | b"RVPS2STB"
+            b"RVPS2ST8" | b"RVPS2ST9" | b"RVPS2STA" | b"RVPS2STB" | b"RVPS2STC"
         ) {
             assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
             assert_eq!(m.gs.state.fog, 77);
