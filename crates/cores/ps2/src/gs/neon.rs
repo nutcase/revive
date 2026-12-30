@@ -423,7 +423,8 @@ impl Graphics {
                         pass,
                         raster.alpha_threshold::<MODE>(),
                     );
-                    if self.state.depth.buffer[raster.ctx] >> 32 == 0 {
+                    if !super::Depth::write_masked(raster.test, self.state.depth.buffer[raster.ctx])
+                    {
                         // SAFETY: The same 16-byte Z slice was loaded above.
                         unsafe {
                             vst1q_u8(

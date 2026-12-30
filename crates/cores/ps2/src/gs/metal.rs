@@ -625,6 +625,7 @@ impl Batch {
                 stride as u32,
                 (y * gs.width + x) as u32,
                 gs.width as u32,
+                super::Depth::write_masked(r.test, gs.state.depth.buffer[r.ctx]) as u32,
             ],
         })
     }
@@ -634,7 +635,7 @@ impl Batch {
 struct Mesh {
     vertices: Vec<[u32; 22]>,
     tiles: Vec<[u32; 2]>,
-    params: [u32; 22],
+    params: [u32; 23],
 }
 
 thread_local! {static GPU: Option<Renderer> = Renderer::new();}

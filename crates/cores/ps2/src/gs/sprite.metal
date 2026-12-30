@@ -139,7 +139,7 @@ kernel void triangles(device uint *ram [[buffer(0)]],
         if (src.a) {
             dst.rgb = clamp(dst.rgb + (((src.rgb-dst.rgb)*src.a)>>7),0,255);
             dst.a = src.a;
-            z = depth;
+            if (!p[22]) z = depth;
         }
     }
     if (touched) {

@@ -165,7 +165,8 @@ bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
                 gs.commands += tileBytes + vertexBytes;
                 memcpy(gs.vertices.contents, vertices, vertexBytes);
             }
-            gs.commands += 22*sizeof(uint32_t);
+            size_t batchBytes = (stream ? 22 : 23)*sizeof(uint32_t);
+            gs.commands += batchBytes;
             // The second encoder reads the masked sprite result directly.
             enc = [cmd computeCommandEncoder];
             if (!enc) return false;
@@ -174,7 +175,7 @@ bool revive_gs_submit(void *handle, void *ram, void *depth, void *pixels,
             [enc setBuffer:zbuf offset:0 atIndex:1];
             [enc setBuffer:rgb offset:0 atIndex:5];
             [enc setBuffer:gs.dirty offset:0 atIndex:6];
-            [enc setBytes:batch length:22*sizeof(uint32_t) atIndex:2];
+            [enc setBytes:batch length:batchBytes atIndex:2];
             [enc setBuffer:(shared ?: gs.tiles) offset:(shared ? vertexBytes : 0) atIndex:4];
             [enc setBuffer:(shared ?: gs.vertices) offset:0 atIndex:3];
             NSUInteger tw = stream ? 8 : 16;

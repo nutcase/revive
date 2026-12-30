@@ -299,7 +299,7 @@ impl Pass {
             | (r.linear as u32) << 9
             | (r.swap_palette as u32) << 10
             | ((r.layout & 0x8000 != 0) as u32) << 11
-            | ((d.zbuf >> 32 != 0) as u32) << 12
+            | (crate::gs::Depth::write_masked(r.test, d.zbuf) as u32) << 12
             | ((r.tex >> 34 & 1) as u32) << 13;
         let fog = if r.prim & FGE != 0 {
             u32::from_le_bytes([t.a.fog, t.b.fog, t.c.fog, 0])

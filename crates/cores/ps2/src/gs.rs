@@ -140,6 +140,13 @@ pub(super) struct Depth {
     data: Storage,
 }
 impl Depth {
+    // With ATST=NEVER and AFAIL=FB_ONLY, every fragment still tests
+    // against Z, but only the framebuffer can be updated.
+    #[inline]
+    fn write_masked(test: u32, zbuf: u64) -> bool {
+        zbuf >> 32 != 0 || test & 0x300f == 0x1001
+    }
+
     #[inline]
     fn address(&self, ctx: usize, pos: usize, z: u32) -> (usize, u32) {
         let buf = self.buffer[ctx];
@@ -190,7 +197,7 @@ impl Depth {
             3 if z <= old => return None,
             _ => (),
         }
-        Some((buf >> 32 == 0).then_some((at, z)))
+        Some((!Self::write_masked(test, buf)).then_some((at, z)))
     }
     fn store(&mut self, write: Option<(usize, u32)>) {
         if let Some((at, z)) = write {
@@ -1354,6 +1361,15 @@ impl Graphics {
     }
 
     fn target(&mut self) -> Option<(usize, usize, u32)> {
+        let right = self.width.min(self.scissor[1] as usize + 1);
+        let bottom = (self.scissor[3] as usize + 1).min(self.pixels.len() / 3 / self.width);
+        self.target_for_bounds(right, bottom)
+    }
+
+    // Exclusive right and bottom edges in framebuffer coordinates. A
+    // small offscreen blit near the end of VRAM can fit even when the
+    // enclosing scissor would extend beyond the last page.
+    fn target_for_bounds(&mut self, right: usize, bottom: usize) -> Option<(usize, usize, u32)> {
         let frame = self.frame[((self.state.prim >> 9) & 1) as usize];
         let base = (frame as usize & 511) * 8192;
         let stride = (frame as usize >> 16 & 63) * 64;
@@ -1365,8 +1381,7 @@ impl Graphics {
             self.record(Op::Scan);
             self.scan = true;
         }
-        let h = (self.scissor[3] as usize + 1).min(self.pixels.len() / 3 / self.width);
-        let end = base + 4 * (stride * (h - 1) + self.width.min(self.scissor[1] as usize + 1));
+        let end = base + 4 * (stride * (bottom - 1) + right);
         if end > 4194304 {
             return None;
         }
@@ -2387,7 +2402,7 @@ impl Graphics {
         if x0_px >= x1_px || y0_px >= y1_px || !self.state.drawable() {
             return;
         }
-        let target = self.target();
+        let target = self.target_for_bounds(x1_px as usize, y1_px as usize);
         let mut raster = Raster::new(&self.state, target);
         let fog = self.state.fog;
         if fog == 255 {
@@ -2888,7 +2903,8 @@ mod tests {
                     },
                     &raster,
                 );
-                assert!(!reference.state.depth.data.is_empty());
+                // The tiled cases use NEVER + FB_ONLY, leaving Z untouched.
+                assert_eq!(reference.state.depth.data.is_empty(), tiled);
                 assert_eq!(fast.pixels, reference.pixels);
                 assert_eq!(fast.state.vram, reference.state.vram);
                 assert_eq!(fast.state.depth.data, reference.state.depth.data);
@@ -3327,6 +3343,42 @@ mod tests {
                 "format {format:#x}"
             );
         }
+    }
+
+    #[test]
+    fn offscreen_sprite_fits_last_vram_page_and_preserves_scene_depth() {
+        let mut gs = Graphics::new();
+        gs.frame[0] = 511 | (1 << 16);
+        gs.scissor = [0, 127, 0, 127];
+        gs.state.prim = 0x116;
+        gs.color = [128; 3];
+        gs.state.alpha = 128;
+        gs.state.tex0 = (1 << 14) | (6 << 26) | (6 << 30);
+        gs.state.filter[0] = 32;
+        gs.state.clamp[0] = 5;
+        gs.state.uv0 = (8, 8);
+        gs.state.uv = (40, 40);
+        gs.state.vram = [12, 34, 56, 128].repeat(64 * 64).into();
+        gs.state.depth.test[0] = (3 << 16) | 0x1ff1; // ALWAYS, NEVER + FB_ONLY
+        gs.state.depth.fill(0, 0, 42, 2048);
+        let depth = gs.state.depth.data.clone();
+
+        // The exclusive endpoint lands exactly on the end of VRAM.
+        gs.rectangle(62 * 16, 30 * 16, 64 * 16, 32 * 16, 99);
+        assert_eq!(gs.state.vram.len(), 4 * 1024 * 1024);
+        let last = gs.state.vram.len() - 4;
+        assert_eq!(&gs.state.vram[last..], &[12, 34, 56, 128]);
+        assert_eq!(gs.state.depth.data, depth);
+        assert!(gs.target_for_bounds(64, 33).is_none());
+
+        // FB_ONLY must not bypass the depth comparison.
+        gs.state.depth.test[0] = (5 << 16) | 0x1001;
+        gs.color = [0; 3];
+        gs.rectangle(62 * 16, 30 * 16, 64 * 16, 32 * 16, 41);
+        assert_eq!(&gs.state.vram[last..], &[12, 34, 56, 128]);
+        gs.rectangle(62 * 16, 30 * 16, 64 * 16, 32 * 16, 43);
+        assert_eq!(&gs.state.vram[last..], &[0, 0, 0, 128]);
+        assert_eq!(gs.state.depth.data, depth);
     }
 
     #[test]
