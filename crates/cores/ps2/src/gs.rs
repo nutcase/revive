@@ -472,6 +472,39 @@ struct Sprite {
     rendered: bool,
 }
 
+impl Sprite {
+    // Keep four fractional bits until sampling. Linear filtering measures
+    // from texel centers. Projected ST/Q can be negative or far outside UV.
+    #[inline]
+    fn coord(&self, p: i32, a: i32, b: i32, u: i32, v: i32) -> i32 {
+        let delta = i64::from(v) - i64::from(u);
+        let step = i64::from(p - a) * delta / i64::from(b - a);
+        (i64::from(u) + step - if self.linear { 8 } else { 0 }) as i32
+    }
+
+    #[inline]
+    fn u_at(&self, x: i32, dx: i32) -> i32 {
+        self.coord(
+            x * 16 + dx,
+            self.rect[0],
+            self.rect[2],
+            self.uv[0].0,
+            self.uv[1].0,
+        )
+    }
+
+    #[inline]
+    fn v_at(&self, y: i32, dy: i32) -> i32 {
+        self.coord(
+            y * 16 + dy,
+            self.rect[1],
+            self.rect[3],
+            self.uv[0].1,
+            self.uv[1].1,
+        )
+    }
+}
+
 // Capture registers once per primitive. Pixel and palette data stay live
 // because a draw may sample from its own render target.
 #[derive(Clone, Copy, PartialEq)]
@@ -2467,6 +2500,13 @@ impl Graphics {
             self.sample_offset
         };
 
+        if linear
+            && raster.prim & FGE == 0
+            && rgb == [128; 3]
+            && self.blend_scaled_rgb(&sprite, (dx, dy))
+        {
+            return;
+        }
         let double_width = linear
             && raster.prim & FGE == 0
             && rgb == [128; 3]
@@ -2567,17 +2607,8 @@ impl Graphics {
                 continue;
             }
             let st = &mut self.state;
-            let interp = |p: i32, a: i32, b: i32, u: i32, v: i32, d: i32| {
-                // Keep the four fractional bits until sampling. The center
-                // of texel n lies at n + 0.5 in GS texture coordinates.
-                // ST/Q can be far outside the texture, including negative UVs.
-                let delta = i64::from(v) - i64::from(u);
-                let step = i64::from(p * 16 + d - a) * delta / i64::from(b - a);
-                (i64::from(u) + step - if linear { 8 } else { 0 }) as i32
-            };
-            let v = interp(y, y0, y1, uv0.1, uv1.1, dy);
-            let (u0, u1) = (uv0.0, uv1.0);
-            let u_at = |x| interp(x, x0, x1, u0, u1, dx);
+            let v = sprite.v_at(y, dy);
+            let u_at = |x| sprite.u_at(x, dx);
             if double_width
                 && raster.double_width_row(
                     st,

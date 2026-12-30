@@ -1,5 +1,94 @@
 //! Scanline paths for compositing screen-space layers.
-use super::{GsState, Raster, SUBTRACT_SOURCE, Triangle, blend_pixel};
+use super::{Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
+
+impl Graphics {
+    // Depth-tested RGB overlays with constant alpha. Precompute horizontal
+    // sampling once per sprite. Overlapping surfaces need ordered reads.
+    pub(super) fn blend_scaled_rgb(&mut self, sprite: &Sprite, (dx, dy): (i32, i32)) -> bool {
+        let r = &sprite.raster;
+        let Some((base, stride, 0)) = r.target else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = sprite.bounds.map(|v| v as usize);
+        let alpha = sprite.color[3];
+        // PSMCT24 supplies alpha 128, so modulation leaves the sprite
+        // alpha unchanged. Require GEQUAL, read-only Z and disjoint VRAM.
+        if r.prim & 0x50 != 0x50
+            || !r.uses_source_over()
+            || r.tex >> 20 & 63 != 1
+            || r.clamp & 15 != 5
+            || !(1..=128).contains(&alpha)
+            || r.test >> 16 & 7 != 5
+            || (r.test & 1 != 0 && r.test & 0x3fff != 0xd)
+            || sprite.zbuf >> 32 == 0
+            || x1 - x0 < 8
+            || y1 - y0 < 4
+            || base + 4 * ((y1 - 1) * stride + x1) > r.base
+        {
+            return false;
+        }
+        let (start, z) = self.state.depth.address(r.ctx, y0 * stride + x0, sprite.z);
+        // Let the pixel path handle wrapping or partially backed buffers.
+        let len = (y1 - y0 - 1) * stride + x1 - x0;
+        let Some(depth) = self.state.depth.data.get(start..start + 4 * len) else {
+            return false;
+        };
+        let depth = depth.as_chunks::<4>().0;
+        let Some((dst, tex)) = self
+            .state
+            .vram
+            .as_chunks_mut::<4>()
+            .0
+            .split_at_mut_checked(r.base / 4)
+        else {
+            return false;
+        };
+        let w = 1usize << ((r.tex >> 26) & 15);
+        let h = 1usize << ((r.tex >> 30) & 15);
+        if (h - 1) * r.stride + w > tex.len() {
+            return false;
+        }
+        let xs: Vec<_> = (x0..x1)
+            .map(|x| {
+                let u = sprite.u_at(x as i32, dx);
+                (
+                    r.coord(u >> 4, 0),
+                    r.coord((u >> 4) + 1, 0),
+                    (u & 15) as u64,
+                )
+            })
+            .collect();
+        for y in y0..y1 {
+            let v = sprite.v_at(y as i32, dy);
+            let row = |j| r.coord(j, 1) * r.stride;
+            let a = row(v >> 4);
+            let b = row((v >> 4) + 1);
+            let fy = (v & 15) as u64;
+            let at = y * self.width + x0;
+            let pixels = &mut self.pixels.as_chunks_mut::<3>().0[at..at + xs.len()];
+            let offset = (y - y0) * stride;
+            let zs = &depth[offset..offset + xs.len()];
+            let at = base / 4 + y * stride + x0;
+            let out = &mut dst[at..at + xs.len()];
+            for (i, &(l, m, fx)) in xs.iter().enumerate() {
+                if z < u32::from_le_bytes(zs[i]) {
+                    continue;
+                }
+                let left = Raster::column(tex[a + l], tex[b + l], fy);
+                let right = Raster::column(tex[a + m], tex[b + m], fy);
+                let src = Raster::mix_columns(left, right, fx);
+                Raster::blend_rgb(
+                    &mut out[i],
+                    src.to_le_bytes(),
+                    alpha,
+                    u64::from(alpha),
+                    &mut pixels[i],
+                );
+            }
+        }
+        true
+    }
+}
 
 impl Raster {
     // Magnifying an RGB surface by two reuses a pair of vertical sums
@@ -294,8 +383,64 @@ impl Layer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{GENERAL, Graphics, Vertex, edge};
+    use super::super::{GENERAL, Vertex, edge};
     use super::*;
+
+    #[test]
+    fn scaled_rgb_matches_clipped_sprites_with_read_only_depth() {
+        for (uv, offset, alpha) in [
+            ([(0, 0), (240, 112)], (0, 0), 128),
+            ([(-8, -30), (320, 190)], (-4, 4), 64),
+            ([(291, 174), (-12, -3)], (4, -4), 37),
+        ] {
+            let mut gs = Graphics::new();
+            gs.pixels.fill(53);
+            gs.sample_offset = offset;
+            let st = &mut gs.state;
+            st.prim = 0x156;
+            st.tex0 = 16 | (1 << 20) | (4 << 26) | (3 << 30);
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.blend[0] = 0x44;
+            st.depth.test[0] = 0x5000d;
+            st.depth.buffer[0] = (1 << 32) | (1 << 24);
+            st.depth.data = (0..1024u32)
+                .flat_map(|i| (i % 3 + 40).to_le_bytes())
+                .collect();
+            st.vram = (0..4608).map(|i| (i * 47 + i / 23) as u8).collect();
+            let sprite = Sprite {
+                raster: Raster::new(st, Some((0, 64, 0))),
+                rect: [-23, -9, 573, 192],
+                bounds: [2, 1, 35, 12],
+                uv,
+                frame: 1 << 16,
+                zbuf: st.depth.buffer[0],
+                z: 0xff000029, // Z24 compares as 41, including equal samples.
+                color: [128, 128, 128, alpha],
+                fog: 0,
+                linear: true,
+                rendered: false,
+            };
+            let mut reference = gs.clone();
+            assert!(gs.blend_scaled_rgb(&sprite, offset));
+            // Single-column clipping forces ordered per-pixel interpolation.
+            for x in 2..35 {
+                reference.draw_sprite(Sprite {
+                    bounds: [x, 1, x + 1, 12],
+                    ..sprite
+                });
+            }
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.vram, reference.state.vram);
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+
+            let mut alias = sprite;
+            alias.raster.base = 256;
+            assert!(!gs.blend_scaled_rgb(&alias, offset));
+            gs.state.depth.data.resize(512, 0);
+            assert!(!gs.blend_scaled_rgb(&sprite, offset));
+        }
+    }
 
     #[test]
     fn magnified_rgb_matches_ordered_reads_at_clamped_edges() {
