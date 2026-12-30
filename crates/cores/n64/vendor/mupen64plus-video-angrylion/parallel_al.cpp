@@ -83,7 +83,7 @@ private:
     std::mutex m_signal_mutex;
     std::condition_variable m_signal_work;
     std::condition_variable m_signal_done;
-    std::atomic<uint64_t> m_tasks_done;
+    std::uint64_t m_tasks_done; // protected by m_signal_mutex
     std::uint64_t m_all_tasks_done;
     std::atomic<bool> m_accept_work;
     const std::uint32_t m_num_workers;
@@ -94,7 +94,7 @@ private:
         // clear task bits for all workers
         m_tasks_done = 0;
 
-        // wake up all workers
+        ul.unlock();
         m_signal_work.notify_all();
     }
 
@@ -111,8 +111,9 @@ private:
                 // mark task as done
                 m_tasks_done |= worker_mask;
 
-                // notify main thread
-                m_signal_done.notify_one();
+                // Only the last worker can satisfy the main thread's predicate.
+                if (m_tasks_done == m_all_tasks_done)
+                    m_signal_done.notify_one();
 
                 // take a break and wait for more work
                 m_signal_work.wait(ul, [worker_mask, this] {
@@ -159,6 +160,19 @@ void parallel_alinit(uint32_t num)
 void parallel_run(void task(uint32_t))
 {
     parallel->run(task);
+}
+
+void parallel_run_rows(uint32_t rows, void *context,
+                       void task(void *, uint32_t, uint32_t))
+{
+    const uint32_t count = parallel ? parallel->num_workers() : 1;
+    if (count <= 1 || rows < count) {
+        task(context, 0, rows);
+        return;
+    }
+    parallel->run([=](uint32_t id) {
+        task(context, rows * id / count, rows * (id + 1) / count);
+    });
 }
 
 uint32_t parallel_num_workers(void)

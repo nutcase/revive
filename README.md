@@ -823,6 +823,9 @@ required. `.z64`, `.n64`, and `.v64` cartridge dumps are validated and normalize
 by their headers. N64 archives must first be extracted; PS1 CUE ZIP handling is
 unchanged. Output stays 4:3, including resolution changes, with the cartridge's
 NTSC/PAL pacing and stereo audio. Release builds are recommended.
+Angrylion uses four workers including the main thread and shares them with
+frame conversion. Apple Silicon automatically uses NEON for video interpolation,
+pixel conversion and RSP accumulator saturation.
 
 Initial scope: one player, 8 MiB Expansion Pak, Controller Pak and cartridge
 saves. 64DD, Transfer Pak, rumble, online play and high-resolution rendering

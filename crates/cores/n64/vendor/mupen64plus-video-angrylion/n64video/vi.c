@@ -113,6 +113,61 @@ static void vi_init(void)
     memset(rseed, 3, sizeof(rseed));
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#endif
+
+// Aligned horizontal doubling with no vertical interpolation. Keep the VI
+// coverage byte from the left pixel and round the RGB midpoint upwards.
+static void vi_double_pixels(struct rgba *dst, const struct rgba *src, int count)
+{
+    int x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+    const uint8x16_t alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xff000000));
+    for (; x + 8 <= count; x += 8) {
+        uint8x16_t left = vld1q_u8((const uint8_t *)&src[x / 2]);
+        uint8x16_t right = vld1q_u8((const uint8_t *)&src[x / 2 + 1]);
+        uint8x16_t mid = vbslq_u8(alpha, left, vrhaddq_u8(left, right));
+        uint32x4x2_t pairs = vzipq_u32(vreinterpretq_u32_u8(left), vreinterpretq_u32_u8(mid));
+        vst1q_u8((uint8_t *)&dst[x], vreinterpretq_u8_u32(pairs.val[0]));
+        vst1q_u8((uint8_t *)&dst[x + 4], vreinterpretq_u8_u32(pairs.val[1]));
+    }
+#endif
+    for (; x < count; x++) {
+        dst[x] = src[x / 2];
+        if (x & 1)
+            vi_vl_lerp(&dst[x], src[x / 2 + 1], 16);
+    }
+}
+
+static void vi_double_row(struct rgba *row, struct rgba *aa, struct rgba *filtered,
+                          uint32_t pixels, vi_fetch_filter_func fetch, uint32_t *seed)
+{
+    // minhpass is 0 or 8. Only fetch the visible span plus the divot halo.
+    const int begin = MIN(minhpass, hres);
+    const int end = MAX(begin, maxhpass);
+    for (int x = 0; x < begin; x++)
+        row[x].r = row[x].g = row[x].b = 0;
+    for (int x = end; x < hres; x++)
+        row[x].r = row[x].g = row[x].b = 0;
+    if (begin == end)
+        return;
+
+    const int samples = (end - begin) / 2 + 1;
+    const uint32_t first = pixels + (x_start >> 10) + begin / 2;
+    const int halo = ctrl.divot_enable;
+    for (int i = 0; i < samples + 2 * halo; i++)
+        fetch(&aa[i], frame_buffer, first + i - halo, ctrl, vi_width_low, 0);
+    if (ctrl.divot_enable) {
+        for (int i = 0; i < samples; i++)
+            divot_filter(&filtered[i], aa[i + 1], aa[i], aa[i + 2]);
+        aa = filtered;
+    }
+    vi_double_pixels(row + begin, aa, end - begin);
+    for (int x = begin; x < end; x++)
+        gamma_filters(&row[x], ctrl.gamma_enable, ctrl.gamma_dither_enable, seed);
+}
+
 static void vi_process_full_parallel(uint32_t worker_id)
 {
     int32_t y;
@@ -173,6 +228,12 @@ static void vi_process_full_parallel(uint32_t worker_id)
             fetchbugstate = 2;
         } else {
             fetchbugstate >>= 1;
+        }
+
+        if (!yfrac && x_add == 0x200 && !(x_start & 0x3ff) && ctrl.aa_mode != VI_AA_REPLICATE) {
+            vi_double_row(pixel_row, viaa_cache, divot_cache, pixels, vi_fetch_filter_ptr,
+                          &rseed[worker_id * (VI_CACHE_LINE_SIZE / 4)]);
+            continue;
         }
 
         for (x = 0; x < hres; x++, x_offs += x_add) {
@@ -757,4 +818,52 @@ void n64video_update_screen(void)
 static void vi_close(void)
 {
     vdac_close();
+}
+
+// Run in an isolated test image. One subpixel unit is below VI's 5-bit
+// fraction precision, so x_start=1 selects the general path at the same taps.
+bool revive_vi_test_rows(void)
+{
+    static uint32_t ram[512 * 4];
+    uint32_t random = 11;
+    config.gfx.rdram = (uint8_t *)ram;
+    config.gfx.rdram_size = sizeof(ram);
+    rdram_init();
+    for (unsigned i = 0; i < sizeof(ram) / sizeof(*ram); i++) {
+        ram[i] = (irand(&random) << 16);
+        ram[i] |= irand(&random);
+    }
+    vi_gamma_init();
+    vi_restore_init();
+    config.parallel = false;
+    vres = 1;
+    vi_width_low = 512;
+    y_start = y_add = 1024;
+    x_add = 512;
+    ctrl.dither_filter_enable = true;
+    ctrl.gamma_dither_enable = true;
+    for (int test = 0; test < 32; test++) {
+        struct rgba expected[PRESCALE_WIDTH];
+        ctrl.type = (test & 1) ? VI_TYPE_RGBA5551 : VI_TYPE_RGBA8888;
+        ctrl.divot_enable = (test & 2) != 0;
+        ctrl.gamma_enable = (test & 4) != 0;
+        minhpass = (test & 8) ? 8 : 0;
+        hres = PRESCALE_WIDTH - test / 2;
+        maxhpass = hres - ((test & 16) ? 7 : 0);
+
+        x_start = 1;
+        rseed[0] = 42;
+        memset(prescale, 0xaa, sizeof(expected));
+        vi_process_full_parallel(0);
+        memcpy(expected, prescale, sizeof(expected));
+        uint32_t seed = rseed[0];
+
+        x_start = 0;
+        rseed[0] = 42;
+        memset(prescale, 0xaa, sizeof(expected));
+        vi_process_full_parallel(0);
+        if (memcmp(expected, prescale, sizeof(expected)) || rseed[0] != seed)
+            return false;
+    }
+    return true;
 }

@@ -40,6 +40,17 @@ static INLINE void SIGNED_CLAMP_AM(pi16 VD)
     _mm_store_si128((v16 *)VD, dst);
     return;
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+static INLINE void SIGNED_CLAMP_AM(pi16 VD)
+{
+    // Each signed 32-bit lane is the high and middle part of a 48-bit accumulator.
+    int16x8_t mid = vld1q_s16(VACC_M);
+    int16x8_t high = vld1q_s16(VACC_H);
+    int32x4_t lo = vreinterpretq_s32_s16(vzip1q_s16(mid, high));
+    int32x4_t hi = vreinterpretq_s32_s16(vzip2q_s16(mid, high));
+    vst1q_s16(VD, vqmovn_high_s32(vqmovn_s32(lo), hi));
+}
 #else
 static INLINE void SIGNED_CLAMP_AM(pi16 VD)
 { /* typical sign-clamp of accumulator-mid (bits 31:16) */
@@ -64,6 +75,24 @@ static INLINE void SIGNED_CLAMP_AM(pi16 VD)
     return;
 }
 #endif
+
+// Called only from the host's isolated regression test image.
+int revive_rsp_test_clamp(void)
+{
+    static const i16 high[N] = {-2, -1, -1, -1, 0, 0, 0, 1};
+    static const i16 mid[N] = {-1, 32767, -32768, -1, 0, 32767, -32768, 0};
+    static const i16 expected[N] = {-32768, -32768, -32768, -1, 0, 32767, 32767, 32767};
+    ALIGNED i16 result[N];
+    int i;
+    for (i = 0; i < N; ++i) {
+        VACC_H[i] = high[i];
+        VACC_M[i] = mid[i];
+    }
+    SIGNED_CLAMP_AM(result);
+    for (i = 0; i < N; ++i)
+        if (result[i] != expected[i]) return 0;
+    return 1;
+}
 
 static INLINE void UNSIGNED_CLAMP(pi16 VD)
 { /* sign-zero hybrid clamp of accumulator-mid (bits 31:16) */

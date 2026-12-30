@@ -1,5 +1,9 @@
 /* Revive's synchronous libretro host. No copyrighted firmware is embedded. */
 #include "libretro.h"
+#include "mupen64plus-video-angrylion/parallel_al.h"
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#endif
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -113,30 +117,64 @@ static bool environment(unsigned cmd, void *data) {
     }
 }
 
+struct video_rows {
+    const uint8_t *data;
+    size_t pitch;
+    unsigned w;
+};
+
+static void convert_xrgb(void *context, uint32_t begin, uint32_t end) {
+    const struct video_rows *frame = context;
+    for (unsigned y = begin; y < end; ++y) {
+        const uint8_t *row = frame->data + y * frame->pitch;
+        uint8_t *out = pixels + y * frame->w * 4;
+        unsigned x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        for (; x + 16 <= frame->w; x += 16) {
+            uint8x16x4_t bgra = vld4q_u8(row + x * 4);
+            uint8x16x4_t rgba = {{bgra.val[2], bgra.val[1], bgra.val[0], vdupq_n_u8(255)}};
+            vst4q_u8(out + x * 4, rgba);
+        }
+#endif
+        for (; x < frame->w; ++x) {
+            uint32_t p;
+            memcpy(&p, row + x * 4, 4);
+            out[x * 4] = p >> 16;
+            out[x * 4 + 1] = p >> 8;
+            out[x * 4 + 2] = p;
+            out[x * 4 + 3] = 255;
+        }
+    }
+}
+
 static void video(const void *data, unsigned w, unsigned h, size_t pitch) {
     if (!data || w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT) return;
     unsigned bpp = pixel_format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2;
     if (pitch < w * bpp) return;
     width = w; height = h;
+    if (bpp == 4) {
+        // VI workers have joined. Reuse the same pool before returning the buffer.
+        struct video_rows frame = {data, pitch, w};
+        if (w * h >= 320 * 240)
+            parallel_run_rows(h, &frame, convert_xrgb);
+        else
+            convert_xrgb(&frame, 0, h);
+        return;
+    }
     for (unsigned y = 0; y < h; y++) {
         const uint8_t *row = (const uint8_t *)data + y * pitch;
         for (unsigned x = 0; x < w; x++) {
             uint8_t *out = pixels + (y * w + x) * 4;
-            if (bpp == 4) {
-                uint32_t p; memcpy(&p, row + x * 4, 4);
-                out[0] = p >> 16; out[1] = p >> 8; out[2] = p;
+            uint16_t p; memcpy(&p, row + x * 2, 2);
+            unsigned r, g, b = p & 31;
+            if (pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
+                r = (p >> 11) & 31; g = (p >> 5) & 63;
+                out[1] = (g << 2) | (g >> 4);
             } else {
-                uint16_t p; memcpy(&p, row + x * 2, 2);
-                unsigned r, g, b = p & 31;
-                if (pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
-                    r = (p >> 11) & 31; g = (p >> 5) & 63;
-                    out[1] = (g << 2) | (g >> 4);
-                } else {
-                    r = (p >> 10) & 31; g = (p >> 5) & 31;
-                    out[1] = (g << 3) | (g >> 2);
-                }
-                out[0] = (r << 3) | (r >> 2); out[2] = (b << 3) | (b >> 2);
+                r = (p >> 10) & 31; g = (p >> 5) & 31;
+                out[1] = (g << 3) | (g >> 2);
             }
+            out[0] = (r << 3) | (r >> 2); out[2] = (b << 3) | (b >> 2);
             out[3] = 255;
         }
     }
@@ -279,4 +317,27 @@ REVIVE_EXPORT bool revive_n64_test_audio(void) {
     }
     deinit_audio_libretro();
     return ok;
+}
+
+/* Odd sizes exercise both row partitioning and the scalar tail after NEON. */
+extern bool revive_vi_test_rows(void);
+extern int revive_rsp_test_clamp(void);
+REVIVE_EXPORT bool revive_n64_test_video(void) {
+    enum { W = 323, H = 241, STRIDE = W + 5 };
+    static uint32_t input[H][STRIDE];
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++)
+            input[y][x] = (x << 16) | (y << 8) | ((x ^ y) & 255);
+    pixel_format = RETRO_PIXEL_FORMAT_XRGB8888;
+    parallel_alinit(4);
+    video(input, W, H, sizeof(input[0]));
+    parallel_close();
+    for (unsigned y = 0; y < H; y++) {
+        for (unsigned x = 0; x < W; x++) {
+            const uint8_t *p = pixels + 4 * (y * W + x);
+            if (p[0] != (uint8_t)x || p[1] != y || p[2] != (uint8_t)(x ^ y) || p[3] != 255)
+                return false;
+        }
+    }
+    return revive_vi_test_rows() && revive_rsp_test_clamp();
 }

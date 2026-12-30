@@ -106,7 +106,7 @@ impl N64Adapter {
         vec![MemoryRegion {
             id: "rdram",
             label: "N64 RDRAM",
-            len: self.emulator.ram().len(),
+            len: n64_core::RDRAM_BYTES,
             writable: true,
         }]
     }

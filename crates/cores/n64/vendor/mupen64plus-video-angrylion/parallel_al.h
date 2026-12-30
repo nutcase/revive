@@ -12,6 +12,10 @@ void parallel_alinit(uint32_t num);
 
 void parallel_run(void task(uint32_t));
 
+// Synchronous, contiguous row ranges. Also works before pool initialization.
+void parallel_run_rows(uint32_t rows, void *context,
+                       void task(void *, uint32_t, uint32_t));
+
 uint32_t parallel_num_workers(void);
 
 void parallel_close(void);

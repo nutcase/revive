@@ -39,9 +39,11 @@ requirements applicable to the bundled emulator.
   storage is the upstream packed EEPROM/Controller Paks/SRAM/FlashRAM buffer.
   It is kept separate from state slots and flushed atomically by the adapter.
 - Host RAM views expose guest big-endian byte addresses, reversing each native
-  word. Writes use the inverse mapping. The existing 8-bit cheat format needs
-  no change. GameShark parsing, ZIP loading, 64DD, Transfer Pak and rumble are
-  outside this initial integration.
+  word. The host converts the 8 MiB only when a reader requests RAM, reusing
+  the buffer after execution and state changes. Cheat writes update native RAM
+  and any current snapshot. The existing 8-bit cheat format needs no change.
+  GameShark parsing, ZIP loading, 64DD, Transfer Pak and rumble are outside
+  this initial integration.
 - States have a versioned Revive envelope, normalized-ROM SHA-256 and payload
   checksum. Reject wrong sizes, incompatible native headers, foreign ROMs and
   corrupt payloads before calling native deserialization. Native failures
@@ -74,6 +76,16 @@ requirements applicable to the bundled emulator.
   The v2 envelope also stores 1 MiB of packed RDRAM coverage and depth
   bits from Angrylion. These bits are invisible to the CPU and affect
   antialiasing when loading a slot into a fresh renderer.
+- Angrylion's `parallel_al.cpp` wakes the caller when the last worker finishes.
+  After VI processing, `bridge.c` reuses that pool for XRGB8888 conversion
+  on frames of at least 320 × 240 pixels by area. Each task owns a contiguous
+  range of rows and finishes before the libretro callback returns.
+- Angrylion's `n64video/vi.c` uses a single source row for aligned horizontal
+  doubling when the vertical interpolation weight is zero. It preserves divot
+  filtering, coverage, gamma and worker-specific dither order. Little-endian
+  AArch64 NEON accelerates midpoint interpolation, host RGBA conversion and
+  CXD4 signed accumulator saturation in `vu/multiply.c`. Other targets retain
+  scalar or existing SSE2 paths.
 - The build injects `bridge.c` into the private library and pins the revision
   string. Native objects are invalidated on build-script reruns because the
   upstream make rules do not track all nested C/header dependencies.
@@ -82,7 +94,9 @@ requirements applicable to the bundled emulator.
 
 `cargo test -p n64-core` checks ROM byte ordering, malformed state envelopes
 and coroutine floating-point register preservation without retail assets.
-It also checks stereo channel order and DMA input immutability.
+It also checks stereo channel order, DMA input immutability, RSP saturation,
+parallel conversion of padded frames and agreement between the optimized and
+general VI paths for both color depths, including dither seeds.
 The coroutine test deliberately keeps a distinct d8 value live on each stack.
 
 A local cartridge can be tested without modifying its normal save directory:

@@ -1,6 +1,7 @@
 //! Thread-confined host for the bundled Mupen64Plus-Next software core.
 use sha2::{Digest, Sha256};
 use std::{
+    cell::{Cell, OnceCell},
     ffi::{c_char, c_void, CString},
     marker::PhantomData,
     path::Path,
@@ -15,6 +16,7 @@ const STATE_MAGIC: &[u8; 8] = b"RVN64S02";
 const MAX_WIDTH: usize = 1024;
 const MAX_HEIGHT: usize = 625;
 const FRAME_HEADER: usize = 8;
+pub const RDRAM_BYTES: usize = 8 * 1024 * 1024;
 // Two coverage/depth bits per 16-bit word of 8 MiB RDRAM.
 const HIDDEN_BYTES: usize = 1024 * 1024;
 const STATE_HEADER: usize = 72;
@@ -61,7 +63,8 @@ pub struct Emulator {
     _lock: MutexGuard<'static, ()>,
     _thread: PhantomData<Rc<()>>,
     rom_hash: [u8; 32],
-    ram: Vec<u8>,
+    ram: OnceCell<Vec<u8>>,
+    spare_ram: Cell<Vec<u8>>,
     started: bool,
 }
 
@@ -141,25 +144,24 @@ impl Emulator {
         if !unsafe { (api.load)(rom.as_ptr(), rom.len(), save_dir.as_ptr()) } {
             return Err("N64 could not load the cartridge".into());
         }
-        let mut emulator = Self {
+        Ok(Self {
             api,
             _library: library,
             _directory: directory,
             _lock: lock,
             _thread: PhantomData,
             rom_hash: cartridge.hash.into(),
-            ram: vec![0; 8 * 1024 * 1024],
+            ram: OnceCell::new(),
+            spare_ram: Cell::default(),
             started: false,
-        };
-        emulator.refresh_ram();
-        Ok(emulator)
+        })
     }
     pub fn step_frame(&mut self) -> Result<(), String> {
+        self.invalidate_ram();
         if !unsafe { (self.api.step)() } {
             return Err("N64 requested shutdown".into());
         }
         self.started = true;
-        self.refresh_ram();
         Ok(())
     }
     pub fn frame(&self) -> (&[u8], usize, usize) {
@@ -207,41 +209,45 @@ impl Emulator {
             }
         }
     }
-    fn refresh_ram(&mut self) {
-        // Mupen stores guest big-endian words in host order. Expose guest byte
-        // addresses to the existing byte-based memory panel and cheat manager.
-        unsafe {
-            let ptr = (self.api.memory)(2).cast::<u8>();
-            let len = (self.api.memory_size)(2).min(self.ram.len());
-            if !ptr.is_null() {
-                let native = std::slice::from_raw_parts(ptr, len);
-                for (dst, src) in self
-                    .ram
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(native.as_chunks::<4>().0.iter())
-                {
-                    dst.copy_from_slice(&[src[3], src[2], src[1], src[0]]);
-                }
-            }
+    fn invalidate_ram(&mut self) {
+        // Reuse the allocation across scans without copying RDRAM during play.
+        if let Some(snapshot) = self.ram.take() {
+            *self.spare_ram.get_mut() = snapshot;
         }
     }
     pub fn ram(&self) -> &[u8] {
-        &self.ram
+        // Guest big-endian view. Only a memory reader needs a converted copy.
+        self.ram.get_or_init(|| {
+            let mut snapshot = self.spare_ram.take();
+            snapshot.resize(RDRAM_BYTES, 0);
+            let native = self.memory(2);
+            let len = native.len().min(RDRAM_BYTES) & !3;
+            for (dst, src) in snapshot[..len]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(native[..len].as_chunks::<4>().0)
+            {
+                *dst = [src[3], src[2], src[1], src[0]];
+            }
+            snapshot[len..].fill(0);
+            snapshot
+        })
     }
     pub fn write_ram(&mut self, offset: usize, value: u8) -> bool {
-        if offset >= self.ram.len() {
+        if offset >= RDRAM_BYTES {
             return false;
         }
         unsafe {
             let ptr = (self.api.memory)(2).cast::<u8>();
-            if ptr.is_null() || offset >= (self.api.memory_size)(2) {
+            if ptr.is_null() || (offset ^ 3) >= (self.api.memory_size)(2) {
                 return false;
             }
             *ptr.add(offset ^ 3) = value;
         }
-        self.ram[offset] = value;
+        if let Some(snapshot) = self.ram.get_mut() {
+            snapshot[offset] = value;
+        }
         true
     }
     pub fn persistent_save(&self) -> &[u8] {
@@ -258,8 +264,8 @@ impl Emulator {
     }
     fn raw_state(&mut self) -> Result<Vec<u8>, String> {
         let mut data = vec![0; unsafe { (self.api.state_size)() }];
+        self.invalidate_ram();
         if unsafe { (self.api.serialize)(data.as_mut_ptr().cast(), data.len()) } {
-            self.refresh_ram();
             Ok(data)
         } else {
             Err("N64 state save failed; run at least one frame first".into())
@@ -310,7 +316,6 @@ impl Emulator {
             if !unsafe { (self.api.unserialize)(backup.as_ptr().cast(), backup.len()) } {
                 return Err("N64 state recovery failed; restart the game".into());
             }
-            self.refresh_ram();
             return Err("N64 state load rejected; previous state restored".into());
         }
         if let Some(bits) = hidden {
@@ -327,7 +332,6 @@ impl Emulator {
                 return Err("N64 framebuffer restore failed".into());
             }
         }
-        self.refresh_ram();
         Ok(())
     }
 }
@@ -388,6 +392,10 @@ mod tests {
     use super::*;
     static LOCAL_TEST: Mutex<()> = Mutex::new(());
     #[test]
+    fn parallel_video_and_vector_math_match_scalar_results() {
+        run_native_test(b"revive_n64_test_video\0");
+    }
+    #[test]
     fn stereo_dma_preserves_guest_memory() {
         run_native_test(b"revive_n64_test_audio\0");
     }
@@ -416,7 +424,9 @@ mod tests {
         for _ in 0..600 {
             core.step_frame().unwrap();
         }
+        assert!(core.ram.get().is_none());
         let saved_ram = core.ram().to_vec();
+        let allocation = core.ram().as_ptr();
         let raw = core.raw_state().unwrap();
         let mut legacy = LEGACY_MAGIC.to_vec();
         legacy.extend_from_slice(&core.rom_hash);
@@ -425,6 +435,8 @@ mod tests {
         for _ in 0..90 {
             core.step_frame().unwrap();
         }
+        assert!(core.ram.get().is_none());
+        assert_eq!(core.ram().as_ptr(), allocation);
         let later = core.frame().0.to_vec();
         core.load_state(&legacy).unwrap();
         assert!(core.ram() == saved_ram);
