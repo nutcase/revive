@@ -439,12 +439,14 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         .unwrap();
     let suffix = bincode::Options::serialize(bincode::options(), &filters).unwrap();
     // No IOP in this fixture, so the v9 DSP suffix is None.
-    let v10 = raw.strip_suffix(&[0][..]).unwrap();
+    let v11 = raw.strip_suffix(&[0][..]).unwrap();
+    let v10 = v11.strip_suffix(&[0][..]).unwrap();
     let v9 = v10.strip_suffix(&[0, 0][..]).unwrap();
     let v8 = v9.strip_suffix(&[0][..]).unwrap();
     let v7 = v8.strip_suffix(&[1, 2, 3, 77, 10, 20][..]).unwrap();
     let v6 = v7.strip_suffix(suffix.as_slice()).unwrap();
     for (version, body, expected) in [
+        (b"RVPS2STB", v11, filters),
         (b"RVPS2STA", v10, filters),
         (b"RVPS2ST9", v9, filters),
         (b"RVPS2ST8", v8, filters),
@@ -457,7 +459,10 @@ fn gs_fog_and_filters_round_trip_and_load_older_states() {
         stream.write_all(body).unwrap();
         m.load_state(&stream.finish().unwrap()).unwrap();
         assert_eq!(m.gs.state.filter, expected);
-        if version == b"RVPS2ST8" || version == b"RVPS2ST9" || version == b"RVPS2STA" {
+        if matches!(
+            version,
+            b"RVPS2ST8" | b"RVPS2ST9" | b"RVPS2STA" | b"RVPS2STB"
+        ) {
             assert_eq!(m.gs.state.fog_color, [1, 2, 3]);
             assert_eq!(m.gs.state.fog, 77);
             continue;

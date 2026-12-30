@@ -162,6 +162,8 @@ an unsupported CDVD subcommand and the newer pad service ID before fallback.
   mounted ISO, BIOS and current card and discards queued host audio.
   The frontend checks ISO identity and the core checks the BIOS digest.
   The standalone probe has no automatic on-disk card storage.
+  Version 12 saves the IOP ticks until the next CD/DVD sector. Older snapshots
+  resume a pending transfer with the first sector ready.
   Version 11 saves the current card directory. Older snapshots start at the root.
   Version 10 saves the right stick position. Older snapshots restore it centered.
   Version 9 saves ADPCM interpolation history, reverb cursors and filter
@@ -365,7 +367,8 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   Timing approximates one IOP step for every eight EE steps.
 - The CD/DVD drive supports status, standby, stop, pause, seek, user data
   reads, framed DVD reads, a synthesized single-track TOC and cancellation.
-  IOP DMA3 moves at most one sector per IOP step and accepts split transfers.
+  The IOP clock paces data reads at an approximate 4x DVD or 24x CD rate.
+  DMA3 can split a sector across buffers without waiting twice.
   S commands can read the host clock in JST and update sticky status.
   Other S commands, seek latency, spindle speed and retry timing are unmodeled.
 - The OHCI subset has two empty root ports, reset, power, start-of-frame

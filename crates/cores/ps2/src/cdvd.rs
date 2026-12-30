@@ -1,9 +1,14 @@
-//! CDVD N commands, S command clock reads and IOP DMA channel 3. Transfers advance at most one
-//! sector per IOP step and can span multiple separately armed DMA buffers.
+//! CDVD N commands, S command clock reads and IOP DMA channel 3. Sector delivery is paced by
+//! the IOP clock and can span multiple separately armed DMA buffers.
 use crate::{
     disc::{Disc, Media, SECTOR},
     memory::Memory,
 };
+
+// Approximate sustained throughput at 4x DVD and 24x CD. No seek model yet.
+const IOP_HZ: u32 = 36_864_000;
+const DVD_TICKS: u32 = IOP_HZ.div_ceil(675 * 4);
+const CD_TICKS: u32 = IOP_HZ / (75 * 24);
 
 const START: u32 = 1 << 24;
 const PAUSED: u8 = 0x0a;
@@ -33,6 +38,9 @@ pub(super) struct Drive {
     dma_left: u64,
     #[serde(skip)]
     pub sub: Subcommand,
+    // Serialized separately to keep the embedded drive layout compatible.
+    #[serde(skip)]
+    pub sector_wait: u32,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -76,9 +84,20 @@ fn rtc(unix: u64) -> [u8; 8] {
     ]
     .map(|v| ((v / 10) << 4 | (v % 10)) as u8)
 }
+
+fn sector_ticks(media: Media) -> u32 {
+    match media {
+        Media::Cd => CD_TICKS,
+        Media::Dvd => DVD_TICKS,
+    }
+}
+
 impl Drive {
     pub fn valid(&self) -> bool {
-        self.sub.params.len() <= 16
+        self.sector_wait < CD_TICKS
+            && (self.sector_wait == 0
+                || (self.remaining != 0 && self.offset == 0 && matches!(self.command, 6 | 8)))
+            && self.sub.params.len() <= 16
             && self.sub.result.len() <= 16
             && self.offset <= self.data.len()
             && self.data.len() <= 2064
@@ -96,6 +115,7 @@ impl Drive {
     fn finish(&mut self, error: u8) {
         self.error = error;
         self.remaining = 0;
+        self.sector_wait = 0;
         self.offset = 0;
         self.irq |= 2;
         if error != 0 {
@@ -245,6 +265,7 @@ impl Drive {
                 }
                 self.lba = lba;
                 self.remaining = count;
+                self.sector_wait = sector_ticks(disc.media) - 1;
                 self.set_status(6);
                 return;
             }
@@ -269,9 +290,22 @@ impl Drive {
         self.remaining != 0 && self.chcr & START != 0
     }
 
+    // Stop batching before the tick that makes a sector visible to DMA3.
+    pub fn quiet_ticks(&self) -> u32 {
+        if self.transferring() {
+            self.sector_wait
+        } else {
+            u32::MAX
+        }
+    }
+
+    pub fn advance_idle(&mut self, ticks: u32) {
+        self.sector_wait = self.sector_wait.saturating_sub(ticks);
+    }
+
     // True on DMA completion. Disc completion is separate from DMA completion.
     pub fn tick(&mut self, mem: &mut Memory) -> Result<bool, String> {
-        if !self.transferring() {
+        if self.sector_wait != 0 || !self.transferring() {
             return Ok(false);
         }
         if self.offset == 0 && self.command != 9 {
@@ -304,6 +338,10 @@ impl Drive {
             self.remaining -= 1;
             if self.command != 9 {
                 self.lba += 1;
+                if self.remaining != 0 {
+                    self.sector_wait =
+                        sector_ticks(self.disc.as_ref().ok_or("read without disc")?.media) - 1;
+                }
             }
             if self.remaining == 0 {
                 if self.dma_left != 0 {
@@ -424,13 +462,16 @@ mod tests {
         read(&mut d, 6, 29, 3);
         assert!(!d.tick(&mut mem).unwrap());
         dma(&mut d, 0, 512, 2);
+        d.advance_idle(CD_TICKS - 1);
         assert!(!d.tick(&mut mem).unwrap());
         assert_eq!(d.read(0x1f8010b4).unwrap(), 0x10200);
+        d.advance_idle(CD_TICKS - 1);
         assert!(d.tick(&mut mem).unwrap());
         assert_eq!(d.read(0x1f402005).unwrap(), 0x80);
         assert!(!d.interrupt());
         assert_eq!(mem.read::<4>(0x1c0007fe).unwrap(), [29, 29, 30, 30]);
         dma(&mut d, 0x1000, 256, 1);
+        d.advance_idle(CD_TICKS - 1);
         assert!(d.tick(&mut mem).unwrap());
         assert!(!d.interrupt());
         dma(&mut d, 0x1800, 256, 1);
@@ -443,6 +484,37 @@ mod tests {
         assert!(!d.interrupt());
     }
     #[test]
+    fn sector_deadline_survives_snapshot_and_gates_dma_and_irq() {
+        let img = Image::new();
+        let mut machine =
+            crate::Machine::from_iso(&vec![0; crate::ROM_BYTES], &img.0, Some(Media::Dvd)).unwrap();
+        let drive = &mut machine.iop.as_mut().unwrap().drive;
+        dma(drive, 0, 512, 2);
+        read(drive, 6, 29, 2);
+        assert_eq!(drive.quiet_ticks(), DVD_TICKS - 1);
+        drive.advance_idle(DVD_TICKS - 1);
+        assert!(!drive.tick(&mut machine.mem).unwrap());
+        assert_eq!(drive.sectors_read, 1);
+        drive.advance_idle(100);
+        let state = machine.save_state().unwrap();
+        machine.load_state(&state).unwrap();
+
+        let drive = &mut machine.iop.as_mut().unwrap().drive;
+        assert_eq!(drive.quiet_ticks(), DVD_TICKS - 101);
+        drive.advance_idle(DVD_TICKS - 102);
+        assert!(!drive.tick(&mut machine.mem).unwrap());
+        assert_eq!(drive.sectors_read, 1);
+        assert!(!drive.interrupt());
+        assert_eq!(machine.mem.read::<4>(0x1c000800).unwrap(), [0; 4]);
+        drive.advance_idle(1);
+        assert_eq!(drive.quiet_ticks(), 0);
+        assert!(drive.tick(&mut machine.mem).unwrap());
+        assert_eq!(machine.mem.read::<4>(0x1c000800).unwrap(), [30; 4]);
+        assert!(drive.interrupt());
+        assert_eq!(drive.quiet_ticks(), u32::MAX);
+    }
+
+    #[test]
     fn dvd_toc_and_framed_sector() {
         let img = Image::new();
         let mut d = img.drive(Media::Dvd);
@@ -454,6 +526,7 @@ mod tests {
         assert_eq!(mem.read::<4>(0x1c000014).unwrap(), [0, 3, 0, 31]);
         dma(&mut d, 0, 516, 1);
         read(&mut d, 8, 21, 1);
+        d.advance_idle(DVD_TICKS - 1);
         assert!(d.tick(&mut mem).unwrap());
         assert_eq!(mem.read::<4>(0x1c000000).unwrap(), [0x20, 3, 0, 21]);
         assert_eq!(mem.read::<SECTOR>(0x1c00000c).unwrap(), [21; SECTOR]);
@@ -480,12 +553,14 @@ mod tests {
         read(&mut d, 6, 30, 2);
         assert!(!d.tick(&mut mem).unwrap());
         d.write(0x1f402007, 1).unwrap();
+        assert_eq!(d.sector_wait, 0);
         assert!(!d.tick(&mut mem).unwrap());
         assert_eq!(d.error, 0);
         assert_eq!(d.chcr & START, 0);
         assert_eq!(mem.read::<4>(0x1c000800).unwrap(), [0; 4]);
         dma(&mut d, 0x1ffffc, 512, 1);
         read(&mut d, 6, 25, 1);
+        d.advance_idle(CD_TICKS - 1);
         assert!(d.tick(&mut mem).is_err());
         assert_eq!(mem.read::<4>(0x1c1ffffc).unwrap(), [0; 4]);
     }

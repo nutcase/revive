@@ -19,7 +19,8 @@ const STATE_V7: &[u8; 8] = b"RVPS2ST7";
 const STATE_V8: &[u8; 8] = b"RVPS2ST8";
 const STATE_V9: &[u8; 8] = b"RVPS2ST9";
 const STATE_V10: &[u8; 8] = b"RVPS2STA";
-const STATE: &[u8; 8] = b"RVPS2STB";
+const STATE_V11: &[u8; 8] = b"RVPS2STB";
+const STATE: &[u8; 8] = b"RVPS2STC";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -124,6 +125,7 @@ impl Machine {
                         .map(|i| i.sio2.right_stick)
                         .unwrap_or_default(),
                     self.iop.as_ref().map_or(&[][..], |i| i.card.cwd.as_slice()),
+                    self.iop.as_ref().map_or(0, |i| i.drive.sector_wait),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -132,7 +134,8 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.sync_graphics()?;
-        let has_axes = data.starts_with(STATE) || data.starts_with(STATE_V10);
+        let has_cwd = data.starts_with(STATE) || data.starts_with(STATE_V11);
+        let has_axes = has_cwd || data.starts_with(STATE_V10);
         let has_effects = has_axes || data.starts_with(STATE_V9);
         let has_targets = has_effects
             || data.starts_with(STATE_V8)
@@ -171,72 +174,79 @@ impl Machine {
             let mut voices = None;
             let mut effects = None;
             let mut right_stick = [0; 2];
+            let mut sector_wait = 0;
             let mut cwd: &[u8] = &[];
-            let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) = if data
-                .starts_with(STATE_V2)
-            {
-                let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                (
-                    body,
-                    0,
-                    Default::default(),
-                    [0; 2],
-                    0,
-                    0,
-                    0,
-                    Vec::new(),
-                    [0; 2],
-                    None,
-                )
-            } else if has_targets {
-                let (body, ext, audio, targets) = if has_effects {
-                    let (body, ext, audio, targets, tex1, gs_fog, dsp) = if has_axes {
-                        let (v9, axes) = if data.starts_with(STATE) {
-                            let (v10, path) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                            cwd = path;
-                            v10
+            let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
+                if data.starts_with(STATE_V2) {
+                    let body = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    (
+                        body,
+                        0,
+                        Default::default(),
+                        [0; 2],
+                        0,
+                        0,
+                        0,
+                        Vec::new(),
+                        [0; 2],
+                        None,
+                    )
+                } else if has_targets {
+                    let (body, ext, audio, targets) = if has_effects {
+                        let (body, ext, audio, targets, tex1, gs_fog, dsp) = if has_axes {
+                            let (v9, axes) = if has_cwd {
+                                let (v10, path) = if data.starts_with(STATE) {
+                                    let (v11, wait) =
+                                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                                    sector_wait = wait;
+                                    v11
+                                } else {
+                                    codec.deserialize(&raw).map_err(|e| e.to_string())?
+                                };
+                                cwd = path;
+                                v10
+                            } else {
+                                codec.deserialize(&raw).map_err(|e| e.to_string())?
+                            };
+                            right_stick = axes;
+                            v9
                         } else {
                             codec.deserialize(&raw).map_err(|e| e.to_string())?
                         };
-                        right_stick = axes;
-                        v9
+                        effects = dsp;
+                        filter = tex1;
+                        fog = gs_fog;
+                        (body, ext, audio, targets)
+                    } else if data.starts_with(STATE_V8) {
+                        let (body, ext, audio, targets, tex1, gs_fog) =
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        filter = tex1;
+                        fog = gs_fog;
+                        (body, ext, audio, targets)
+                    } else if data.starts_with(STATE_V7) {
+                        let (body, ext, audio, targets, tex1) =
+                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                        filter = tex1;
+                        (body, ext, audio, targets)
                     } else {
                         codec.deserialize(&raw).map_err(|e| e.to_string())?
                     };
-                    effects = dsp;
-                    filter = tex1;
-                    fog = gs_fog;
-                    (body, ext, audio, targets)
-                } else if data.starts_with(STATE_V8) {
-                    let (body, ext, audio, targets, tex1, gs_fog) =
-                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                    filter = tex1;
-                    fog = gs_fog;
-                    (body, ext, audio, targets)
-                } else if data.starts_with(STATE_V7) {
-                    let (body, ext, audio, targets, tex1) =
-                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                    filter = tex1;
-                    (body, ext, audio, targets)
+                    extra = Some(ext);
+                    voices = audio;
+                    write_targets = targets;
+                    body
+                } else if data.starts_with(STATE_V5) {
+                    let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    extra = Some(ext);
+                    voices = audio;
+                    body
+                } else if data.starts_with(STATE_V4) {
+                    let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                    extra = Some(ext);
+                    body
                 } else {
                     codec.deserialize(&raw).map_err(|e| e.to_string())?
                 };
-                extra = Some(ext);
-                voices = audio;
-                write_targets = targets;
-                body
-            } else if data.starts_with(STATE_V5) {
-                let (body, ext, audio) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                extra = Some(ext);
-                voices = audio;
-                body
-            } else if data.starts_with(STATE_V4) {
-                let (body, ext) = codec.deserialize(&raw).map_err(|e| e.to_string())?;
-                extra = Some(ext);
-                body
-            } else {
-                codec.deserialize(&raw).map_err(|e| e.to_string())?
-            };
             let (mut machine, vu0, spr, vif1, busdir, frame, sub): (
                 Self,
                 _,
@@ -337,8 +347,11 @@ impl Machine {
             machine.gs.busdir = busdir;
             machine.gs.frame = frame;
             match (&mut machine.iop, sub) {
-                (Some(iop), Some(sub)) => iop.drive.sub = sub,
-                (None, None) => (),
+                (Some(iop), Some(sub)) => {
+                    iop.drive.sub = sub;
+                    iop.drive.sector_wait = sector_wait;
+                }
+                (None, None) if sector_wait == 0 => (),
                 _ => return Err("Invalid CDVD state".into()),
             }
             machine

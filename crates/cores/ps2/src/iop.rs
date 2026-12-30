@@ -210,7 +210,9 @@ impl Iop {
                 self.dma[5] |= (done & (self.dma[5] >> 16)) << 24;
             }
         }
-        if self.dma[0] & 0x8000 != 0
+        if self.drive.sector_wait != 0 {
+            self.drive.advance_idle(1);
+        } else if self.dma[0] & 0x8000 != 0
             && self.dma[6] & 1 != 0
             && self.drive.transferring()
             && self.drive.tick(mem)?
@@ -238,7 +240,6 @@ impl Iop {
     fn quiet_ticks(&self, limit: u32) -> u32 {
         if self.control[0] & self.control[1] != 0
             || self.cop[13] & 0x400 != 0
-            || self.drive.transferring()
             || self.drive.interrupt()
             || self.sio2.dma[0][2] & (1 << 24) != 0
             || (self.dma[1] | self.dma[5]) & 0xff000000 != 0
@@ -258,6 +259,7 @@ impl Iop {
         limit
             .min(timer4)
             .min(timer5)
+            .min(self.drive.quiet_ticks())
             .min(self.sound.quiet_ticks())
             .min(self.usb.quiet_ticks())
     }
@@ -269,6 +271,7 @@ impl Iop {
         *phase = elapsed % divisor;
         *count += elapsed / divisor;
         self.timer[0] = self.timer[0].wrapping_add(ticks);
+        self.drive.advance_idle(ticks);
         self.usb.advance_idle(ticks);
         self.sound.advance_idle(ticks);
     }
