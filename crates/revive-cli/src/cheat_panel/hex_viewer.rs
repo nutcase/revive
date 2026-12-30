@@ -77,11 +77,12 @@ impl HexViewerState {
         }
 
         let row_height = 16.0;
-        let mut scroll_area = egui::ScrollArea::vertical()
+        let mut scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .max_height(ui.available_height());
         if let Some(row) = self.scroll_to_row.take() {
-            scroll_area = scroll_area.vertical_scroll_offset(row as f32 * row_height);
+            scroll_area = scroll_area
+                .vertical_scroll_offset(row as f32 * (row_height + ui.spacing().item_spacing.y));
         }
 
         scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
@@ -121,7 +122,7 @@ impl HexViewerState {
                         .unwrap_or(' ');
                     append_text(&mut job, &ch.to_string(), &mono, COLOR_ASCII);
                 }
-                ui.label(job);
+                ui.add(egui::Label::new(job).extend());
             }
         });
     }

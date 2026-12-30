@@ -43,6 +43,24 @@ struct Options {
     select_rom: bool,
 }
 
+fn ps2_render_scale() -> revive_core::Ps2RenderScale {
+    use revive_core::Ps2RenderScale;
+    match std::env::var("REVIVE_PS2_SCALE").as_deref() {
+        Ok("2x1") => Ps2RenderScale::Horizontal2x,
+        Ok("2") => Ps2RenderScale::Double,
+        _ => Ps2RenderScale::Native,
+    }
+}
+
+fn ps2_filter(scale: revive_core::Ps2RenderScale, filter: Option<&str>) -> wgpu_game::RgbFilter {
+    match (scale, filter) {
+        (revive_core::Ps2RenderScale::Native, None | Some("fxaa-cas")) => {
+            wgpu_game::RgbFilter::FxaaCas
+        }
+        _ => wgpu_game::RgbFilter::Cubic,
+    }
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err}");
@@ -137,10 +155,10 @@ where
 fn print_usage() {
     println!("Usage:");
     println!(
-        "  revive [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|n64] [--cheats file.json] [--no-audio]"
+        "  revive [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|ps2|n64] [--cheats file.json] [--no-audio]"
     );
     println!(
-        "  revive run [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|n64] [--cheats file.json] [--no-audio]"
+        "  revive run [rom] [--system nes|snes|sg1000|sms|megadrive|pce|gb|gbc|gba|ps1|ps2|n64] [--cheats file.json] [--no-audio]"
     );
     println!("  revive --select");
     println!();
@@ -183,6 +201,10 @@ fn select_rom_path() -> Option<PathBuf> {
             SystemKind::PlayStation.dialog_extensions(),
         )
         .add_filter(
+            SystemKind::PlayStation2.label(),
+            SystemKind::PlayStation2.dialog_extensions(),
+        )
+        .add_filter(
             SystemKind::Nintendo64.label(),
             SystemKind::Nintendo64.dialog_extensions(),
         )
@@ -192,6 +214,24 @@ fn select_rom_path() -> Option<PathBuf> {
             SystemKind::GameBoyAdvance.dialog_extensions(),
         )
         .pick_file()
+}
+
+#[derive(Default)]
+struct NativeFrame {
+    width: usize,
+    pixels: Vec<u8>,
+}
+
+impl NativeFrame {
+    fn update(&mut self, width: usize, rgb: &[u8]) -> bool {
+        if self.width == width && self.pixels == rgb {
+            return false;
+        }
+        self.width = width;
+        self.pixels.clear();
+        self.pixels.extend_from_slice(rgb);
+        true
+    }
 }
 
 fn run_sdl_loop(
@@ -241,10 +281,18 @@ fn run_sdl_loop(
         frame_width,
         frame_height,
         PANEL_WIDTH_DEFAULT as u32,
+        if core.system() == SystemKind::PlayStation2 {
+            ps2_filter(
+                ps2_render_scale(),
+                std::env::var("REVIVE_PS2_FILTER").ok().as_deref(),
+            )
+        } else {
+            crate::wgpu_game::RgbFilter::Nearest
+        },
     )?;
     if matches!(
         core.system(),
-        SystemKind::PlayStation | SystemKind::Nintendo64
+        SystemKind::PlayStation | SystemKind::PlayStation2 | SystemKind::Nintendo64
     ) {
         render_state.set_display_aspect((4, 3));
     }
@@ -258,8 +306,21 @@ fn run_sdl_loop(
     let mut hud_toast = HudToast::default();
     let mut prev_panel_visible = cheat_panel.is_visible();
     let input_debug = std::env::var_os("REVIVE_INPUT_DEBUG").is_some();
-    let mut front_retry_frames = 12u8;
+    // Retrying for 12 emulated fields would steal focus for several seconds
+    // during a slow PS2 boot. The window was already raised at creation.
+    let mut front_retry_frames = if core.system() == SystemKind::PlayStation2 {
+        0
+    } else {
+        12u8
+    };
+    if let CoreInstance::PlayStation2(ps2) = core {
+        ps2.set_render_scale(ps2_render_scale())?;
+    }
+    let mut ps2_status = String::new();
+    let started = std::time::Instant::now();
     let mut core_changed = true;
+    let mut uploaded_ps2_frame = None;
+    let mut native_ps2_frame = NativeFrame::default();
     let mut was_paused = false;
     let mut profiler = FrameProfiler::from_env();
     let mut pending_event = None;
@@ -314,12 +375,79 @@ fn run_sdl_loop(
         } else {
             game_input.sync(core, &event_pump, &mut input_state, &cheat_panel.controls);
         }
+        if let CoreInstance::PlayStation2(ps2) = core {
+            if ps2.take_audio_reset() {
+                native_ps2_frame.pixels.clear();
+                // Flush pre-load PCM like a pause, before the first slice can yield.
+                audio.update(&sdl, core, true);
+                frame_clock.reset();
+            }
+        }
         let core_started = profiler.start();
         core_changed |= apply_cheats(core, &cheats);
-        let paused = cheat_panel.is_paused();
+        let mut paused = cheat_panel.is_paused()
+            || matches!(core, CoreInstance::PlayStation2(ps2) if ps2.fault().is_some());
         if !paused {
-            core.step_frame()?;
-            core_changed = true;
+            if let CoreInstance::PlayStation2(ps2) = core {
+                // Pump events during the interpreter's long fields. Presentation
+                // and frame pacing still happen only at a field boundary.
+                // Several short slices can fit between input polls. Stop
+                // immediately at a field boundary, fault or long slice.
+                let poll = std::time::Instant::now();
+                let result = loop {
+                    match ps2.step_slice() {
+                        Ok(false) if poll.elapsed() < std::time::Duration::from_millis(2) => {
+                            continue
+                        }
+                        result => break result,
+                    }
+                };
+                match result {
+                    Ok(false) => {
+                        profiler.end(Stage::Core, core_started);
+                        continue;
+                    }
+                    Ok(true) => {}
+                    Err(error) if ps2.fault().is_some() => {
+                        eprintln!("PS2 stopped: {error}");
+                        paused = true;
+                        hud_toast.show("PS2 stopped. Load a state to resume.");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                let status = if let Some(error) = ps2.fault() {
+                    format!(" - Stopped (load a state) - {error}")
+                } else if ps2.halted() {
+                    " - BREAK".to_owned()
+                } else if ps2.waiting_for_video() {
+                    format!(
+                        " - Booting ({}s, {} sectors read)",
+                        started.elapsed().as_secs(),
+                        ps2.sectors_read()
+                    )
+                } else {
+                    String::new()
+                };
+                if status != ps2_status {
+                    window.set_title(&format!("{window_title}{status}"))?;
+                    ps2_status = status;
+                }
+                // Even a repeated field can have fresh EE memory and audio.
+                cheat_panel.invalidate_memory();
+                let frame = ps2.enhanced_frame_id();
+                if let Some(id) = frame {
+                    native_ps2_frame.pixels.clear();
+                    core_changed |= uploaded_ps2_frame != Some(id);
+                } else {
+                    // Native pixels may change mid-packet without advancing
+                    // the GS frame counter. Compare the actual scanout.
+                    let view = ps2.frame();
+                    core_changed |= native_ps2_frame.update(view.width, view.data);
+                }
+            } else {
+                core.step_frame()?;
+                core_changed = true;
+            }
         }
         core_changed |= apply_cheats(core, &cheats);
 
@@ -336,12 +464,21 @@ fn run_sdl_loop(
         redraw_requested |= core_changed;
         if core_changed && !minimized {
             render_state.upload_core_frame(core, &mut window, cheat_panel.is_visible());
+            if let CoreInstance::PlayStation2(ps2) = core {
+                uploaded_ps2_frame = ps2.enhanced_frame_id();
+            }
             cheat_panel.invalidate_memory();
             core_changed = false;
         }
 
         profiler.end(Stage::Upload, upload_started);
-        let presented = !minimized && (!paused || redraw_requested || repaint.due());
+        let presented = !minimized
+            && (redraw_requested
+                || (!paused
+                    && (!matches!(core, CoreInstance::PlayStation2(_))
+                        || cheat_panel.is_visible()
+                        || hud_toast.is_visible()))
+                || repaint.due());
         if presented {
             redraw_requested = false;
             repaint.begin_frame();
@@ -417,7 +554,9 @@ fn run_sdl_loop(
             front_retry_frames -= 1;
         }
         let wait_started = profiler.start();
-        if cheat_panel.is_paused() {
+        if cheat_panel.is_paused()
+            || matches!(core, CoreInstance::PlayStation2(ps2) if ps2.fault().is_some())
+        {
             // Immediate egui animation requests must not turn pause into a
             // busy loop. Pace actual redraws at the native frame rate.
             if presented {
@@ -431,6 +570,11 @@ fn run_sdl_loop(
                 repaint.wait_timeout(minimized)
             };
             pending_event = event_pump.wait_event_timeout(timeout);
+            if matches!(core, CoreInstance::PlayStation2(_)) {
+                frame_clock.reset();
+            }
+        } else if matches!(core, CoreInstance::PlayStation2(ps2) if !ps2.halted()) {
+            frame_clock.wait_ps2_field();
         } else {
             frame_clock.wait();
         }
@@ -442,15 +586,34 @@ fn run_sdl_loop(
 }
 
 fn apply_cheats(core: &mut CoreInstance, cheats: &CheatManager) -> bool {
+    // PS2 can pause between slices or fault during a field. Only freeze
+    // at a field boundary, both before and after running the guest.
+    if matches!(core, CoreInstance::PlayStation2(ps2) if !ps2.at_field_start() || ps2.fault().is_some())
+    {
+        return false;
+    }
     let mut changed = false;
     for entry in cheats.enabled_entries() {
         let offset = entry.offset as usize;
-        if core
-            .read_memory(&entry.region)
-            .and_then(|bytes| bytes.get(offset))
-            != Some(&entry.value)
+        if !entry.width.fits(entry.value)
+            || (entry.width != revive_cheat::Width::Byte
+                && core.system() != SystemKind::PlayStation2)
         {
-            changed |= core.write_memory_byte(&entry.region, offset, entry.value);
+            continue;
+        }
+        let bytes = entry.value.to_le_bytes();
+        let bytes = &bytes[..entry.width.len_bytes()];
+        // Reject a truncated range before writing even the first byte.
+        let Some(current) = core
+            .read_memory(&entry.region)
+            .and_then(|ram| ram.get(offset..)?.get(..bytes.len()))
+        else {
+            continue;
+        };
+        if current != bytes {
+            for (i, &byte) in bytes.iter().enumerate() {
+                changed |= core.write_memory_byte(&entry.region, offset + i, byte);
+            }
         }
     }
     changed
@@ -480,6 +643,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ps2_defaults_to_fxaa_cas_only_at_native_scale() {
+        use revive_core::Ps2RenderScale::{Double, Horizontal2x, Native};
+        use wgpu_game::RgbFilter::{Cubic, FxaaCas};
+        assert!(matches!(ps2_filter(Native, None), FxaaCas));
+        assert!(matches!(ps2_filter(Native, Some("fxaa-cas")), FxaaCas));
+        assert!(matches!(ps2_filter(Native, Some("off")), Cubic));
+        for scale in [Horizontal2x, Double] {
+            assert!(matches!(ps2_filter(scale, None), Cubic));
+            assert!(matches!(ps2_filter(scale, Some("fxaa-cas")), Cubic));
+        }
+    }
+
+    #[test]
+    fn native_frame_skips_only_identical_scanouts() {
+        let mut last = NativeFrame::default();
+        assert!(last.update(2, &[0; 6]));
+        assert!(!last.update(2, &[0; 6]));
+        assert!(last.update(1, &[0; 6]));
+        assert!(last.update(1, &[0, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
     fn session_flushes_battery_on_success_and_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.nes");
@@ -506,6 +691,119 @@ mod tests {
             }
             assert_eq!(std::fs::read(&save).unwrap()[0], value);
         }
+    }
+
+    fn check_ps2_cheats(core: &mut CoreInstance) {
+        use revive_cheat::Width;
+        crate::cheat_panel::tests::check_ps2_panel(core);
+        let len = 32 * 1024 * 1024;
+        let region = &core.memory_regions()[0];
+        assert!(region.writable && region.id == "ram" && region.len == len);
+        assert!(!core.write_memory_byte("ram", len, 0));
+        assert!(core.read_memory("bios").is_none());
+        assert!(!core.write_memory_byte("bios", 0, 0));
+        let offset = len - 8;
+        let original = core.read_memory("ram").unwrap()[offset..].to_vec();
+        let mut cheats = CheatManager::new();
+        cheats.add_value("ram", offset as u32, Width::Word, 0x89abcdef, "word".into());
+        cheats.add_value(
+            "ram",
+            (offset + 4) as u32,
+            Width::Half,
+            0x1234,
+            "half".into(),
+        );
+        cheats.add("ram", (offset + 6) as u32, 42, "byte".into());
+        cheats.add_value(
+            "ram",
+            (offset + 7) as u32,
+            Width::Half,
+            0xbeef,
+            "truncated".into(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cheats.json");
+        cheats.save_to_file(&path).unwrap();
+        let paths = CheatPaths::resolve(Some(&path), core.system(), Path::new("disc.iso"));
+        let mut cheats = paths.load(true).unwrap();
+        assert!(apply_cheats(core, &cheats));
+        assert_eq!(
+            &core.read_memory("ram").unwrap()[offset..],
+            &[0xef, 0xcd, 0xab, 0x89, 0x34, 0x12, 42, original[7]]
+        );
+        assert!(!apply_cheats(core, &cheats));
+        let mut search = revive_cheat::CheatSearch::new(len);
+        search.set_width(Width::Word);
+        search.apply_filter(
+            revive_cheat::SearchFilter::Equal(0x89abcdef),
+            core.read_memory("ram").unwrap(),
+        );
+        core.write_memory_byte("ram", offset, 0);
+        search.apply_filter(
+            revive_cheat::SearchFilter::Decreased,
+            core.read_memory("ram").unwrap(),
+        );
+        assert_eq!(search.candidate_count(), 1);
+        assert_eq!(search.candidate(0), Some(offset as u32));
+        assert!(apply_cheats(core, &cheats));
+        cheats.entries[0].enabled = false;
+        core.write_memory_byte("ram", offset, 0);
+        assert!(!apply_cheats(core, &cheats));
+        for (i, byte) in original.into_iter().enumerate() {
+            core.write_memory_byte("ram", offset + i, byte);
+        }
+    }
+
+    #[test]
+    fn ps2_cheats_roundtrip_freeze_and_reject_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let mut disc = vec![0; 17 * 2048];
+        let pvd = &mut disc[16 * 2048..];
+        pvd[..7].copy_from_slice(b"\x01CD001\x01");
+        pvd[80] = 17;
+        pvd[87] = 17;
+        pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+        std::fs::write(&iso, disc).unwrap();
+        std::fs::write(
+            dir.path().join("OpenPS2BIOS-0.8-revive-v2.bin"),
+            vec![0; 4 * 1024 * 1024],
+        )
+        .unwrap();
+        let mut core = CoreInstance::load_rom(&iso, None).unwrap();
+        check_ps2_cheats(&mut core);
+        let CoreInstance::PlayStation2(ps2) = &mut core else {
+            unreachable!()
+        };
+        assert!(!ps2.step_slice().unwrap());
+        let mut cheats = CheatManager::new();
+        let old = core.read_memory("ram").unwrap()[0];
+        cheats.add("ram", 0, !old, "mid-field".into());
+        assert!(!apply_cheats(&mut core, &cheats));
+        assert_eq!(core.read_memory("ram").unwrap()[0], old);
+    }
+
+    #[test]
+    #[ignore = "requires a local PS2 ISO and slot 1"]
+    fn local_ps2_cheats() {
+        let iso = std::env::var_os("REVIVE_PS2_TEST_ISO").unwrap();
+        let mut core = CoreInstance::load_rom(Path::new(&iso), None).unwrap();
+        // Cargo starts tests in the crate directory. Run this opt-in test alone.
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let loaded = core.load_state_from_slot(1);
+        std::env::set_current_dir(old).unwrap();
+        loaded.unwrap();
+        // A real slot may resume between slices. The frontend only
+        // freezes RAM at field boundaries, so finish the partial field.
+        let CoreInstance::PlayStation2(ps2) = &mut core else {
+            unreachable!()
+        };
+        if !ps2.at_field_start() {
+            ps2.step_frame().unwrap();
+            assert!(ps2.at_field_start());
+        }
+        check_ps2_cheats(&mut core);
     }
 
     #[test]

@@ -380,6 +380,8 @@ fn gameboy_button_mask(button: VirtualButton) -> Option<u8> {
         | VirtualButton::Mode
         | VirtualButton::L2
         | VirtualButton::R2
+        | VirtualButton::L3
+        | VirtualButton::R3
         | VirtualButton::CUp
         | VirtualButton::CDown
         | VirtualButton::CLeft
@@ -406,6 +408,8 @@ fn gameboy_advance_button_mask(button: VirtualButton) -> Option<u16> {
         | VirtualButton::Mode
         | VirtualButton::L2
         | VirtualButton::R2
+        | VirtualButton::L3
+        | VirtualButton::R3
         | VirtualButton::CUp
         | VirtualButton::CDown
         | VirtualButton::CLeft

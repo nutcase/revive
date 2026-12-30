@@ -14,6 +14,7 @@ pub enum SystemKind {
     GameBoyColor,
     GameBoyAdvance,
     PlayStation,
+    PlayStation2,
     Nintendo64,
 }
 
@@ -128,6 +129,16 @@ const PLAYSTATION_INFO: SystemInfo = SystemInfo {
     frame_rate_hz: 60.0, // Nominal; the active core supplies the actual NTSC/PAL rate.
 };
 
+const PLAYSTATION2_INFO: SystemInfo = SystemInfo {
+    kind: SystemKind::PlayStation2,
+    label: "PlayStation 2",
+    storage_dir: "ps2",
+    state_extension: "ps2st",
+    rom_extensions: &["iso"],
+    dialog_extensions: &["iso"],
+    frame_rate_hz: 60_000.0 / 1_001.0,
+};
+
 const NINTENDO64_INFO: SystemInfo = SystemInfo {
     kind: SystemKind::Nintendo64,
     label: "Nintendo 64",
@@ -138,7 +149,7 @@ const NINTENDO64_INFO: SystemInfo = SystemInfo {
     frame_rate_hz: 60.0, // Active cartridge determines NTSC/PAL rate.
 };
 
-pub const ALL_SYSTEMS: [SystemKind; 11] = [
+pub const ALL_SYSTEMS: [SystemKind; 12] = [
     SystemKind::Nes,
     SystemKind::Snes,
     SystemKind::Sg1000,
@@ -149,12 +160,13 @@ pub const ALL_SYSTEMS: [SystemKind; 11] = [
     SystemKind::GameBoyColor,
     SystemKind::GameBoyAdvance,
     SystemKind::PlayStation,
+    SystemKind::PlayStation2,
     SystemKind::Nintendo64,
 ];
 
 pub const ROM_EXTENSIONS: &[&str] = &[
     "nes", "sfc", "smc", "sg", "sg1000", "sms", "mk3", "md", "gen", "genesis", "pce", "gb", "gbc",
-    "gba", "bin", "cue", "zip", "z64", "n64", "v64",
+    "gba", "bin", "cue", "zip", "iso", "z64", "n64", "v64",
 ];
 
 impl SystemKind {
@@ -162,6 +174,7 @@ impl SystemKind {
         match input.trim().to_ascii_lowercase().as_str() {
             "auto" => None,
             "n64" | "nintendo64" | "nintendo-64" => Some(Self::Nintendo64),
+            "ps2" | "playstation2" | "playstation-2" => Some(Self::PlayStation2),
             "ps1" | "psx" | "playstation" => Some(Self::PlayStation),
             "nes" | "fc" | "famicom" => Some(Self::Nes),
             "snes" | "sfc" | "super-famicom" | "superfamicom" => Some(Self::Snes),
@@ -193,6 +206,7 @@ impl SystemKind {
             Self::GameBoyColor => &GAME_BOY_COLOR_INFO,
             Self::GameBoyAdvance => &GAME_BOY_ADVANCE_INFO,
             Self::PlayStation => &PLAYSTATION_INFO,
+            Self::PlayStation2 => &PLAYSTATION2_INFO,
             Self::Nintendo64 => &NINTENDO64_INFO,
         }
     }
@@ -249,6 +263,8 @@ pub enum VirtualButton {
     CDown,
     CLeft,
     CRight,
+    L3,
+    R3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

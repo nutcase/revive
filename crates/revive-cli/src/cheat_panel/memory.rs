@@ -8,9 +8,9 @@ pub struct MemoryWrite {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct MemorySnapshot {
+pub struct MemorySnapshot<'a> {
     segments: Vec<MemorySegment>,
-    data: Vec<u8>,
+    data: std::borrow::Cow<'a, [u8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,19 +22,33 @@ struct MemorySegment {
     writable: bool,
 }
 
-impl MemorySnapshot {
+impl<'a> MemorySnapshot<'a> {
+    // A single contiguous region can be inspected without a per-frame copy.
+    pub fn borrow_region(core: &'a CoreInstance) -> Option<Self> {
+        let regions = core.memory_regions();
+        if regions.len() != 1 {
+            return None;
+        }
+        let region = regions.into_iter().next()?;
+        let bytes = core.read_memory(region.id)?;
+        Some(Self {
+            segments: vec![segment_from_region(region, 0, bytes.len())],
+            data: bytes.into(),
+        })
+    }
+
     pub fn capture_into(&mut self, core: &CoreInstance) {
         self.segments.clear();
-        self.data.clear();
+        let data = self.data.to_mut();
+        data.clear();
         let regions = core.memory_regions();
-        self.data
-            .reserve(regions.iter().map(|region| region.len).sum());
+        data.reserve(regions.iter().map(|region| region.len).sum());
         for region in regions {
             let Some(bytes) = core.read_memory(region.id) else {
                 continue;
             };
-            let start = self.data.len();
-            self.data.extend_from_slice(bytes);
+            let start = data.len();
+            data.extend_from_slice(bytes);
             self.segments
                 .push(segment_from_region(region, start, bytes.len()));
         }
@@ -57,6 +71,15 @@ impl MemorySnapshot {
             let local = offset.checked_sub(segment.start)?;
             (local < segment.len).then_some((segment, local))
         })
+    }
+
+    pub(crate) fn writable_range(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Option<(&'static str, usize)> {
+        let (segment, local) = self.segment_for_combined_offset(offset)?;
+        (segment.writable && len <= segment.len - local).then_some((segment.id, local))
     }
 
     pub(crate) fn write_for_combined_offset(

@@ -30,6 +30,7 @@ mappers, PPU/video timing, APU/audio timing, and cheat or RAM search tools.
 | Game Boy Advance | `gba`, `gameboyadvance`, `game-boy-advance`, `gameboy-advance` | `.gba` |
 | Nintendo 64 | `n64`, `nintendo64`, `nintendo-64` | `.z64`, `.n64`, `.v64` |
 | PlayStation | `ps1`, `psx`, `playstation` | `.cue`, `.zip` containing one CUE and its tracks; raw `.bin` requires `--system ps1` |
+| PlayStation 2 (experimental) | `ps2`, `playstation2`, `playstation-2` | `.iso` with a [local Revive BIOS](#playstation-2-experimental) |
 
 NES / Famicom games use FirebrandX's [Smooth V2 (FBX)](https://www.firebrandx.com/nespalettes.html)
 palette by default. The 64 colors are built into the NES core.
@@ -68,6 +69,7 @@ crates/cores/mastersystem
 crates/cores/megadrive
 crates/cores/pce
 crates/cores/ps1
+crates/cores/ps2
 crates/cores/n64
 crates/cores/gameboy/core
 crates/cores/gameboy/gb
@@ -190,8 +192,9 @@ never selects another device on its own. Use `--no-audio` to skip all attempts.
 
 Revive feeds SDL the core's native PCM (32 kHz stereo on SNES). SDL converts
 it to the playback device's format. Queue limits use the input PCM rate.
-Playback initially buffers 50 ms, increasing up to 100 ms if scheduling
-stalls empty the queue. Pausing and recovery also refill before resuming.
+Playback initially buffers 50 ms. If scheduling stalls empty the queue,
+PS2 keeps the same refill threshold and other systems increase it up to
+100 ms. Pausing and recovery also refill before resuming.
 Brief frame overruns retain the original cadence so they do not accumulate into
 an audio deficit. Set `REVIVE_AUDIO_DEBUG=1` to log underruns and buffer overflows. An opt-in
 real-device diagnostic uses a temporary save directory (run it on its own):
@@ -203,7 +206,12 @@ REVIVE_AUDIO_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
 
 `REVIVE_AUDIO_TEST_FRAMES` overrides the default 900 frames. Set
 `REVIVE_AUDIO_TEST_MUTE=1` to run the diagnostic silently through the default
-audio device. Avoid concurrent builds during the measurement.
+audio device. For PS2, set `REVIVE_AUDIO_TEST_PS2_SLOT` to a slot number
+to start from an existing snapshot under the workspace root. Use an
+absolute `REVIVE_PS2_BIOS` path. The diagnostic follows the GUI's PS2 scale
+and field pacing. It reports the median and 95th percentile of the SDL queue
+before each feed during playback. Device latency is additional.
+Avoid concurrent builds during the measurement.
 
 ## ROM Detection
 
@@ -219,6 +227,7 @@ Revive detects systems from file extensions.
 - `.gbc`: Game Boy Color
 - `.gba`: Game Boy Advance
 - `.z64`, `.n64`, `.v64`: Nintendo 64
+- `.iso`: experimental PlayStation 2 data discs
 - `.bin`: Mega Drive only when a `SEGA` header is present
 
 If detection fails, pass `--system` explicitly.
@@ -255,7 +264,7 @@ An unsuccessful save leaves the previous bindings active.
 
 #### Default assignments
 
-All 11 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
+All 12 systems accept simultaneous keyboard, numeric keypad and SDL3 gamepad
 input for player 1. The first available gamepad connects automatically. You
 can unplug it and reconnect during play. The keyboard works without a pad.
 Losing focus or typing in the cheat panel releases game input.
@@ -272,7 +281,7 @@ physical positions. Start and Back map to Start and Select where available.
 | SG-1000, Master System | 1 | 2 | — | — | |
 | Mega Drive | B | C | A | Y | Shoulders for X/Z, Back for Mode |
 | PC Engine | II | I | — | — | Start for Run |
-| PlayStation | Cross | Circle | Square | Triangle | Shoulders for L1/R1, triggers for L2/R2 |
+| PS1, PS2 | Cross | Circle | Square | Triangle | Shoulders for L1/R1, triggers for L2/R2 |
 | N64 | A | — | B | — | Shoulders for L/R, left trigger for Z, right stick for C |
 
 On a **numeric keypad**, use `8` / `2` / `4` / `6` for up, down, left and right.
@@ -288,7 +297,7 @@ number row and keypad digits work with the save and load shortcuts above.
 | SG-1000, Master System | 1 | 2 | |
 | Mega Drive | A | B | `+` for C, `/` `-` `*` for X/Y/Z, decimal for Mode |
 | PC Engine | I | II | |
-| PlayStation | Circle | Cross | `+` and `-` for Triangle/Square, `/` and `*` for L1/R1, hold Option (Alt) with those keys for L2/R2 |
+| PS1, PS2 | Circle | Cross | `+` and `-` for Triangle/Square, `/` and `*` for L1/R1, hold Option (Alt) with those keys for L2/R2 |
 | N64 | A | B | Directions move the stick. Hold `+` for C buttons or `-` for D-pad directions. Decimal for Z, `/` and `*` for L/R |
 
 ### Keyboard
@@ -400,8 +409,8 @@ cheats/snes/Super F1 Circus Gaiden (Japan)/cheats.json
 cheats/megadrive/Sonic The Hedgehog/cheats.json
 ```
 
-If `--cheats <path>` is specified, that path is used instead. If an old
-`cheats/<rom>.json` file exists, Revive uses it as a load fallback.
+If `--cheats <path>` is specified, that path is used instead. Systems other than PS2 also
+look for an old `cheats/<rom>.json` file as a fallback.
 
 ## Cheat JSON Format
 
@@ -430,6 +439,7 @@ Main region IDs:
 - Game Boy: `wram`, `vram`, `oam`, `hram`, `cart_ram`
 - Game Boy Color: `wram`, `vram`, `oam`, `hram`, `cart_ram`
 - Game Boy Advance: `ewram`, `iwram`, `pram`, `vram`, `oam`
+- PlayStation 2: `ram` (32 MiB EE main RAM, little-endian)
 - Nintendo 64: `rdram` (guest big-endian byte addresses)
 
 Game Boy / Game Boy Color `cart_ram` appears only when the cartridge exposes
@@ -439,8 +449,9 @@ backup RAM.
 
 Each game has a directory under the current working directory. The SHA-256
 digest separates different games with the same filename. Revive uses the
-cartridge contents (normalized byte order on N64 and no copier header on SNES)
-or the disc layout and ordered track contents for a PS1 CUE or ZIP.
+cartridge contents (normalized byte order on N64 and no copier header on SNES),
+the disc layout and ordered track contents for a PS1 CUE or ZIP,
+or the complete ISO for PS2.
 
 ```text
 states/<system>/<rom-stem>/<sha256>/slot<N>.<ext>
@@ -458,13 +469,14 @@ states/<system>/<rom-stem>/<sha256>/slot<N>.<ext>
 | gbc | .gbcst |
 | gba | .gbas |
 | ps1 | .psst |
+| ps2 | .ps2st |
 | n64 | .n64st |
 
 Revive writes slots atomically and checks the game identity and checksum
 before restoring a new-format slot. Loading while paused restores the saved
 image. Older builds cannot read the new format.
 
-If the new slot is missing, Revive looks for older files in these locations.
+Except on PS2, Revive also checks these older locations for missing slots.
 Saving again writes to the new directory and keeps the old file intact.
 
 ```text
@@ -483,9 +495,10 @@ Older PC Engine snapshots omit BRAM, so loading one preserves the current BRAM.
 NES, GB, GBC and GBA use a sibling `.sav` when the cartridge has backup
 storage. SNES uses `.srm` and PC Engine HuCards use `.sav` and `.brm`.
 If another cartridge owns that file, Revive uses `cartridge.<ext>` in
-the game's slot directory. PS1 uses `memory-card.mcd` and N64 uses
-`cartridge.srm` in their slot directories. Changes to those two files are
-flushed every 60 emulated frames. Exit normally to flush pending saves.
+the game's slot directory. PS1 uses `memory-card.mcd`, PS2 uses
+`memory-card.ps2mc` and N64 uses `cartridge.srm` in their slot directories.
+Revive flushes changes every 60 emulated frames (fields for PS2). Exit
+normally to flush pending saves.
 
 **When upgrading games with duplicate names**, open the game that owns each
 older battery save or memory card first. Load its old slots first as well.
@@ -517,7 +530,7 @@ frontend that selects the right core for one ROM and presents a common UI.
 
 `revive-core` hides emulator-specific differences behind adapters. The
 `CoreInstance` enum wraps NES, SNES, SG-1000, Master System, Mega Drive, PC
-Engine, Game Boy/Color, GBA, PlayStation, and Nintendo 64 implementations,
+Engine, Game Boy/Color, GBA, PlayStation, PlayStation 2, and Nintendo 64 implementations,
 and exposes only the common
 operations to the CLI.
 
@@ -661,6 +674,140 @@ audio/video, save states and reopening:
 cargo test -p ps1-core -p revive-core -p revive-cli
 REVIVE_PS1_TEST_ROM="roms/ps1/Momotarou Densetsu (Japan).zip" \
   cargo test -p revive-core --test ps1_local_disc -- --ignored --nocapture
+```
+
+## PlayStation 2 (experimental)
+
+Use the [Revive OpenPS2BIOS build instructions](crates/cores/ps2/README.md#digital-pad-and-diagnostic-menu).
+Name the current build `OpenPS2BIOS-0.8-revive-v2.bin`. Revive looks for
+this file next to the ISO first, then in `roms/ps2/` under the working
+directory. Rebuild older firmware with the current patch so discs can
+load their own sound driver. Renaming the older file will not update it.
+Neither firmware nor disc images ship with Revive.
+
+Extract compressed discs to ISO first. Select the ISO in the file picker
+or run the release build directly.
+
+```sh
+cargo run --release -- "roms/ps2/RetroRegen-0.1.10.iso"
+cargo run --release -- "roms/ps2/Kingdom Hearts - Final Mix (Japan).iso"
+```
+
+Save states require the exact BIOS used to create them. Set
+`REVIVE_PS2_BIOS` to the path of a raw 4 MiB ROM0 to override automatic
+selection when loading a state made with a different build.
+
+Kingdom Hearts Final Mix (Japan) has been tested through New Game,
+the opening movie and the first movement tutorial with this BIOS.
+Press Circle (X key) to dismiss the instructions and use the left stick
+or arrow keys to move. The tutorial floor and character shadow are visible.
+Some surfaces still have incorrect shading or textures. Later areas and full
+audio have not been verified. Boot, movies and 3D scenes can run below real
+time on Apple Silicon. The title bar shows elapsed time and sectors read
+during startup. The GUI polls input between instruction batches and scales
+PS2 video to 4:3 with bicubic filtering on the GPU. The GUI defaults to
+native (1×) PS2 resolution to reduce CPU and memory usage. The GS and VU1
+each run on a separate worker. Set `REVIVE_PS2_SCALE` before launching Revive
+to select the sample grid. All modes display at 4:3.
+
+| Value | Rendering | Example frame | Extra workers |
+|---|---|---|---|
+| `1` (default) | Native | 512×447 | 0 |
+| `2x1` | Horizontal 2× | 1024×447 | 2 |
+| `2` | Horizontal and vertical 2× | 1024×894 | 4 |
+
+Each additional worker rasterizes an independent color and depth sample.
+Guest VRAM stays at native resolution for readback and save states. Textures
+and video retain their original detail. Both enhanced modes display each
+image one field later (about 17 ms at 60 Hz) to overlap rendering with
+emulation. Loading a state preserves the selected scale and shows the native
+frame until the first enhanced image is ready. Unsupported
+texture formats can leave missing surfaces.
+
+At native PS2 resolution, FXAA and contrast adaptive sharpening (CAS) run
+by default on the GPU before bicubic scaling. They affect the whole frame,
+including text, without adding a field of buffering. Set `REVIVE_PS2_FILTER=off`
+for bicubic scaling alone. Unset the variable or set it to `fxaa-cas` to
+restore the default. Both enhanced scales ignore this option.
+
+Set `REVIVE_PERF=1` to log timings every 300 frames.
+
+On guest execution errors, Revive stops emulation and shows
+the error in the title bar. Load an earlier slot to resume or press Escape
+to quit. Saving a slot while stopped by an error is disabled.
+
+| PS2 action | Keyboard | SDL gamepad |
+| --- | --- | --- |
+| Left stick | Arrow keys or numeric keypad | Left stick |
+| Right stick | I / J / K / L (up / left / down / right) | Right stick |
+| L3 / R3 | C / V or Option (Alt) + keypad − / + | Left / right stick click |
+| D-pad | Arrow keys or numeric keypad | D-pad |
+| Start / Select | Enter or Space / Shift or Backspace | Start / Back |
+| Cross / Circle | Z / X | Bottom / right |
+| Square / Triangle | A / S | Left / top |
+| L1 / R1 | Q / W | Shoulders |
+| L2 / R2 | E / R | Triggers |
+
+Use F2 to pause and edit keypad and gamepad assignments. Save writes
+`config/controls/ps2.json`. Escape closes the panel or quits when it is closed.
+The Gamepad tab shows both sticks after deadzone correction. X increases
+to the right and Y increases downwards. Both axes read zero at rest.
+Games using SIO2 can poll both analog sticks on the first pad.
+The gamepad D-pad and both sticks operate independently. Arrow keys and
+numeric keypad directions also supply full stick deflection when the
+physical left stick is centered. Button pressure is
+either zero or full. Rumble is unavailable.
+
+Press `Tab` and open **Cheat Search**. Choose 8, 16 or 32 bits, enter a
+decimal value or a hexadecimal value prefixed with `0x`, and click **Apply**.
+Searches use unsigned values at naturally aligned offsets. Change the value
+in the game, then filter again to narrow the list. **Snapshot** sets a baseline
+for comparisons such as **Decreased**. Changing the size resets the search.
+Use **Add** to freeze a result. Active values are edited in hexadecimal.
+**Save** writes `cheats/ps2/<ISO stem>/cheats.json`, loaded on the next launch.
+PS2 JSON entries use `"region": "ram"` and an optional `"width": "16"` or
+`"width": "32"`. Omitting the width selects 8 bits. Offsets and values are
+decimal JSON numbers. Enabled entries apply before and after each field.
+
+**Hex Viewer** accepts hexadecimal byte offsets from `00000000` through
+`01FFFFFF`, optionally prefixed with `ram:`. Click **Refresh** for a new
+snapshot or enable **Auto** for continuous updates. **Set** edits one byte.
+Only physical EE RAM offsets are supported. Encrypted cheat device codes
+and PNACH scripts are not supported.
+
+- **Audio** mixes SPU2 ADPCM voices and streamed PCM at 48 kHz stereo.
+  Playback starts with a 50 ms buffer. When emulation falls behind,
+  the frontend extends short segments at their original pitch only
+  while there is room in the playback queue. On macOS it requests
+  256-frame device buffers to reduce latency. Slow scenes can still
+  produce repeated sounds or gaps. ADPCM voices use four-point Gaussian
+  interpolation and can feed the SPU2 reverb on each core. CD audio is
+  unavailable. Use `--no-audio` to mute playback.
+- **Memory card** slot 1 has a private 8 MiB virtual card per ISO. Slot 2
+  is empty. Revive creates `memory-card.ps2mc` on the first flush after a
+  write. In-game saves use the same card through the BIOS service and
+  compatible game-loaded MCSERV modules. The card is flushed every 60
+  fields when changed and on clean exit. Revive uses its own file-level
+  format without raw card import or direct SIO2 card support.
+- **Save states** use **Cmd+Shift+1–9** to save and **Cmd+1–9** to load
+  on macOS (Ctrl on Windows/Linux). Save at the menu to skip the next
+  boot. A slot requires the same ISO and BIOS. Saving flushes the card.
+  Restoring a slot keeps the current card contents.
+
+To check sound, card writes and state loading after reopening the ISO, put
+the ISO and Revive BIOS at the paths above and run the local regression.
+It uses a temporary directory for the card and slots.
+
+```sh
+cargo test --release -p revive-core --test ps2_local_disc -- --ignored
+```
+
+For the input regression, disconnect other gamepads. It checks automatic
+SDL virtual pad selection and compares guest frames after moving, opening
+System Info and returning to the menu.
+
+```sh
+cargo test --release -p revive-cli ps2_local_menu_with_keyboard_and_virtual_pad -- --ignored
 ```
 
 ## Nintendo 64

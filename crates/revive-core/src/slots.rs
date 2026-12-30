@@ -112,6 +112,9 @@ impl Slots {
         let (file, legacy) = match fs::File::open(&path) {
             Ok(f) => (f, None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.system == SystemKind::PlayStation2 {
+                    return Err(format!("no saved state file found for slot {slot}"));
+                }
                 let old = readable_state_path(
                     self.system,
                     &self.rom,
@@ -338,7 +341,7 @@ mod tests {
     fn same_stem_slots_reject_foreign_and_corrupt_snapshots_before_loading() {
         let root = tempfile::tempdir().unwrap();
         for system in ALL_SYSTEMS {
-            if system == SystemKind::Nintendo64 {
+            if system == SystemKind::Nintendo64 || !system.supports_save_state() {
                 continue;
             } // separate native format
             let make = |bytes: &[u8]| {

@@ -1,0 +1,739 @@
+//! Scanline paths for compositing screen-space layers.
+use super::{Depth, Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
+
+impl Graphics {
+    // Precompute horizontal sampling once per sprite. Overlapping
+    // surfaces still need ordered reads. Z must be read-only.
+    pub(super) fn blend_scaled_rgb(&mut self, sprite: &Sprite, (dx, dy): (i32, i32)) -> bool {
+        let r = &sprite.raster;
+        let Some((base, stride, 0)) = r.target else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = sprite.bounds.map(|v| v as usize);
+        let alpha = sprite.color[3];
+        let format = r.tex >> 20 & 63;
+        let texture_alpha = format == 0 && r.tex & (1 << 34) != 0;
+        let ztest = r.test >> 16 & 7;
+        if r.prim & 0x50 != 0x50
+            || !r.uses_source_over()
+            || format > 1
+            || r.clamp & 15 != 5
+            || !(1..=128).contains(&alpha)
+            || !matches!(ztest, 3 | 5)
+            || (r.test & 1 != 0 && r.test & 0x3fff != 0xd && r.test & 0x300f != 0x1001)
+            || !Depth::write_masked(r.test, sprite.zbuf)
+            || x1 - x0 < 8
+            || y1 - y0 < 4
+            || base + 4 * ((y1 - 1) * stride + x1) > r.base
+        {
+            return false;
+        }
+        let (depth_start, z) = self.state.depth.address(r.ctx, y0 * stride + x0, sprite.z);
+        // Let the pixel path handle wrapping or partially backed buffers.
+        let depth = if ztest == 5 {
+            let len = (y1 - y0 - 1) * stride + x1 - x0;
+            let Some(data) = self
+                .state
+                .depth
+                .data
+                .get(depth_start..depth_start + 4 * len)
+            else {
+                return false;
+            };
+            Some(data.as_chunks::<4>().0)
+        } else {
+            None
+        };
+        let Some((dst, tex)) = self
+            .state
+            .vram
+            .as_chunks_mut::<4>()
+            .0
+            .split_at_mut_checked(r.base / 4)
+        else {
+            return false;
+        };
+        let w = 1usize << ((r.tex >> 26) & 15);
+        let h = 1usize << ((r.tex >> 30) & 15);
+        if (h - 1) * r.stride + w > tex.len() {
+            return false;
+        }
+        let xs: Vec<_> = (x0..x1)
+            .map(|x| {
+                let u = sprite.u_at(x as i32, dx);
+                (
+                    r.coord(u >> 4, 0),
+                    r.coord((u >> 4) + 1, 0),
+                    (u & 15) as u64,
+                )
+            })
+            .collect();
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let quads: Option<Vec<_>> = if texture_alpha && depth.is_none() {
+            xs.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|group| super::neon::ScaledQuad::new(group, w))
+                .collect()
+        } else {
+            None
+        };
+        let draw_row = |y: usize, out: &mut [[u8; 4]], pixels: &mut [[u8; 3]]| {
+            let v = sprite.v_at(y as i32, dy);
+            let row = |j| r.coord(j, 1) * r.stride;
+            let a = row(v >> 4);
+            let b = row((v >> 4) + 1);
+            let fy = (v & 15) as u64;
+            let offset = (y - y0) * stride;
+            let zs = depth.map(|data| &data[offset..offset + xs.len()]);
+            let scalar_start = 0;
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let scalar_start = if let Some(groups) = &quads {
+                let rows = [&tex[a..a + w], &tex[b..b + w]];
+                for ((group, dst), rgb) in groups
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0)
+                    .zip(pixels.as_chunks_mut::<4>().0)
+                {
+                    group.draw(rows, v, sprite.color, dst, rgb);
+                }
+                groups.len() * 4
+            } else {
+                scalar_start
+            };
+            for (i, &(l, m, fx)) in xs.iter().enumerate().skip(scalar_start) {
+                if zs.is_some_and(|zs| z < u32::from_le_bytes(zs[i])) {
+                    continue;
+                }
+                let left = Raster::column(tex[a + l], tex[b + l], fy);
+                let right = Raster::column(tex[a + m], tex[b + m], fy);
+                let mut src = Raster::mix_columns(left, right, fx).to_le_bytes();
+                if texture_alpha {
+                    src[3] = ((u16::from(src[3]) * u16::from(alpha)) >> 7) as u8;
+                    blend_pixel(&mut out[i], src);
+                    pixels[i].copy_from_slice(&out[i][..3]);
+                } else {
+                    Raster::blend_rgb(&mut out[i], src, alpha, u64::from(alpha), &mut pixels[i]);
+                }
+            }
+        };
+        let width = self.width;
+        let pixels = self.pixels.as_chunks_mut::<3>().0;
+        // Band only large independent blits. High-resolution planes are
+        // already distributed to separate workers.
+        if (y1 - y0) * xs.len() >= 128 * 1024
+            && self.sample_offset == (0, 0)
+            && self.samples.is_none()
+            && stride >= x1
+            && base / 4 + y1 * stride <= dst.len()
+        {
+            let band = super::bands::Band {
+                y: y0,
+                color: &mut dst[base / 4 + y0 * stride..base / 4 + y1 * stride],
+                rgb: &mut pixels[y0 * width..y1 * width],
+                depth: &mut [],
+            };
+            super::bands::render(band, stride, width, |band| {
+                for (i, (out, line)) in band
+                    .color
+                    .chunks_mut(stride)
+                    .zip(band.rgb.chunks_mut(width))
+                    .enumerate()
+                {
+                    draw_row(band.y + i, &mut out[x0..x1], &mut line[x0..x1]);
+                }
+                true
+            });
+        } else {
+            for y in y0..y1 {
+                let at = base / 4 + y * stride + x0;
+                let pos = y * width + x0;
+                draw_row(
+                    y,
+                    &mut dst[at..at + xs.len()],
+                    &mut pixels[pos..pos + xs.len()],
+                );
+            }
+        }
+        true
+    }
+}
+
+impl Raster {
+    // Magnifying an RGB surface by two reuses a pair of vertical sums
+    // for two output pixels. Interpolate before blending, even at edges.
+    pub(super) fn double_width_row(
+        &self,
+        st: &mut GsState,
+        pixels: &mut [[u8; 3]],
+        (x, y): (usize, usize),
+        (u, v): (i32, i32),
+        alpha: u8,
+    ) -> bool {
+        let Some((base, stride, 0)) = self.target else {
+            return false;
+        };
+        let format = self.tex >> 20 & 63;
+        if format > 1
+            || (format == 0 && self.tex & (1 << 34) != 0)
+            || self.clamp & 3 != 1
+            || self.test & 1 != 0
+            || (self.test & (1 << 16) != 0
+                && (self.test >> 17 & 3 != 1 || st.depth.buffer[self.ctx] >> 32 == 0))
+            || u > i32::MAX - 8 * pixels.len() as i32
+            || alpha == 0
+            || alpha > 128
+            || (self.prim & 0x40 != 0 && !self.uses_source_over())
+        {
+            return false;
+        }
+        let n = pixels.len();
+        let dst = base / 4 + y * stride + x;
+        let ram = st.vram.as_chunks_mut::<4>().0;
+        let row = |j| self.base / 4 + self.coord(j, 1) * self.stride;
+        let (a, b) = (row(v >> 4), row((v >> 4) + 1));
+        let min = self.coord(u >> 4, 0);
+        let max = self.coord(((u + (n as i32 - 1) * 8) >> 4) + 1, 0);
+        // Overlapping sources need ordered reads after each write.
+        if [a, b]
+            .into_iter()
+            .any(|i| i + max >= ram.len() || (i + min < dst + n && i + max >= dst))
+        {
+            return false;
+        }
+        let fy = (v & 15) as u64;
+        let column = |ram: &[[u8; 4]], i| {
+            let i = self.coord(i, 0);
+            Self::column(ram[a + i], ram[b + i], fy)
+        };
+        let weight = if self.prim & 0x40 != 0 {
+            u64::from(alpha)
+        } else {
+            128
+        };
+        let mut left = column(ram, u >> 4);
+        let mut right = column(ram, (u >> 4) + 1);
+        let mut frac = (u & 15) as u64;
+        let mut next = (u >> 4) + 2;
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            if frac >= 16 {
+                left = right;
+                right = column(ram, next);
+                next += 1;
+                frac -= 16;
+            }
+            let src = Self::mix_columns(left, right, frac);
+            frac += 8;
+            Self::blend_rgb(&mut ram[dst + i], src.to_le_bytes(), alpha, weight, pixel);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn blend_rgb(d: &mut [u8; 4], src: [u8; 4], alpha: u8, weight: u64, pixel: &mut [u8; 3]) {
+        let old = Self::expand(*d);
+        let rgb = (old * (128 - weight) + Self::expand(src) * weight) >> 7;
+        let out = (rgb as u32 & 0xff00ff) | ((rgb >> 24) as u32 & 0xff00);
+        *d = (out | (u32::from(alpha) << 24)).to_le_bytes();
+        pixel.copy_from_slice(&d[..3]);
+    }
+}
+
+// A flat fill or vertical gradient has one color per scanline.
+// For additive overlays also require V to be constant across the row.
+pub(super) enum Layer {
+    Solid,
+    Indexed { du: i64 },
+    Rgb { du: i64, dv: i64, write_z: bool },
+}
+
+impl Layer {
+    pub(super) fn new(
+        tri: Triangle,
+        raster: &Raster,
+        dx: [i64; 3],
+        last_pixel: (i32, i32),
+        zbuf: u64,
+    ) -> Option<Self> {
+        let (base, stride, 0) = raster.target? else {
+            return None;
+        };
+        if raster.prim & super::FGE != 0
+            || (raster.test & (1 << 16) != 0 && raster.test >> 17 & 3 != 1)
+            || (raster.test & 1 != 0 && raster.test & 0x3fff != 0xd)
+            || raster.blend == super::SCALED_DIFFERENCE
+        {
+            return None;
+        }
+        let Triangle {
+            a,
+            b,
+            c,
+            area,
+            flat,
+            ..
+        } = tri;
+        if !flat
+            && (0..4).any(|k| {
+                dx[0] * i64::from(a.color[k])
+                    + dx[1] * i64::from(b.color[k])
+                    + dx[2] * i64::from(c.color[k])
+                    != 0
+            })
+        {
+            return None;
+        }
+        let write_z = raster.test & (1 << 16) != 0 && zbuf >> 32 == 0;
+        if raster.prim & 16 == 0 {
+            return (!write_z).then_some(Self::Solid);
+        }
+        let (x1, y1) = last_pixel;
+        let du = dx[0] * i64::from(a.uv.0) + dx[1] * i64::from(b.uv.0) + dx[2] * i64::from(c.uv.0);
+        let dv = dx[0] * i64::from(a.uv.1) + dx[1] * i64::from(b.uv.1) + dx[2] * i64::from(c.uv.1);
+        let format = raster.tex >> 20 & 63;
+        if raster.prim & 0x140 == 0x140
+            && raster.uses_source_over()
+            && raster.linear
+            && raster.clamp & 15 == 5
+            && (format == 1 || (format == 0 && raster.tex & (1 << 34) == 0))
+            && flat
+            && tri.last[..3] == [128; 3]
+            && (1..=128).contains(&tri.last[3])
+        {
+            return Some(Self::Rgb { du, dv, write_z });
+        }
+        // A stretched, indexed additive overlay can cover many pixels
+        // with the same filtered texel. Only reuse it for disjoint buffers.
+        let end = base + 4 * (y1 as usize * stride + x1 as usize + 1);
+        if write_z
+            || raster.prim & 0x140 != 0x140
+            || raster.blend != 0x48
+            || !raster.linear
+            || !matches!(raster.tex >> 20 & 63, 0x13 | 0x14)
+            || end > raster.base
+            || end > (raster.tex >> 37 & 0x3fff) as usize * 256
+            || du < 0
+            || du >= area / 2
+            || dv != 0
+        {
+            return None;
+        }
+        Some(Self::Indexed { du })
+    }
+
+    // RGB layers have constant, nonzero alpha and ZTST=ALWAYS. When
+    // Z writes are enabled, preserve the exact per-pixel interpolation,
+    // including rounding at large Z values on screen-sized triangles.
+    pub(super) fn write_depth(
+        &self,
+        depth: &mut super::Depth,
+        ctx: usize,
+        tri: Triangle,
+        mut weights: [i64; 3],
+        dx: [i64; 3],
+        range: std::ops::Range<usize>,
+    ) {
+        if !matches!(self, Self::Rgb { write_z: true, .. }) {
+            return;
+        }
+        if tri.constant_depth() {
+            depth.fill(ctx, range.start, tri.a.z, range.len());
+            return;
+        }
+        for i in range {
+            depth.store(Some(depth.address(ctx, i, tri.depth(weights))));
+            for k in 0..3 {
+                weights[k] += dx[k];
+            }
+        }
+    }
+
+    pub(super) fn draw(
+        &self,
+        ram: &mut [u8],
+        raster: &Raster,
+        tri: Triangle,
+        weights: [i64; 3],
+        src: [u8; 4],
+        pos: usize,
+        pixels: &mut [[u8; 3]],
+    ) {
+        let Triangle { a, b, c, area, .. } = tri;
+        let sum = |s: i32, t: i32, u: i32| {
+            weights[0] * i64::from(s) + weights[1] * i64::from(t) + weights[2] * i64::from(u)
+        };
+        if let Self::Rgb { du, dv, .. } = *self {
+            let mut su = sum(a.uv.0, b.uv.0, c.uv.0);
+            let mut sv = sum(a.uv.1, b.uv.1, c.uv.1);
+            let ram = ram.as_chunks_mut::<4>().0;
+            let xmax = (1 << ((raster.tex >> 26) & 15)) - 1;
+            let ymax = (1 << ((raster.tex >> 30) & 15)) - 1;
+            // Keep the taps ahead of each individual write for in-place effects.
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                let u = (su.div_euclid(area) as i32).saturating_sub(8);
+                let v = (sv.div_euclid(area) as i32).saturating_sub(8);
+                su += du;
+                sv += dv;
+                let x = |k: i32| ((u >> 4) + k).clamp(0, xmax) as usize;
+                let row = |k: i32| {
+                    raster.base / 4 + ((v >> 4) + k).clamp(0, ymax) as usize * raster.stride
+                };
+                let tap = |i: usize| ram.get(i).copied().unwrap_or_default();
+                let color = Raster::mix4(
+                    u,
+                    v,
+                    [
+                        tap(row(0) + x(0)),
+                        tap(row(0) + x(1)),
+                        tap(row(1) + x(0)),
+                        tap(row(1) + x(1)),
+                    ],
+                );
+                Raster::blend_rgb(&mut ram[pos + i], color, src[3], u64::from(src[3]), pixel);
+            }
+            return;
+        } else if let Self::Indexed { du } = *self {
+            let mut num = sum(a.uv.0, b.uv.0, c.uv.0);
+            let v = (sum(a.uv.1, b.uv.1, c.uv.1).div_euclid(area) as i32).saturating_sub(8);
+            let mut i = 0;
+            while i < pixels.len() {
+                let u = num.div_euclid(area);
+                let count = if du == 0 {
+                    pixels.len()
+                } else {
+                    (((u + 1) * area - 1 - num) / du + 1) as usize
+                };
+                let end = (i + count).min(pixels.len());
+                // Shading over black gives the additive contribution. Reuse
+                // it until the next 1/16-texel boundary, with the same floor
+                // division as the single-fragment path for negative UVs.
+                let mut delta = [0; 3];
+                if let Some(alpha) =
+                    raster.shade::<true>(ram, &mut delta, src, (u as i32).saturating_sub(8), v, 0)
+                {
+                    for d in &mut ram.as_chunks_mut::<4>().0[pos + i..pos + end] {
+                        for k in 0..3 {
+                            d[k] = d[k].saturating_add(delta[k]);
+                        }
+                        d[3] = alpha;
+                    }
+                }
+                num += du * (end - i) as i64;
+                i = end;
+            }
+        } else {
+            let dst = &mut ram.as_chunks_mut::<4>().0[pos..pos + pixels.len()];
+            let alpha = i32::from(src[3]);
+            if alpha == 0 && (raster.test & 1 != 0 || raster.prim & 64 != 0) {
+                // A rejected fragment still refreshes the RGB mirror.
+            } else if raster.prim & 64 == 0 || (alpha == 128 && raster.uses_source_over()) {
+                dst.fill(src);
+            } else if matches!(raster.blend, 0x48 | SUBTRACT_SOURCE) {
+                let sign = if raster.blend == 0x48 { 1 } else { -1 };
+                let delta = src.map(|v| ((sign * i32::from(v) * alpha) >> 7) as i16);
+                for d in &mut *dst {
+                    for k in 0..3 {
+                        d[k] = (i16::from(d[k]) + delta[k]).clamp(0, 255) as u8;
+                    }
+                    d[3] = src[3];
+                }
+            } else {
+                for d in &mut *dst {
+                    blend_pixel(d, src);
+                }
+            }
+        }
+        let dst = &ram.as_chunks::<4>().0[pos..pos + pixels.len()];
+        for (p, d) in pixels.iter_mut().zip(dst) {
+            p.copy_from_slice(&d[..3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{GENERAL, Vertex, edge};
+    use super::*;
+
+    #[test]
+    fn banded_sprite_matches_serial_rows_at_nonzero_origin() {
+        let mut gs = Graphics::new();
+        gs.width = 512;
+        gs.pixels.resize(512 * 300 * 3, 77);
+        let st = &mut gs.state;
+        st.prim = 0x156;
+        st.tex0 = 2560 | (2 << 14) | (7 << 26) | (7 << 30) | (1 << 34);
+        st.filter[0] = 32;
+        st.clamp[0] = 5;
+        st.blend[0] = 0x44;
+        st.depth.test[0] = 0x3000d;
+        st.depth.buffer[0] = 1 << 32;
+        st.vram = (0..(2560 * 256 + 128 * 128 * 4))
+            .map(|x| (x * 23 + x / 7) as u8)
+            .collect();
+        let sprite = Sprite {
+            raster: Raster::new(st, Some((0, 512, 0))),
+            rect: [0, 0, 8192, 4800],
+            bounds: [7, 3, 510, 296],
+            uv: [(-16, 0), (2048, 2048)],
+            frame: 8 << 16,
+            zbuf: 1 << 32,
+            z: 30,
+            color: [128, 128, 128, 81],
+            fog: 0,
+            linear: true,
+            rendered: false,
+        };
+        let mut serial = gs.clone();
+        assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
+        for (top, bottom) in [(3, 150), (150, 296)] {
+            assert!(serial.blend_scaled_rgb(
+                &Sprite {
+                    bounds: [7, top, 510, bottom],
+                    ..sprite
+                },
+                (0, 0)
+            ));
+        }
+        assert!(gs.pixels == serial.pixels);
+        assert!(gs.state.vram == serial.state.vram);
+    }
+
+    #[test]
+    fn scaled_rgb_matches_clipped_sprites_with_read_only_depth() {
+        for (uv, offset, alpha) in [
+            ([(0, 0), (240, 112)], (0, 0), 128),
+            ([(-8, -30), (320, 190)], (-4, 4), 64),
+            ([(291, 174), (-12, -3)], (4, -4), 37),
+        ] {
+            let mut gs = Graphics::new();
+            gs.pixels.fill(53);
+            gs.sample_offset = offset;
+            let st = &mut gs.state;
+            st.prim = 0x156;
+            st.tex0 = 16 | (1 << 20) | (4 << 26) | (3 << 30);
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.blend[0] = 0x44;
+            st.depth.test[0] = 0x5000d;
+            st.depth.buffer[0] = (1 << 32) | (1 << 24);
+            st.depth.data = (0..1024u32)
+                .flat_map(|i| (i % 3 + 40).to_le_bytes())
+                .collect();
+            st.vram = (0..4608).map(|i| (i * 47 + i / 23) as u8).collect();
+            let sprite = Sprite {
+                raster: Raster::new(st, Some((0, 64, 0))),
+                rect: [-23, -9, 573, 192],
+                bounds: [2, 1, 35, 12],
+                uv,
+                frame: 1 << 16,
+                zbuf: st.depth.buffer[0],
+                z: 0xff000029, // Z24 compares as 41, including equal samples.
+                color: [128, 128, 128, alpha],
+                fog: 0,
+                linear: true,
+                rendered: false,
+            };
+            let mut reference = gs.clone();
+            assert!(gs.blend_scaled_rgb(&sprite, offset));
+            // Single-column clipping forces ordered per-pixel interpolation.
+            for x in 2..35 {
+                reference.draw_sprite(Sprite {
+                    bounds: [x, 1, x + 1, 12],
+                    ..sprite
+                });
+            }
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.vram, reference.state.vram);
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+
+            let mut alias = sprite;
+            alias.raster.base = 256;
+            assert!(!gs.blend_scaled_rgb(&alias, offset));
+            gs.state.depth.data.resize(512, 0);
+            assert!(!gs.blend_scaled_rgb(&sprite, offset));
+        }
+    }
+
+    #[test]
+    fn scaled_rgba_matches_ordered_samples_with_alpha_and_clipped_edges() {
+        for (test, alpha, uv) in [
+            (0x31001, 128, [(-8, -16), (248, 128)]),
+            (0x3000d, 64, [(248, 128), (-8, -16)]),
+            (0x31001, 32, [(0, 0), (880, 112)]),
+            (0x51001, 97, [(0, 0), (240, 112)]),
+        ] {
+            let mut gs = Graphics::new();
+            gs.pixels.fill(53);
+            let st = &mut gs.state;
+            st.prim = 0x156;
+            st.tex0 = 16 | (4 << 26) | (3 << 30) | (1 << 34);
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.blend[0] = 0x44;
+            st.depth.test[0] = test;
+            if test == 0x3000d {
+                st.depth.buffer[0] = 1 << 32;
+            }
+            if test == 0x51001 {
+                st.depth.data = (0..1024u32).flat_map(|i| (i % 3).to_le_bytes()).collect();
+            }
+            st.vram = (0..4608).map(|i| (i * 47 + i / 23) as u8).collect();
+            for (i, texel) in st.vram[4096..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                texel[3] = [0, 0, 1, 127, 128, 129, 254, 255][i % 8];
+            }
+            let sprite = Sprite {
+                raster: Raster::new(st, Some((0, 64, 0))),
+                rect: [0, 0, 560, 208],
+                bounds: [1, 0, 34, 13],
+                uv,
+                frame: 1 << 16,
+                zbuf: st.depth.buffer[0],
+                z: 1,
+                color: [128, 128, 128, alpha],
+                fog: 0,
+                linear: true,
+                rendered: false,
+            };
+            let mut reference = gs.clone();
+            assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
+            for x in 1..34 {
+                reference.draw_sprite(Sprite {
+                    bounds: [x, 0, x + 1, 13],
+                    ..sprite
+                });
+            }
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.vram, reference.state.vram);
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+            let mut writes_z = sprite;
+            writes_z.raster.test = 0x3000d;
+            writes_z.zbuf = 0;
+            assert!(!gs.blend_scaled_rgb(&writes_z, (0, 0)));
+        }
+    }
+
+    #[test]
+    fn magnified_rgb_matches_ordered_reads_at_clamped_edges() {
+        for (prim, alpha) in [(0x116, 128), (0x156, 32), (0x156, 93)] {
+            for u in -16..16 {
+                let mut st = GsState {
+                    prim,
+                    tex0: (1 << 20) | (4 << 26) | (2 << 30),
+                    clamp: [5, 0],
+                    vram: (0..1024).map(|i| (i * 71 + i / 3) as u8).collect(),
+                    ..Default::default()
+                };
+                let mut reference = st.clone();
+                let r = Raster::new(&st, Some((512, 64, 0)));
+                let mut pixels = [[0; 3]; 35];
+                assert!(r.double_width_row(&mut st, &mut pixels, (0, 0), (u, 11), alpha));
+                for (x, pixel) in pixels.iter().enumerate() {
+                    let mut expected = [0; 3];
+                    reference.draw::<true>(
+                        &r,
+                        (x, 0, 0, 0),
+                        &mut expected,
+                        [128, 128, 128, alpha],
+                        u + x as i32 * 8,
+                        11,
+                    );
+                    assert_eq!(*pixel, expected);
+                }
+                assert_eq!(st.vram, reference.vram);
+                let overlap = Raster::new(&st, Some((4, 64, 0)));
+                assert!(!overlap.double_width_row(&mut st, &mut pixels, (0, 0), (u, 11), alpha));
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_gradients_and_stretched_textures_match_pixel_path() {
+        for (prim, blend) in [
+            (0x4c, 0x42),
+            (0x4c, 0x44),
+            (0x4c, 0x48),
+            (0x15c, 0x48),
+            (0x154, 0x44),
+        ] {
+            for offset in [(0, 0), (-4, 4), (4, -4)] {
+                let mut gs = Graphics::new();
+                gs.sample_offset = offset;
+                gs.scissor = [3, 61, 1, 12];
+                gs.state.prim = prim;
+                gs.state.blend[0] = blend;
+                gs.state.depth.test[0] = 0xd;
+                gs.state.filter[0] = 32;
+                gs.state.tex0 = (0x14 << 20) | (4 << 26) | (4 << 30) | (1 << 34) | 16 | (20 << 37);
+                gs.state.vram = (0..8192).map(|i| (i * 47 + i / 37) as u8).collect();
+                let vertex = |x, y, uv, color| Vertex {
+                    x,
+                    y,
+                    uv,
+                    color,
+                    stq: [0; 3],
+                    fog: 0,
+                    z: 0,
+                };
+                let a = vertex(-8, 0, (-5, 1), [254, 8, 128, 19]);
+                let b = vertex(1024, 0, (12, 1), a.color);
+                let c = vertex(-8, 256, (-5, 235), [9, 228, 10, 172]);
+                let (a, b, c) = if prim == 0x154 {
+                    gs.state.depth.test[0] |= 3 << 16;
+                    gs.state.depth.buffer[0] = if offset.0 == 0 { 1 << 32 } else { 2 << 24 };
+                    gs.state.clamp[0] = 5;
+                    gs.state.tex0 = (1 << 20) | (4 << 26) | (4 << 30) | 16;
+                    let mut b = vertex(1024, 0, (325, 231), a.color);
+                    if offset.0 > 0 {
+                        b.z = 0xffff_fffe;
+                    }
+                    (a, b, vertex(-8, 256, (197, -41), [128, 128, 128, 73]))
+                } else {
+                    (a, b, c)
+                };
+                let tri = Triangle {
+                    a,
+                    b,
+                    c,
+                    area: edge(a, b, c.x, c.y),
+                    last: c.color,
+                    flat: prim == 0x154,
+                };
+                let r = Raster::new(&gs.state, Some((0, 64, 0)));
+                assert!(
+                    Layer::new(
+                        tri,
+                        &r,
+                        [-4096, 4096, 0],
+                        (61, 12),
+                        gs.state.depth.buffer[0]
+                    )
+                    .is_some()
+                );
+                let mut reference = gs.clone();
+                gs.rasterize_clipped::<GENERAL>(tri, &r);
+                // Narrow tiles force the per-pixel implementation.
+                for left in (3..=61).step_by(8) {
+                    reference.scissor = [left, (left + 7).min(61), 1, 12];
+                    reference.rasterize_clipped::<GENERAL>(tri, &r);
+                }
+                assert_eq!(gs.state.vram, reference.state.vram);
+                assert_eq!(gs.pixels, reference.pixels);
+                assert_eq!(gs.state.depth.data, reference.state.depth.data);
+            }
+        }
+    }
+}

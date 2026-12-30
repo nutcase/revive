@@ -21,9 +21,9 @@ pub struct CheatPanel {
     hex_viewer: HexViewerState,
     search_ui: CheatSearchUi,
     visible: bool,
-    ram_snapshot: MemorySnapshot,
-    previous_snapshot: MemorySnapshot,
-    search_snapshot: MemorySnapshot,
+    ram_snapshot: MemorySnapshot<'static>,
+    previous_snapshot: MemorySnapshot<'static>,
+    search_snapshot: MemorySnapshot<'static>,
     memory_dirty: bool,
     refresh_requested: bool,
     paused: bool,
@@ -36,7 +36,7 @@ impl CheatPanel {
             active_tab: ActiveTab::HexViewer,
             controls: Controls::new(system),
             hex_viewer: HexViewerState::new(),
-            search_ui: CheatSearchUi::new(),
+            search_ui: CheatSearchUi::new(system == SystemKind::PlayStation2),
             visible: false,
             ram_snapshot: MemorySnapshot::default(),
             previous_snapshot: MemorySnapshot::default(),
@@ -44,7 +44,7 @@ impl CheatPanel {
             memory_dirty: true,
             refresh_requested: false,
             paused: false,
-            auto_refresh: true,
+            auto_refresh: system != SystemKind::PlayStation2,
         }
     }
 
@@ -115,6 +115,7 @@ impl CheatPanel {
             }
             ui.ctx().request_repaint();
             self.memory_dirty = true;
+            self.refresh_requested = true;
         }
         ui.separator();
 
@@ -146,16 +147,29 @@ impl CheatPanel {
                     self.previous_snapshot.bytes(),
                     &mut writes,
                 );
+                self.refresh_requested |= !writes.is_empty();
             }
             ActiveTab::CheatSearch => {
-                if self.memory_dirty || self.search_snapshot.is_empty() || self.refresh_requested {
-                    self.search_snapshot.capture_into(core);
-                    self.memory_dirty = false;
-                    self.refresh_requested = false;
-                }
-                ui.label(RichText::new(self.search_snapshot.region_summary()).small());
-                self.search_ui
-                    .show(ui, &self.search_snapshot, cheats, cheat_path);
+                let direct = if core.system() == SystemKind::PlayStation2 {
+                    MemorySnapshot::borrow_region(core)
+                } else {
+                    None
+                };
+                let live = if let Some(ref view) = direct {
+                    view
+                } else {
+                    if self.memory_dirty
+                        || self.search_snapshot.is_empty()
+                        || self.refresh_requested
+                    {
+                        self.search_snapshot.capture_into(core);
+                    }
+                    &self.search_snapshot
+                };
+                self.memory_dirty = false;
+                self.refresh_requested = false;
+                ui.label(RichText::new(live.region_summary()).small());
+                self.search_ui.show(ui, live, cheats, cheat_path);
             }
         }
 
@@ -171,7 +185,7 @@ enum ActiveTab {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[allow(deprecated)]
@@ -182,6 +196,27 @@ mod tests {
                 panel.show_panel(ui, core, &mut CheatManager::new(), None);
             });
         });
+    }
+
+    pub(crate) fn check_ps2_panel(core: &CoreInstance) {
+        let mut panel = CheatPanel::new(core.system());
+        panel.toggle();
+        draw(&mut panel, core);
+        assert_eq!(panel.ram_snapshot.len(), 32 * 1024 * 1024);
+        assert_eq!(
+            panel.ram_snapshot.parse_addr("ram:01FFFFFF"),
+            Some(0x1ffffff)
+        );
+        assert_eq!(panel.ram_snapshot.parse_addr("02000000"), None);
+        panel.active_tab = ActiveTab::CheatSearch;
+        draw(&mut panel, core);
+        assert!(panel.search_snapshot.is_empty());
+        let live = MemorySnapshot::borrow_region(core).unwrap();
+        assert_eq!(
+            live.bytes().as_ptr(),
+            core.read_memory("ram").unwrap().as_ptr()
+        );
+        assert!(live.writable_range(0x1fffffe, 4).is_none());
     }
 
     #[test]

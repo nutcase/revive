@@ -93,6 +93,15 @@ fn all_system_states() {
                     SystemKind::GameBoyColor => ("gameboy", "gbc"),
                     SystemKind::GameBoyAdvance => ("gameboy", "gba"),
                     SystemKind::PlayStation => ("ps1", "zip"),
+                    SystemKind::PlayStation2 => {
+                        let bios = root.join("ps2/OpenPS2BIOS-0.8-revive-v2.bin");
+                        if !bios.is_file() {
+                            eprintln!("SKIP PS2 without the optional Revive BIOS");
+                            continue;
+                        }
+                        fs::copy(bios, "OpenPS2BIOS-0.8-revive-v2.bin").unwrap();
+                        ("ps2", "iso")
+                    }
                     SystemKind::Nintendo64 => ("nintendo64", "z64"),
                 };
                 let mut sources: Vec<_> = fs::read_dir(root.join(dir))

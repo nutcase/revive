@@ -1,3 +1,6 @@
+#[path = "fxaa_cas.rs"]
+mod fxaa_cas;
+
 use revive_core::PixelFormat;
 
 #[cfg(test)]
@@ -31,18 +34,61 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return textureSample(game_texture, game_sampler, in.uv);
 }
 
-@fragment
-fn fs_rgb(in: VertexOut) -> @location(0) vec4<f32> {
-    let size = textureDimensions(game_texture);
-    let logical_size = vec2<u32>(size.x / 3u, size.y);
-    let pixel = min(vec2<u32>(max(in.uv, vec2<f32>(0.0)) * vec2<f32>(logical_size)), logical_size - vec2<u32>(1u));
-    let base = vec2<i32>(i32(pixel.x * 3u), i32(pixel.y));
-    let c = vec3<f32>(textureLoad(game_texture, base, 0).r,
+// RGB24 is packed in R8. Filtering the physical texture would mix channels.
+fn load_rgb(pixel: vec2<i32>) -> vec3<f32> {
+    let base = pixel * vec2<i32>(3, 1);
+    return vec3<f32>(textureLoad(game_texture, base, 0).r,
         textureLoad(game_texture, base + vec2<i32>(1, 0), 0).r,
         textureLoad(game_texture, base + vec2<i32>(2, 0), 0).r);
+}
+
+fn decode_rgb(c: vec3<f32>) -> vec4<f32> {
     // Match Rgba8UnormSrgb sampling; alpha is opaque for RGB24.
     let linear = select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
     return vec4<f32>(linear, 1.0);
+}
+
+@fragment
+fn fs_rgb(in: VertexOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(game_texture)) / vec2<i32>(3, 1);
+    let pixel = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
+    return decode_rgb(load_rgb(pixel));
+}
+
+// Catmull-Rom interpolation keeps small strokes distinct when the GS
+// has already filtered a sprite and resampled the display buffer.
+fn cubic_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return 0.5 * vec4<f32>(-t + 2.0*t2 - t3, 2.0 - 5.0*t2 + 3.0*t3,
+                           t + 4.0*t2 - 3.0*t3, -t2 + t3);
+}
+
+// The 16-tap cubic kernel reads one linear UNORM texel for each
+// RGB triple. Keep the original sRGB transfer after interpolation.
+fn cubic_texel(x: i32, y: i32) -> vec3<f32> {
+    return textureLoad(game_texture, vec2<i32>(x, y), 0).rgb;
+}
+
+fn rgb_row(x: vec4<i32>, y: i32, w: vec4<f32>) -> vec3<f32> {
+    return cubic_texel(x.x,y) * w.x + cubic_texel(x.y,y) * w.y
+         + cubic_texel(x.z,y) * w.z + cubic_texel(x.w,y) * w.w;
+}
+
+@fragment
+fn fs_rgb_cubic(in: VertexOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(game_texture));
+    let pos = clamp(in.uv * vec2<f32>(size) - vec2<f32>(0.5),
+                    vec2<f32>(0.0), vec2<f32>(size) - vec2<f32>(1.0));
+    let base = vec2<i32>(floor(pos));
+    let offsets = vec4<i32>(-1,0,1,2);
+    let x = clamp(vec4<i32>(base.x) + offsets, vec4<i32>(0), vec4<i32>(size.x-1));
+    let y = clamp(vec4<i32>(base.y) + offsets, vec4<i32>(0), vec4<i32>(size.y-1));
+    let wx = cubic_weights(fract(pos.x));
+    let wy = cubic_weights(fract(pos.y));
+    let c = rgb_row(x,y.x,wx) * wy.x + rgb_row(x,y.y,wx) * wy.y
+          + rgb_row(x,y.z,wx) * wy.z + rgb_row(x,y.w,wx) * wy.w;
+    return decode_rgb(saturate(c));
 }
 "#;
 
@@ -56,6 +102,13 @@ struct Vertex {
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RgbFilter {
+    Nearest,
+    Cubic,
+    FxaaCas,
+}
+
 pub(crate) struct WgpuGameRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -66,11 +119,17 @@ pub(crate) struct WgpuGameRenderer {
     texture_size: (usize, usize),
     texture_format: wgpu::TextureFormat,
     rgb_pipeline: wgpu::RenderPipeline,
+    post: Option<fxaa_cas::FxaaCas>,
+    cubic_rgba: Option<Vec<u8>>,
     display_aspect: Option<(u32, u32)>,
 }
 
 impl WgpuGameRenderer {
-    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        rgb_filter: RgbFilter,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("game_frame_shader"),
             source: wgpu::ShaderSource::Wgsl(GAME_SHADER.into()),
@@ -141,7 +200,10 @@ impl WgpuGameRenderer {
             })
         };
         let pipeline = create_pipeline("fs_main");
-        let rgb_pipeline = create_pipeline("fs_rgb");
+        let rgb_pipeline = create_pipeline(match rgb_filter {
+            RgbFilter::Nearest => "fs_rgb",
+            RgbFilter::Cubic | RgbFilter::FxaaCas => "fs_rgb_cubic",
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("game_frame_sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -169,6 +231,8 @@ impl WgpuGameRenderer {
             texture_size: (0, 0),
             texture_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             rgb_pipeline,
+            post: matches!(rgb_filter, RgbFilter::FxaaCas).then(|| fxaa_cas::FxaaCas::new(device)),
+            cubic_rgba: (!matches!(rgb_filter, RgbFilter::Nearest)).then(Vec::new),
             display_aspect: None,
         }
     }
@@ -188,6 +252,7 @@ impl WgpuGameRenderer {
     ) {
         let texture_format = match format {
             PixelFormat::Bgra8888 => wgpu::TextureFormat::Bgra8UnormSrgb,
+            PixelFormat::Rgb24 if self.cubic_rgba.is_some() => wgpu::TextureFormat::Rgba8Unorm,
             PixelFormat::Rgb24 => wgpu::TextureFormat::R8Unorm,
             PixelFormat::Rgba8888 => wgpu::TextureFormat::Rgba8UnormSrgb,
         };
@@ -195,9 +260,24 @@ impl WgpuGameRenderer {
             self.create_texture(device, width, height, texture_format);
         }
 
-        // Packed RGB bytes are uploaded directly. Unpack and sRGB decoding
-        // happen in the fragment shader, without changing core/state layouts.
-        let packed_rgb = format == PixelFormat::Rgb24;
+        // Nearest sampling needs just three byte reads. For cubic, expand
+        // once per source pixel instead of three loads per tap per output.
+        let data = if texture_format == wgpu::TextureFormat::Rgba8Unorm {
+            let rgba = self.cubic_rgba.as_mut().unwrap();
+            rgba.resize(width * height * 4, 0);
+            for (src, dst) in data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[0], src[1], src[2], 255];
+            }
+            &rgba[..]
+        } else {
+            data
+        };
+        let packed_rgb = texture_format == wgpu::TextureFormat::R8Unorm;
         let upload_width = width * if packed_rgb { 3 } else { 1 };
         let bytes_per_row = width * if packed_rgb { 3 } else { 4 };
 
@@ -221,6 +301,11 @@ impl WgpuGameRenderer {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        if texture_format == wgpu::TextureFormat::Rgba8Unorm {
+            if let Some(filter) = &self.post {
+                filter.run(device, queue, width as u32, height as u32);
+            }
         }
     }
 
@@ -252,11 +337,16 @@ impl WgpuGameRenderer {
         );
         queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
 
-        render_pass.set_pipeline(if self.texture_format == wgpu::TextureFormat::R8Unorm {
-            &self.rgb_pipeline
-        } else {
-            &self.pipeline
-        });
+        render_pass.set_pipeline(
+            if matches!(
+                self.texture_format,
+                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            ) {
+                &self.rgb_pipeline
+            } else {
+                &self.pipeline
+            },
+        );
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         render_pass.draw(0..6, 0..1);
@@ -288,7 +378,12 @@ impl WgpuGameRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = match &mut self.post {
+            Some(filter) if format == wgpu::TextureFormat::Rgba8Unorm => {
+                filter.prepare(device, &texture)
+            }
+            _ => texture.create_view(&Default::default()),
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("game_frame_bind_group"),
             layout: &self.bind_group_layout,

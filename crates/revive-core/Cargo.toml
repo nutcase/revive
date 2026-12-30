@@ -26,8 +26,13 @@ sg1000-core = { path = "../cores/sg1000" }
 snes-core = { path = "../cores/snes" }
 
 ps1-core = { path = "../cores/ps1" }
+ps2-core = { path = "../cores/ps2" }
 sha2 = "0.10"
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 n64-core = { path = "../cores/n64" }
+
+# Use hardware SHA-256 when identifying multi-GiB discs on Apple Silicon.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
