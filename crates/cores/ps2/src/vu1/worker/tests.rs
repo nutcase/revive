@@ -232,6 +232,25 @@ fn cop2_branch_observes_completed_program_without_losing_path1_output() {
 }
 
 #[test]
+fn status_reads_leave_programs_queued_until_snapshot() {
+    let code = [0x4900_0001, 0, 0x4849_e800]; // BC2F, delay slot, CFC2 t1,VPU-STAT
+    let mut fast = machine(true, &code);
+    let mut reference = machine(false, &code);
+    for m in [&mut fast, &mut reference] {
+        load_program(m);
+        m.gs.frames = 2;
+        m.regs[9] = 1;
+        start_kick(m);
+        run(m, 3);
+        assert_eq!(m.regs[9], 0);
+        m.io.vif_fifo(FIFO, MSCNT.into()).unwrap();
+    }
+    assert!(fast.io.setup[1].micro.is_empty());
+    same_state(&mut fast, &mut reference);
+    assert_eq!(fast.io.setup[1].vu.vi[3..5], [1, 1]);
+}
+
+#[test]
 fn reverse_dma_waits_for_a_path1_transfer_setup() {
     let value = 0x1234_5678_89ab_cdef_abcd_ef01_2345_6789u128;
     for threaded in [true, false] {

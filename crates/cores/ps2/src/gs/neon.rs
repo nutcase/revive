@@ -211,6 +211,71 @@ fn blend_pixels<const MODE: u8>(
     }
 }
 
+// Four adjacent magnified samples often fit in a single four-texel
+// window. Build the two byte shuffles once and reuse them on each row.
+pub(super) struct ScaledQuad {
+    start: usize,
+    left: [u8; 16],
+    right: [u8; 16],
+    fx: [i32; 4],
+}
+
+impl ScaledQuad {
+    pub(super) fn new(xs: &[(usize, usize, u64); 4], width: usize) -> Option<Self> {
+        let start = xs.iter().map(|x| x.0).min()?.min(width.checked_sub(4)?);
+        if xs.iter().any(|x| x.1 >= start + 4) {
+            return None;
+        }
+        let indices =
+            |cols: [usize; 4]| std::array::from_fn(|i| (4 * (cols[i / 4] - start) + i % 4) as u8);
+        Some(Self {
+            start,
+            left: indices(xs.map(|x| x.0)),
+            right: indices(xs.map(|x| x.1)),
+            fx: xs.map(|x| x.2 as i32),
+        })
+    }
+
+    #[inline]
+    pub(super) fn draw(
+        &self,
+        rows: [&[[u8; 4]]; 2],
+        v: i32,
+        color: [u8; 4],
+        out: &mut [[u8; 4]; 4],
+        rgb: &mut [[u8; 3]; 4],
+    ) {
+        // SAFETY: Each row slice contains four RGBA texels, each
+        // shuffle has 16 bytes and this module requires NEON.
+        unsafe {
+            let [top, bottom] = rows.map(|row| {
+                let window = &row[self.start..self.start + 4];
+                vld1q_u8(window.as_ptr().cast())
+            });
+            let l = vld1q_u8(self.left.as_ptr());
+            let r = vld1q_u8(self.right.as_ptr());
+            let tex = interpolate_quad(
+                self.fx,
+                [v; 4],
+                [
+                    vqtbl1q_u8(top, l),
+                    vqtbl1q_u8(top, r),
+                    vqtbl1q_u8(bottom, l),
+                    vqtbl1q_u8(bottom, r),
+                ],
+            );
+            blend_pixels::<LINEAR_OVER>(
+                out.as_flattened_mut().try_into().unwrap(),
+                rgb.as_flattened_mut().try_into().unwrap(),
+                tex,
+                [color; 4],
+                vdupq_n_u32(u32::MAX),
+                0,
+            );
+        }
+    }
+}
+
 // Each vector holds four RGBA texels, one per output pixel. Keep the
 // horizontal sums in 16-bit lanes until both axes have been applied.
 // The largest intermediate is 255 * 16 * 16, so no lane can overflow.

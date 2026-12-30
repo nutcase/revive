@@ -192,9 +192,9 @@ impl InstructionCache {
         Ok(self.physical | (pc & 4095))
     }
 
-    // The caller has already counted the first instruction. Run through
-    // the delay slot while fetches are sequential, but never cross a page
-    // or the next scheduled event. DMA supplies a one-instruction budget.
+    // The caller has counted the first instruction. Run through branches
+    // within one translated page, up to the next event. During DMA the
+    // budget is just one instruction.
     #[inline(always)]
     pub fn execute_block(
         &mut self,
@@ -205,7 +205,7 @@ impl InstructionCache {
         ticks: &mut u32,
     ) -> Result<bool, String> {
         let pc = cursor.pc;
-        let mut at = self
+        let at = self
             .translate(ee, pc)
             .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
         if at as usize >= crate::RAM_BYTES {
@@ -213,6 +213,7 @@ impl InstructionCache {
                 .execute_mapped(at, cursor, ticks)
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"));
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let end = *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if end - *elapsed + 1 >= crate::jit::MIN_WORDS
@@ -235,20 +236,32 @@ impl InstructionCache {
             cursor.next = next.wrapping_add(4);
             return Ok(false);
         }
+        // Translation is constant across a page. Reload each instruction
+        // from RAM so a store through any alias takes effect immediately.
+        let page = pc & !4095;
+        let sequential = pc >= 0x8000_0000;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let sequential = sequential || ee.jit.enabled();
+        let offset = at.wrapping_sub(pc);
         loop {
             let current = cursor.pc;
-            // Reload each word after the previous instruction's stores,
-            // including stores through another mapping of the code page.
-            let word = ee.mem.ram.as_chunks::<4>().0[at as usize / 4];
+            let index = (current.wrapping_add(offset) >> 2) as usize;
+            let word = ee.mem.ram.as_chunks::<4>().0[index];
             *ticks = *elapsed;
             let stopped = ee
                 .execute_word(u32::from_le_bytes(word), cursor, ticks)
                 .map_err(|e| format!("EE at {current:#010x}: {e}"))?;
-            if stopped || *ticks == 0 || *elapsed == end || cursor.pc != current.wrapping_add(4) {
+            // Keep kernel and JIT block boundaries intact. The scheduler
+            // checks for a kernel idle loop after its branch delay slot.
+            if stopped
+                || *ticks == 0
+                || *elapsed == until
+                || cursor.pc & !0xffc != page
+                || (sequential && cursor.pc != current.wrapping_add(4))
+            {
                 return Ok(stopped);
             }
             *elapsed += 1;
-            at += 4;
         }
     }
 }
@@ -273,12 +286,11 @@ impl Machine {
         cursor.commit(self);
     }
 
-    fn vpu_stat(&mut self) -> Result<u32, String> {
-        // Microprograms run to completion in guest time. Finish deferred
-        // VU1 work before observing VBS1, without fencing GS rendering.
-        // Worker ownership and queued GIF output are not VU busy flags.
-        self.io.setup[1].reclaim()?;
-        Ok(0)
+    fn vpu_stat(&self) -> u32 {
+        // Microprograms complete immediately in guest time. VBS1 does
+        // not depend on host worker progress. VIF writes and GIF output
+        // stay ordered in their queues until the next synchronization.
+        0
     }
 
     #[inline(always)]
@@ -294,6 +306,12 @@ impl Machine {
             bytes[..N].copy_from_slice(&self.mem.ram.as_chunks::<N>().0[p as usize / N]);
             return Ok(u64::from_le_bytes(bytes));
         }
+        self.load_non_ram::<N>(p, ticks)
+    }
+
+    // Keep scratchpad and device handling out of the RAM instruction loop.
+    #[inline(never)]
+    fn load_non_ram<const N: usize>(&mut self, p: u32, ticks: &mut u32) -> Result<u64, String> {
         if matches!(p >> 16, 0x1000 | 0x1200) {
             self.sync_clocks(ticks);
         }
@@ -333,6 +351,16 @@ impl Machine {
                 .copy_from_slice(&value.to_le_bytes()[..N]);
             return Ok(());
         }
+        self.store_non_ram::<N>(p, value, ticks)
+    }
+
+    #[inline(never)]
+    fn store_non_ram<const N: usize>(
+        &mut self,
+        p: u32,
+        value: u64,
+        ticks: &mut u32,
+    ) -> Result<(), String> {
         if matches!(p >> 16, 0x1000 | 0x1200) {
             self.sync_clocks(ticks);
         }
@@ -375,7 +403,6 @@ impl Machine {
         let x = a as u32;
         let y = b as u32;
         let result = match op & 63 {
-            0x03 => ((y as i32) >> sh) as u64,
             0x06 => sx(y >> (x & 31)),
             0x07 => ((y as i32) >> (x & 31)) as u64,
             0x09 => {
@@ -509,7 +536,7 @@ impl Machine {
         let rt = (op >> 16 & 31) as usize;
         let rs = (op >> 21 & 31) as usize;
         let rd = (op >> 11 & 31) as usize;
-        // ADDIU only reads rs. VU0 macro arithmetic uses no scalar GPRs.
+        // ADDIU only reads rs.
         if kind == 9 {
             self.write64(
                 rt,
@@ -517,21 +544,19 @@ impl Machine {
             );
             return Ok(false);
         }
-        if kind == 0x12 && rs >= 16 && !matches!(op & 63, 56 | 57) {
-            self.vu0.execute(op)?;
-            return Ok(false);
-        }
         let x = self.regs[rs] as u64;
         let y = self.regs[rt] as u64;
         let mut dest = rt;
         let imm = op as i16 as i32;
         let addr = (x as u32).wrapping_add_signed(imm);
+        let branch_target = || current.pc.wrapping_add(4).wrapping_add_signed(imm * 4);
         let value = match kind {
             0 => {
                 dest = rd;
                 match op & 63 {
                     0 => sx((y as u32) << ((op >> 6) & 31)),
                     0x02 => sx((y as u32) >> ((op >> 6) & 31)),
+                    0x03 => ((y as i32) >> ((op >> 6) & 31)) as u64,
                     0x08 => {
                         cursor.branch(true, false, x as u32);
                         return Ok(false);
@@ -548,6 +573,17 @@ impl Machine {
                     _ => return self.execute_slow(op, current, cursor, ticks),
                 }
             }
+            1 if rt & !0x13 == 0 => {
+                if rt & 16 != 0 {
+                    self.write64(31, sx(current.pc.wrapping_add(8)));
+                }
+                cursor.branch(
+                    ((x as i64) < 0) == (rt & 1 == 0),
+                    rt & 2 != 0,
+                    branch_target(),
+                );
+                return Ok(false);
+            }
             2 | 3 => {
                 let pc4 = current.pc.wrapping_add(4);
                 if kind == 3 {
@@ -563,12 +599,7 @@ impl Machine {
                     2 => (x as i64) <= 0,
                     _ => (x as i64) > 0,
                 };
-                let pc = current.pc;
-                cursor.branch(
-                    take,
-                    kind >= 20,
-                    pc.wrapping_add(4).wrapping_add_signed(imm * 4),
-                );
+                cursor.branch(take, kind >= 20, branch_target());
                 return Ok(false);
             }
             10 => ((x as i64) < imm as i64) as u64,
@@ -577,6 +608,90 @@ impl Machine {
             13 => x | u64::from(op as u16),
             14 => x ^ u64::from(op as u16),
             15 if rs == 0 => sx(op << 16),
+            17 if rs == 8 && rt < 4 => {
+                cursor.branch(
+                    (self.fcr31 & (1 << 23) != 0) == (rt & 1 != 0),
+                    rt & 2 != 0,
+                    branch_target(),
+                );
+                return Ok(false);
+            }
+            17 if rs == 16 || rs == 20 => {
+                // Approximate scalar COP1 arithmetic with host single precision.
+                let fd = ((op >> 6) & 31) as usize;
+                use crate::vu0::{divide, finite, number};
+                let s = number(self.fpu[rd]);
+                let t = number(self.fpu[rt]);
+                self.fpu[fd] = match (rs, op & 63) {
+                    (20, 32) => (self.fpu[rd] as i32 as f32).to_bits(),
+                    (16, 0) => finite((s + t).to_bits()),
+                    (16, 1) => finite((s - t).to_bits()),
+                    (16, 2) => finite((s * t).to_bits()),
+                    (16, 3) => divide(s, t),
+                    (16, 0x16) => divide(s, t.abs().sqrt()),
+                    (16, 4) => t.abs().sqrt().to_bits(),
+                    (16, 5) => self.fpu[rd] & 0x7fffffff,
+                    (16, 6) => self.fpu[rd],
+                    (16, 7) => self.fpu[rd] ^ 0x80000000,
+                    (16, f @ (0x18..=0x1a | 0x1c..=0x1f)) => {
+                        let acc = number(self.fpu_acc);
+                        let value = match f {
+                            0x18 => s + t,
+                            0x19 => s - t,
+                            0x1a => s * t,
+                            0x1c | 0x1e => acc + s * t,
+                            _ => acc - s * t,
+                        };
+                        if !matches!(f, 0x1c | 0x1d) {
+                            self.fpu_acc = finite(value.to_bits());
+                            return Ok(false);
+                        }
+                        finite(value.to_bits())
+                    }
+                    (16, 36) => s as i32 as u32,
+                    (16, f @ (48 | 50 | 52 | 54)) => {
+                        let cond = match f {
+                            50 => s == t,
+                            52 => s < t,
+                            54 => s <= t,
+                            _ => false,
+                        };
+                        self.fcr31 = (self.fcr31 & !(1 << 23)) | ((cond as u32) << 23);
+                        return Ok(false);
+                    }
+                    _ => return Err(format!("unsupported COP1 operation {op:#010x}")),
+                };
+                return Ok(false);
+            }
+            17 if op & 0x7ff == 0 => {
+                match rs {
+                    0 => self.write64(rt, sx(self.fpu[rd])),
+                    2 if rd == 31 => self.write64(rt, sx(self.fcr31)),
+                    4 => self.fpu[rd] = y as u32,
+                    6 if rd == 31 => self.fcr31 = y as u32,
+                    _ => return Err(format!("unsupported COP1 transfer {op:#010x}")),
+                }
+                return Ok(false);
+            }
+            0x12 if rs >= 16 && !matches!(op & 63, 56 | 57) => {
+                self.vu0.execute(op)?;
+                return Ok(false);
+            }
+            0x12 if rs == 8 && rt < 4 => {
+                // BC2F/T and their likely forms test VPU-STAT.VBS1.
+                let active = self.vpu_stat() & (1 << 8) != 0;
+                cursor.branch(active == (rt & 1 != 0), rt & 2 != 0, branch_target());
+                return Ok(false);
+            }
+            0x12 if matches!(rs, 1 | 5) && op & 0x7fe == 0 => {
+                // QMFC2 / QMTC2 transfer a full vector.
+                if rs == 5 {
+                    self.vu0.write(rd, self.regs[rt]);
+                } else if rt != 0 {
+                    self.regs[rt] = self.vu0.read(rd);
+                }
+                return Ok(false);
+            }
             0x1e | 0x1f | 0x36 | 0x3e => {
                 let vector = kind >= 0x36;
                 let store = matches!(kind, 0x1f | 0x3e);
@@ -708,13 +823,6 @@ impl Machine {
                 };
                 return Ok(false);
             }
-            1 if rt & !0x13 == 0 => {
-                if rt & 16 != 0 {
-                    self.write64(31, sx(pc4.wrapping_add(4)));
-                }
-                self.branch(((a as i64) < 0) == (rt & 1 == 0), rt & 2 != 0, target);
-                return Ok(false);
-            }
             8 => sx((a as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
             16 => {
                 self.sync_clocks(ticks);
@@ -748,86 +856,6 @@ impl Machine {
             }
             24 => (a as i64).checked_add(imm as i64).ok_or("DADDI overflow")? as u64,
             25 => a.wrapping_add_signed(imm as i64),
-            17 if rs == 8 && rt < 4 => {
-                self.branch(
-                    (self.fcr31 & (1 << 23) != 0) == (rt & 1 != 0),
-                    rt & 2 != 0,
-                    target,
-                );
-                return Ok(false);
-            }
-            17 if rs == 16 || rs == 20 => {
-                // Approximate scalar COP1 arithmetic with host single precision.
-                let fd = ((op >> 6) & 31) as usize;
-                use crate::vu0::{divide, finite, number};
-                let s = number(self.fpu[rd]);
-                let t = number(self.fpu[rt]);
-                self.fpu[fd] = match (rs, op & 63) {
-                    (20, 32) => (self.fpu[rd] as i32 as f32).to_bits(),
-                    (16, 0) => finite((s + t).to_bits()),
-                    (16, 1) => finite((s - t).to_bits()),
-                    (16, 2) => finite((s * t).to_bits()),
-                    (16, 3) => divide(s, t),
-                    (16, 0x16) => divide(s, t.abs().sqrt()),
-                    (16, 4) => t.abs().sqrt().to_bits(),
-                    (16, 5) => self.fpu[rd] & 0x7fffffff,
-                    (16, 6) => self.fpu[rd],
-                    (16, 7) => self.fpu[rd] ^ 0x80000000,
-                    (16, f @ (0x18..=0x1a | 0x1c..=0x1f)) => {
-                        let acc = number(self.fpu_acc);
-                        let value = match f {
-                            0x18 => s + t,
-                            0x19 => s - t,
-                            0x1a => s * t,
-                            0x1c | 0x1e => acc + s * t,
-                            _ => acc - s * t,
-                        };
-                        if !matches!(f, 0x1c | 0x1d) {
-                            self.fpu_acc = finite(value.to_bits());
-                            return Ok(false);
-                        }
-                        finite(value.to_bits())
-                    }
-                    (16, 36) => s as i32 as u32,
-                    (16, f @ (48 | 50 | 52 | 54)) => {
-                        let cond = match f {
-                            50 => s == t,
-                            52 => s < t,
-                            54 => s <= t,
-                            _ => false,
-                        };
-                        self.fcr31 = (self.fcr31 & !(1 << 23)) | ((cond as u32) << 23);
-                        return Ok(false);
-                    }
-                    _ => return Err(format!("unsupported COP1 operation {op:#010x}")),
-                };
-                return Ok(false);
-            }
-            17 if op & 0x7ff == 0 => {
-                match rs {
-                    0 => self.write64(rt, sx(self.fpu[rd])),
-                    2 if rd == 31 => self.write64(rt, sx(self.fcr31)),
-                    4 => self.fpu[rd] = b as u32,
-                    6 if rd == 31 => self.fcr31 = b as u32,
-                    _ => return Err(format!("unsupported COP1 transfer {op:#010x}")),
-                }
-                return Ok(false);
-            }
-            0x12 if rs == 8 && rt < 4 => {
-                // BC2F/T and their likely forms test VPU-STAT.VBS1.
-                let active = self.vpu_stat()? & (1 << 8) != 0;
-                self.branch(active == (rt & 1 != 0), rt & 2 != 0, target);
-                return Ok(false);
-            }
-            0x12 if matches!(rs, 1 | 5) && op & 0x7fe == 0 => {
-                // QMFC2 / QMTC2 transfer a full vector.
-                if rs == 5 {
-                    self.vu0.write(rd, self.regs[rt]);
-                } else if rt != 0 {
-                    self.regs[rt] = self.vu0.read(rd);
-                }
-                return Ok(false);
-            }
             0x12 if matches!(rs, 2 | 6) && matches!(rd, 0..=18 | 20..=22) && op & 0x7fe == 0 => {
                 if rs == 2 {
                     let val = match rd {
@@ -857,7 +885,7 @@ impl Machine {
             0x12 if (rs == 2 && rd == 29 || matches!(rs, 2 | 6) && rd == 28) && op & 0x7fe == 0 => {
                 // FBRST reset/force-break strobes self-clear.
                 if rs == 2 {
-                    let value = if rd == 29 { self.vpu_stat()? } else { 0 };
+                    let value = if rd == 29 { self.vpu_stat() } else { 0 };
                     self.write64(rt, sx(value));
                 } else {
                     for (id, setup) in self.io.setup.iter_mut().enumerate() {

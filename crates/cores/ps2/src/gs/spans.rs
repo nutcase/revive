@@ -1,9 +1,9 @@
 //! Scanline paths for compositing screen-space layers.
-use super::{Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
+use super::{Depth, Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
 
 impl Graphics {
-    // Depth-tested RGB overlays with constant alpha. Precompute horizontal
-    // sampling once per sprite. Overlapping surfaces need ordered reads.
+    // Precompute horizontal sampling once per sprite. Overlapping
+    // surfaces still need ordered reads. Z must be read-only.
     pub(super) fn blend_scaled_rgb(&mut self, sprite: &Sprite, (dx, dy): (i32, i32)) -> bool {
         let r = &sprite.raster;
         let Some((base, stride, 0)) = r.target else {
@@ -11,29 +11,39 @@ impl Graphics {
         };
         let [x0, y0, x1, y1] = sprite.bounds.map(|v| v as usize);
         let alpha = sprite.color[3];
-        // PSMCT24 supplies alpha 128, so modulation leaves the sprite
-        // alpha unchanged. Require GEQUAL, read-only Z and disjoint VRAM.
+        let format = r.tex >> 20 & 63;
+        let texture_alpha = format == 0 && r.tex & (1 << 34) != 0;
+        let ztest = r.test >> 16 & 7;
         if r.prim & 0x50 != 0x50
             || !r.uses_source_over()
-            || r.tex >> 20 & 63 != 1
+            || format > 1
             || r.clamp & 15 != 5
             || !(1..=128).contains(&alpha)
-            || r.test >> 16 & 7 != 5
-            || (r.test & 1 != 0 && r.test & 0x3fff != 0xd)
-            || sprite.zbuf >> 32 == 0
+            || !matches!(ztest, 3 | 5)
+            || (r.test & 1 != 0 && r.test & 0x3fff != 0xd && r.test & 0x300f != 0x1001)
+            || !Depth::write_masked(r.test, sprite.zbuf)
             || x1 - x0 < 8
             || y1 - y0 < 4
             || base + 4 * ((y1 - 1) * stride + x1) > r.base
         {
             return false;
         }
-        let (start, z) = self.state.depth.address(r.ctx, y0 * stride + x0, sprite.z);
+        let (depth_start, z) = self.state.depth.address(r.ctx, y0 * stride + x0, sprite.z);
         // Let the pixel path handle wrapping or partially backed buffers.
-        let len = (y1 - y0 - 1) * stride + x1 - x0;
-        let Some(depth) = self.state.depth.data.get(start..start + 4 * len) else {
-            return false;
+        let depth = if ztest == 5 {
+            let len = (y1 - y0 - 1) * stride + x1 - x0;
+            let Some(data) = self
+                .state
+                .depth
+                .data
+                .get(depth_start..depth_start + 4 * len)
+            else {
+                return false;
+            };
+            Some(data.as_chunks::<4>().0)
+        } else {
+            None
         };
-        let depth = depth.as_chunks::<4>().0;
         let Some((dst, tex)) = self
             .state
             .vram
@@ -58,6 +68,20 @@ impl Graphics {
                 )
             })
             .collect();
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let quads: Option<Vec<_>> = if texture_alpha && depth.is_none() {
+            xs.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|group| super::neon::ScaledQuad::new(group, w))
+                .collect()
+        } else {
+            None
+        };
         for y in y0..y1 {
             let v = sprite.v_at(y as i32, dy);
             let row = |j| r.coord(j, 1) * r.stride;
@@ -67,23 +91,42 @@ impl Graphics {
             let at = y * self.width + x0;
             let pixels = &mut self.pixels.as_chunks_mut::<3>().0[at..at + xs.len()];
             let offset = (y - y0) * stride;
-            let zs = &depth[offset..offset + xs.len()];
+            let zs = depth.map(|data| &data[offset..offset + xs.len()]);
             let at = base / 4 + y * stride + x0;
             let out = &mut dst[at..at + xs.len()];
-            for (i, &(l, m, fx)) in xs.iter().enumerate() {
-                if z < u32::from_le_bytes(zs[i]) {
+            let scalar_start = 0;
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let scalar_start = if let Some(groups) = &quads {
+                let rows = [&tex[a..a + w], &tex[b..b + w]];
+                for ((group, dst), rgb) in groups
+                    .iter()
+                    .zip(out.as_chunks_mut::<4>().0)
+                    .zip(pixels.as_chunks_mut::<4>().0)
+                {
+                    group.draw(rows, v, sprite.color, dst, rgb);
+                }
+                groups.len() * 4
+            } else {
+                scalar_start
+            };
+            for (i, &(l, m, fx)) in xs.iter().enumerate().skip(scalar_start) {
+                if zs.is_some_and(|zs| z < u32::from_le_bytes(zs[i])) {
                     continue;
                 }
                 let left = Raster::column(tex[a + l], tex[b + l], fy);
                 let right = Raster::column(tex[a + m], tex[b + m], fy);
-                let src = Raster::mix_columns(left, right, fx);
-                Raster::blend_rgb(
-                    &mut out[i],
-                    src.to_le_bytes(),
-                    alpha,
-                    u64::from(alpha),
-                    &mut pixels[i],
-                );
+                let mut src = Raster::mix_columns(left, right, fx).to_le_bytes();
+                if texture_alpha {
+                    src[3] = ((u16::from(src[3]) * u16::from(alpha)) >> 7) as u8;
+                    blend_pixel(&mut out[i], src);
+                    pixels[i].copy_from_slice(&out[i][..3]);
+                } else {
+                    Raster::blend_rgb(&mut out[i], src, alpha, u64::from(alpha), &mut pixels[i]);
+                }
             }
         }
         true
@@ -439,6 +482,69 @@ mod tests {
             assert!(!gs.blend_scaled_rgb(&alias, offset));
             gs.state.depth.data.resize(512, 0);
             assert!(!gs.blend_scaled_rgb(&sprite, offset));
+        }
+    }
+
+    #[test]
+    fn scaled_rgba_matches_ordered_samples_with_alpha_and_clipped_edges() {
+        for (test, alpha, uv) in [
+            (0x31001, 128, [(-8, -16), (248, 128)]),
+            (0x3000d, 64, [(248, 128), (-8, -16)]),
+            (0x31001, 32, [(0, 0), (880, 112)]),
+            (0x51001, 97, [(0, 0), (240, 112)]),
+        ] {
+            let mut gs = Graphics::new();
+            gs.pixels.fill(53);
+            let st = &mut gs.state;
+            st.prim = 0x156;
+            st.tex0 = 16 | (4 << 26) | (3 << 30) | (1 << 34);
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.blend[0] = 0x44;
+            st.depth.test[0] = test;
+            if test == 0x3000d {
+                st.depth.buffer[0] = 1 << 32;
+            }
+            if test == 0x51001 {
+                st.depth.data = (0..1024u32).flat_map(|i| (i % 3).to_le_bytes()).collect();
+            }
+            st.vram = (0..4608).map(|i| (i * 47 + i / 23) as u8).collect();
+            for (i, texel) in st.vram[4096..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                texel[3] = [0, 0, 1, 127, 128, 129, 254, 255][i % 8];
+            }
+            let sprite = Sprite {
+                raster: Raster::new(st, Some((0, 64, 0))),
+                rect: [0, 0, 560, 208],
+                bounds: [1, 0, 34, 13],
+                uv,
+                frame: 1 << 16,
+                zbuf: st.depth.buffer[0],
+                z: 1,
+                color: [128, 128, 128, alpha],
+                fog: 0,
+                linear: true,
+                rendered: false,
+            };
+            let mut reference = gs.clone();
+            assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
+            for x in 1..34 {
+                reference.draw_sprite(Sprite {
+                    bounds: [x, 0, x + 1, 13],
+                    ..sprite
+                });
+            }
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.vram, reference.state.vram);
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+            let mut writes_z = sprite;
+            writes_z.raster.test = 0x3000d;
+            writes_z.zbuf = 0;
+            assert!(!gs.blend_scaled_rgb(&writes_z, (0, 0)));
         }
     }
 

@@ -1191,6 +1191,30 @@ fn ee_instruction_cache_observes_aliased_stores_and_unaligned_targets() {
 }
 
 #[test]
+fn ee_user_branch_fetches_target_after_delay_slot_alias_store() {
+    let mut m = rom(&[]);
+    m.pc = 0x0010_0000;
+    m.next_pc = m.pc + 4;
+    m.regs[8] = 0xa010_0000;
+    m.regs[9] = 13; // BREAK
+    let code = [
+        0x1000_0003u32, // branch to +16
+        0xad09_0010,    // replace the target through an uncached alias
+        0x240a_dead,
+        0,
+        0x240b_0001,
+        13,
+    ];
+    m.mem
+        .write(m.pc, code.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    assert_eq!(m.run_quiet(8).unwrap(), (3, true));
+    assert_eq!(m.pc, 0x0010_0014);
+    assert_eq!(m.regs[10], 0);
+    assert_eq!(m.regs[11], 0);
+}
+
+#[test]
 fn ee_blocks_match_step_across_page_delay_and_budget_boundaries() {
     let setup = || {
         let mut m = rom(&[]);
@@ -1224,6 +1248,41 @@ fn ee_blocks_match_step_across_page_delay_and_budget_boundaries() {
         assert_eq!(fast.regs, reference.regs);
         assert_eq!(fast.cop0.read(9), reference.cop0.read(9));
     }
+}
+
+#[test]
+fn ee_block_preserves_coprocessor_transfers_and_likely_delay_slots() {
+    let mut m = rom(&[]);
+    m.pc = 0x8000_0000;
+    m.next_pc = m.pc + 4;
+    m.regs[8] = (91 << 64) | u128::from(1.5f32.to_bits());
+    let code = [
+        0x4488_0800u32, // MTC1 t0,f1
+        0x4601_0880,    // ADD.S f2,f1,f1
+        0x4602_0834,    // C.LT.S f1,f2
+        0x4501_0002,    // BC1T +2
+        0x4409_1000,    // MFC1 t1,f2 in delay slot
+        0x2409_ffff,    // skipped
+        0x48a8_1800,    // QMTC2 t0,vf3
+        0x482a_1800,    // QMFC2 t2,vf3
+        0x4502_0001,    // BC1FL +1, annul the delay slot
+        0x240a_0000,
+        0x240b_fffc, // t3 = -4
+        0x0570_0002, // BLTZAL t3,+2
+        0x000b_6043, // SRA t4,t3,1 in delay slot
+        0x240c_0000, // skipped
+        13,
+    ];
+    m.mem
+        .write(0, code.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    assert_eq!(m.run_quiet(4).unwrap(), (4, false));
+    assert!(m.delay);
+    assert_eq!(m.run_quiet(12).unwrap(), (8, true));
+    assert_eq!(m.regs[9], u128::from(3.0f32.to_bits()));
+    assert_eq!(m.regs[10], m.regs[8]);
+    assert_eq!(m.regs[12], u128::from((-2i64) as u64));
+    assert_eq!(m.regs[31], u128::from(0x8000_0034u32 as i32 as u64));
 }
 
 #[test]

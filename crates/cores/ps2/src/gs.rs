@@ -1099,11 +1099,17 @@ impl Raster {
 
 #[inline]
 fn palette_entry(index: usize, swap: bool) -> usize {
-    if swap {
-        (index & !24) | ((index & 8) << 1) | ((index & 16) >> 1)
-    } else {
-        index
-    }
+    // CSM1 swaps bits 3 and 4 of the byte index (including the PSMT4 bank).
+    const ORDER: [u8; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            table[i] = ((i & !24) | ((i & 8) << 1) | ((i & 16) >> 1)) as u8;
+            i += 1;
+        }
+        table
+    };
+    if swap { ORDER[index] as usize } else { index }
 }
 
 #[inline]
@@ -2542,6 +2548,40 @@ impl Graphics {
             let ctx = raster.ctx;
             let test = self.state.depth.test[ctx];
             if raster.prim & 0x10 == 0 {
+                // NEVER + FB_ONLY still tests Z, but never updates it.
+                // Alpha clears preserve VRAM RGB. As in draw(), the RGB
+                // scanout receives the unmasked color for passing pixels.
+                if raster.prim & (FGE | 0x40) == 0
+                    && test & 0x300f == 0x1001
+                    && matches!(test >> 16 & 7, 3 | 5)
+                    && let Some((base, stride, 0xffffff)) = target
+                {
+                    let pos = y as usize * stride + x0_px as usize;
+                    let at = base / 4 + pos;
+                    let out = &mut self.state.vram.as_chunks_mut::<4>().0[at..at + pixels.len()];
+                    if test >> 16 & 7 == 3 {
+                        pixels.fill(rgb);
+                        for d in out {
+                            d[3] = alpha;
+                        }
+                        continue;
+                    }
+                    let depth = &self.state.depth;
+                    let (start, z) = depth.address(ctx, pos, z);
+                    if let Some(zs) = depth.data.get(start..start + pixels.len() * 4) {
+                        for ((d, pixel), &old) in out
+                            .iter_mut()
+                            .zip(pixels.iter_mut())
+                            .zip(zs.as_chunks::<4>().0)
+                        {
+                            if z >= u32::from_le_bytes(old) {
+                                d[3] = alpha;
+                                *pixel = rgb;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 // Keep plain fills fast. For conditional writes, test each
                 // fragment against the existing Z buffer just like triangles.
                 if raster.prim & (FGE | 0x40) != 0
@@ -2588,16 +2628,19 @@ impl Graphics {
                         if end > st.vram.len() {
                             st.vram.resize(end, 0);
                         }
-                        let [r, g, b] = rgb;
-                        for pixel in st.vram[start..end].as_chunks_mut::<4>().0 {
-                            let keep = if frame & (1 << 24) != 0 {
-                                mask | 0xff000000
-                            } else {
-                                mask
-                            };
-                            let rgba = u32::from_le_bytes([r, g, b, alpha]);
-                            *pixel = ((u32::from_le_bytes(*pixel) & keep) | (rgba & !keep))
-                                .to_le_bytes();
+                        let row = st.vram[start..end].as_chunks_mut::<4>().0;
+                        let keep = if frame & (1 << 24) != 0 {
+                            mask | 0xff000000
+                        } else {
+                            mask
+                        };
+                        if keep == 0 {
+                            row.fill(sprite.color);
+                        } else {
+                            let rgba = u32::from_le_bytes(sprite.color) & !keep;
+                            for pixel in row {
+                                *pixel = ((u32::from_le_bytes(*pixel) & keep) | rgba).to_le_bytes();
+                            }
                         }
                     }
                 }
@@ -2657,6 +2700,18 @@ impl Graphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_mapping_preserves_all_banks_and_swaps_middle_groups() {
+        for index in 0..256 {
+            let group = [0, 16, 8, 24][(index / 8) % 4];
+            assert_eq!(
+                palette_entry(index, true),
+                index / 32 * 32 + group + index % 8
+            );
+            assert_eq!(palette_entry(index, false), index);
+        }
+    }
 
     #[test]
     fn scanline_clipping_matches_pixel_coverage() {
@@ -3410,6 +3465,43 @@ mod tests {
         gs.rectangle(62 * 16, 30 * 16, 64 * 16, 32 * 16, 43);
         assert_eq!(&gs.state.vram[last..], &[0, 0, 0, 128]);
         assert_eq!(gs.state.depth.data, depth);
+    }
+
+    #[test]
+    fn alpha_clears_match_ordered_fragments_with_read_only_depth() {
+        for (test, alpha) in [(0x31001, 128), (0x51001, 0), (0x51001, 201)] {
+            let mut gs = Graphics::new();
+            gs.frame[0] = (0xffffff << 32) | (1 << 16);
+            gs.state.depth.test[0] = test;
+            gs.state.depth.buffer[0] = 1 << 24;
+            gs.state.depth.data = (0..256u32).flat_map(|i| (i % 3).to_le_bytes()).collect();
+            gs.state.prim = 6;
+            gs.state.alpha = alpha;
+            gs.color = [21, 172, 77];
+            gs.state.vram = [41, 42, 43, 44].repeat(256).into();
+            gs.pixels.fill(55);
+            let mut reference = gs.clone();
+            let target = reference.target_for_bounds(34, 4);
+            let raster = Raster::new(&reference.state, target);
+            let z = 0xff00_0001;
+            gs.rectangle(16, 16, 34 * 16, 4 * 16, z);
+            for y in 1..4 {
+                for x in 1..34 {
+                    let at = 3 * (y * reference.width + x);
+                    reference.state.draw::<false>(
+                        &raster,
+                        (x, y, z, 0),
+                        &mut reference.pixels[at..at + 3],
+                        [21, 172, 77, alpha],
+                        0,
+                        0,
+                    );
+                }
+            }
+            assert_eq!(gs.state.vram, reference.state.vram);
+            assert_eq!(gs.pixels, reference.pixels);
+            assert_eq!(gs.state.depth.data, reference.state.depth.data);
+        }
     }
 
     #[test]

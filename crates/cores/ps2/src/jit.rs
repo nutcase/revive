@@ -119,6 +119,11 @@ impl Default for Engine {
 }
 
 impl Engine {
+    #[inline]
+    pub(super) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
     fn new(enabled: bool) -> Self {
         Self(if enabled {
             Arena::new().map(|arena| {

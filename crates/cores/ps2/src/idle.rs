@@ -113,12 +113,13 @@ impl Machine {
                     let end = if DMA { first } else { until };
                     code.execute_block(self, cursor, &mut elapsed, end, &mut ticks)?
                 };
-                // Compare against the last instruction in the block (the
-                // delay slot), not the PC at which the block started.
+                // Only kernel blocks remain sequential through the delay
+                // slot, so only they can use this PC to detect idle loops.
                 let last = pc.wrapping_add((elapsed - first) * 4);
                 exit = stopped
                     || ticks == 0
                     || (!DMA
+                        && pc >= 0x8000_0000
                         && cursor.pc >= 0x8000_0000
                         && cursor.pc == last.wrapping_sub(4)
                         && !cursor.delay);
