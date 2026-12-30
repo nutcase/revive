@@ -235,18 +235,8 @@ impl Vu1 {
                         }
                     }
                 }
-                Lower::Mtir => self.vi[t & 15] = (old_s >> (32 * (lo >> 21 & 3))) as u16,
-                Lower::Mfir => {
-                    let mut v = self.vf.read(t);
-                    for lane in 0..4 {
-                        if lo & (1 << (24 - lane)) != 0 {
-                            let shift = lane * 32;
-                            v = (v & !(0xffffffffu128 << shift))
-                                | (u128::from(is as i16 as u32) << shift);
-                        }
-                    }
-                    self.vf.write(t, v);
-                }
+                Lower::Mtir => self.vi[t & 15] = crate::vu0::mtir(lo, old_s),
+                Lower::Mfir => self.vf.mfir(lo, is),
                 Lower::Add => self.vi[(lo >> 6 & 15) as usize] = is.wrapping_add(it),
                 Lower::Sub => self.vi[(lo >> 6 & 15) as usize] = is.wrapping_sub(it),
                 Lower::AddShort => {

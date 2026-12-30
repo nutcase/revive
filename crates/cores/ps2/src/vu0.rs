@@ -82,6 +82,11 @@ pub(super) fn quotient(op: u32, fs: u128, ft: u128) -> u32 {
     }
 }
 
+// Micro mode passes the source latched before the paired upper instruction.
+pub(super) fn mtir(op: u32, fs: u128) -> u16 {
+    (fs >> (32 * (op >> 21 & 3))) as u16
+}
+
 pub(super) type Control = (u32, u128, u32, u32, u16, u32);
 impl Vu0 {
     pub fn control(&self) -> Control {
@@ -98,6 +103,19 @@ impl Vu0 {
         if reg != 0 {
             self.registers.0[reg] = value;
         }
+    }
+
+    pub(super) fn mfir(&mut self, op: u32, source: u16) {
+        // Sign-extend the raw integer into each selected 32-bit lane.
+        let t = (op >> 16 & 31) as usize;
+        let mut v = self.read(t);
+        for lane in 0..4 {
+            if op & (1 << (24 - lane)) != 0 {
+                let shift = lane * 32;
+                v = (v & !(0xffffffffu128 << shift)) | (u128::from(source as i16 as u32) << shift);
+            }
+        }
+        self.write(t, v);
     }
 
     #[inline(always)]

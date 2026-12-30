@@ -722,6 +722,32 @@ fn cop2_branches_observe_idle_vu1_and_annul_only_untaken_likely_slots() {
 }
 
 #[test]
+fn vu0_macro_transfers_share_vi_and_preserve_unmasked_lanes() {
+    let mut m = rom(&[
+        0x48c8_0800, // CTC2 t0,vi1
+        0x4a22_0bfd, // VMFIR.w vf2,vi1
+        0x4a43_13fc, // VMTIR vi3,vf2z
+        0x4849_1800, // CFC2 t1,vi3
+        0x4b5f_1bfd, // VMFIR.xz vf31,vi3
+        0x4a60_13fc, // VMTIR vi0,vf2w
+        0x4be0_0bfd, // VMFIR.xyzw vf0,vi1
+        13,
+    ]);
+    m.regs[8] = 0x8000;
+    m.vu0.write(2, 0x12345678_abcd4321_87654321_11111111);
+    m.vu0.write(31, u128::MAX);
+    m.vu0.mac = 0xa5;
+    m.vu0.status = 0xc3;
+    assert_eq!(m.run_until_break(8).unwrap(), 8);
+    assert_eq!(m.vu0.read(2), 0xffff8000_abcd4321_87654321_11111111);
+    assert_eq!(m.regs[9], 0x4321);
+    assert_eq!(m.vu0.read(31), 0xffffffff_00004321_ffffffff_00004321);
+    assert_eq!(m.io.setup[0].vu.vi[0], 0);
+    assert_eq!(m.vu0.read(0), u128::from(1f32.to_bits()) << 96);
+    assert_eq!((m.vu0.mac, m.vu0.status), (0xa5, 0xc3));
+}
+
+#[test]
 fn vu0_quadwords_vector_math_and_masked_aliases_survive_restore() {
     let mut m = rom(&[
         0xd8810000, // lqc2 vf1,0(a0)

@@ -674,7 +674,16 @@ impl Machine {
                 return Ok(false);
             }
             0x12 if rs >= 16 && !matches!(op & 63, 56 | 57) => {
-                self.vu0.execute(op)?;
+                // Macro-mode transfers share VI with CFC2, CTC2 and VU0 microcode.
+                match op & 0x7ff {
+                    0x3fd if rd < 16 => self.vu0.mfir(op, self.io.setup[0].vu.vi[rd]),
+                    0x3fc if rs < 20 && rt < 16 => {
+                        if rt != 0 {
+                            self.io.setup[0].vu.vi[rt] = crate::vu0::mtir(op, self.vu0.read(rd));
+                        }
+                    }
+                    _ => self.vu0.execute(op)?,
+                }
                 return Ok(false);
             }
             0x12 if rs == 8 && rt < 4 => {
