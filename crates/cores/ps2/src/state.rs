@@ -20,7 +20,8 @@ const STATE_V8: &[u8; 8] = b"RVPS2ST8";
 const STATE_V9: &[u8; 8] = b"RVPS2ST9";
 const STATE_V10: &[u8; 8] = b"RVPS2STA";
 const STATE_V11: &[u8; 8] = b"RVPS2STB";
-const STATE: &[u8; 8] = b"RVPS2STC";
+const STATE_V12: &[u8; 8] = b"RVPS2STC";
+const STATE: &[u8; 8] = b"RVPS2STD";
 
 // Serde treats a Vec<u8> as millions of single-value writes. Pass large
 // memory windows to the compressor as contiguous slices instead.
@@ -129,6 +130,10 @@ impl Machine {
                         .unwrap_or_default(),
                     self.iop.as_ref().map_or(&[][..], |i| i.card.cwd.as_slice()),
                     self.iop.as_ref().map_or(0, |i| i.drive.sector_wait),
+                    (
+                        [self.io.vif0.stack, self.io.vif1.stack],
+                        self.io.setup.each_ref().map(|s| &s.registers),
+                    ),
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -137,7 +142,9 @@ impl Machine {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         self.sync_graphics()?;
-        let has_cwd = data.starts_with(STATE) || data.starts_with(STATE_V11);
+        let has_stacks = data.starts_with(STATE);
+        let has_wait = has_stacks || data.starts_with(STATE_V12);
+        let has_cwd = has_wait || data.starts_with(STATE_V11);
         let has_axes = has_cwd || data.starts_with(STATE_V10);
         let has_effects = has_axes || data.starts_with(STATE_V9);
         let has_targets = has_effects
@@ -178,6 +185,8 @@ impl Machine {
             let mut effects = None;
             let mut right_stick = [0; 2];
             let mut sector_wait = 0;
+            let mut stacks = [[0; 2]; 2];
+            let mut vif_registers = Default::default();
             let mut cwd: &[u8] = &[];
             let (body, acc, setup, counters, random, vu_acc, q, strip, blend, devices) =
                 if data.starts_with(STATE_V2) {
@@ -198,9 +207,15 @@ impl Machine {
                     let (body, ext, audio, targets) = if has_effects {
                         let (body, ext, audio, targets, tex1, gs_fog, dsp) = if has_axes {
                             let (v9, axes) = if has_cwd {
-                                let (v10, path) = if data.starts_with(STATE) {
-                                    let (v11, wait) =
-                                        codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                                let (v10, path) = if has_wait {
+                                    let (v11, wait) = if has_stacks {
+                                        let (v12, addresses) =
+                                            codec.deserialize(&raw).map_err(|e| e.to_string())?;
+                                        (stacks, vif_registers) = addresses;
+                                        v12
+                                    } else {
+                                        codec.deserialize(&raw).map_err(|e| e.to_string())?
+                                    };
                                     sector_wait = wait;
                                     v11
                                 } else {
@@ -347,6 +362,8 @@ impl Machine {
             }
             machine.io.spr = spr;
             machine.io.vif1 = vif1;
+            [machine.io.vif0.stack, machine.io.vif1.stack] = stacks;
+            [machine.io.setup[0].registers, machine.io.setup[1].registers] = vif_registers;
             machine.gs.busdir = busdir;
             machine.gs.frame = frame;
             match (&mut machine.iop, sub) {

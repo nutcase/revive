@@ -4,6 +4,8 @@ use crate::{Machine, timer::Timer};
 pub const GIF_FIFO: u32 = 0x1000_6000;
 const DMA_START: u32 = 1 << 8;
 const D2_DONE: u32 = 1 << 2;
+// Internal VIF pack bit, separate from width, sign and V2 replication.
+const MASKED_V3_32: u8 = 1 << 4;
 
 // Host diagnostics must not stop guest execution when the capture fills.
 pub(super) fn capture_console(output: &mut Vec<u8>, value: u32) {
@@ -53,6 +55,8 @@ pub(super) struct VifSetup {
     mark: u32,
     mask: u32,
     mask_pending: bool,
+    #[serde(skip)]
+    pub(super) registers: VifRegisters,
     base: u32,
     offset: u32,
     itops: u32,
@@ -81,12 +85,22 @@ struct Upload {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct VifRegisters {
+    row: [u32; 4],
+    col: [u32; 4],
+    pending: Option<(bool, u8)>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct VifDma {
     ctrl: u32,
     addr: u32,
     count: u32,
     pub(super) reverse: bool,
     direct: u32,
+    // Saved separately so older snapshots keep their VIF DMA layout.
+    #[serde(skip)]
+    pub(super) stack: [u32; 2],
 }
 impl VifSetup {
     pub fn valid(&self, id: usize) -> bool {
@@ -95,6 +109,16 @@ impl VifSetup {
             && (self.data.is_empty() || self.data.len() == size)
             && self.base <= 1023
             && self.offset <= 1023
+            && self
+                .registers
+                .pending
+                .is_none_or(|(_, n)| n < 4 && !self.mask_pending && self.payload.is_none())
+            && (self.vu.pack < MASKED_V3_32
+                || (self.vu.pack == MASKED_V3_32
+                    && self
+                        .payload
+                        .as_ref()
+                        .is_none_or(|u| !u.micro && u.words <= 768)))
             && self.vu.valid(id)
             && self
                 .payload
@@ -131,10 +155,12 @@ impl VifSetup {
     fn advance_upload(&mut self, vif: &[u32; 2], count: u32) {
         let upload = self.payload.as_mut().unwrap();
         upload.words -= count;
-        if count == 4
-            || !upload.micro
-                && (self.vu.pack & 8 != 0 || upload.words % (4 >> (self.vu.pack & 3)) == 0)
-        {
+        let vector_done = match self.vu.pack {
+            MASKED_V3_32 => upload.words.is_multiple_of(3),
+            pack if pack & 8 != 0 => true, // V2-16
+            pack => upload.words.is_multiple_of(4 >> (pack & 3)),
+        };
+        if count == 4 || !upload.micro && vector_done {
             self.vu.cycle = self.vu.cycle.wrapping_add(1);
             if self.vu.cycle == (vif[0] >> 8) as u16 {
                 upload.offset += (vif[0] & 255).saturating_sub(vif[0] >> 8) as usize * 16;
@@ -215,7 +241,43 @@ impl VifSetup {
         }
     }
 
+    // V3-32 consumes three words per destination vector. A vector may
+    // span DMA tags. Finish W with Z so no extra input word is consumed.
+    fn unpack_xyz(&mut self, vif: &[u32; 2], id: usize, cmd: u32) -> Result<(), String> {
+        let size = 4096 << (id * 2);
+        let upload = self.payload.as_mut().unwrap();
+        let index = (3 - upload.words as usize % 3) % 3;
+        let at = upload.offset & (size - 16);
+        let cycle = self.vu.cycle.min(3) as usize;
+        if index == 2 {
+            upload.offset = at + 16;
+        }
+        self.advance_upload(vif, 1);
+        let mask = self.mask >> (cycle * 8);
+        let last = if index == 2 { 3 } else { index };
+        for lane in index..=last {
+            let word = match (mask >> (lane * 2)) & 3 {
+                0 if lane == 3 => 0, // V3 leaves the source W unspecified.
+                0 => cmd,
+                1 => self.registers.row[lane],
+                2 => self.registers.col[cycle],
+                _ => continue, // Protect this lane, including deferred writes.
+            };
+            let dest = at + 4 * lane;
+            if !self.defer_write(false, dest, word)? {
+                if self.data.is_empty() {
+                    self.data.resize(size, 0);
+                }
+                self.data[dest..dest + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
     fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
+        if self.payload.is_some() && self.vu.pack == MASKED_V3_32 {
+            return self.unpack_xyz(vif, id, cmd);
+        }
         if let Some(mut upload) = self.payload.take() {
             let size = 4096 << (id * 2);
             let vl = self.vu.pack & 3;
@@ -273,6 +335,16 @@ impl VifSetup {
             self.advance_upload(vif, 1);
             return Ok(());
         }
+        if let Some((col, index)) = self.registers.pending {
+            let dst = if col {
+                &mut self.registers.col
+            } else {
+                &mut self.registers.row
+            };
+            dst[index as usize] = cmd;
+            self.registers.pending = (index < 3).then_some((col, index + 1));
+            return Ok(());
+        }
         if self.mask_pending {
             self.mask = cmd;
             self.mask_pending = false;
@@ -288,9 +360,10 @@ impl VifSetup {
             4 => self.itops = cmd & if id == 0 { 255 } else { 1023 },
             6 if id == 1 => self.mask_path3 = cmd & 0x8000 != 0,
             0x20 => self.mask_pending = true,
-            // MPG or unmasked V2-16 / V4-32,16,8. V2 repeats XY in ZW.
+            0x30 | 0x31 => self.registers.pending = Some((cmd >> 24 == 0x31, 0)),
+            // MPG, masked V3-32 or unmasked V2-16 / V4-32,16,8. V2 repeats XY in ZW.
             // STCYCL with CL > WL skips destination vectors between groups.
-            kind @ (0x4a | 0x65 | 0x6c..=0x6e)
+            kind @ (0x4a | 0x65 | 0x6c..=0x6e | 0x78)
                 if kind == 0x4a || (vif[1] == 0 && (vif[0] & 255) >= (vif[0] >> 8)) =>
             {
                 let micro = kind == 0x4a;
@@ -306,7 +379,9 @@ impl VifSetup {
                         offset += self.tops();
                     }
                 }
-                self.vu.pack = if micro {
+                self.vu.pack = if kind == 0x78 {
+                    MASKED_V3_32
+                } else if micro {
                     0
                 } else {
                     (kind & 3 | ((cmd >> 12) & 4) | if kind == 0x65 { 8 } else { 0 }) as u8
@@ -315,7 +390,9 @@ impl VifSetup {
                 self.payload = Some(Upload {
                     micro,
                     offset: (offset * words * 4) as usize,
-                    words: if kind == 0x65 {
+                    words: if kind == 0x78 {
+                        count * 3
+                    } else if kind == 0x65 {
                         count
                     } else {
                         (count * words) >> (self.vu.pack & 3)
@@ -335,6 +412,62 @@ impl VifSetup {
         }
         Ok(())
     }
+}
+
+// Each source chain has its own two-level return stack. CALL saves
+// the address following the inline data, even for a scratchpad callee.
+struct SourceTag {
+    addr: u32,
+    next: u32,
+    count: u32,
+    end: bool,
+}
+
+fn source_chain(
+    channel: &str,
+    tag: u64,
+    ctrl: &mut u32,
+    tadr: u32,
+    stack: &mut [u32; 2],
+) -> Result<SourceTag, String> {
+    let id = (tag >> 28) & 7;
+    let addr = (tag >> 32) as u32 & !15;
+    let inline = tadr.wrapping_add(16);
+    let count = tag as u32 & 0xffff;
+    let after = inline.wrapping_add(16 * count);
+    *ctrl = (*ctrl & 0xffff) | (tag as u32 & 0xffff0000);
+    let mut end = matches!(id, 0 | 7) || (tag & (1 << 31) != 0 && *ctrl & 0x80 != 0);
+    let depth = ((*ctrl >> 4) & 3) as usize;
+    let (addr, next) = match id {
+        0 | 3 => (addr, inline),  // REFE, REF
+        1 | 7 => (inline, after), // CNT, END
+        2 => (inline, addr),      // NEXT
+        5 => {
+            *stack
+                .get_mut(depth)
+                .ok_or_else(|| format!("{channel} DMA stack overflow"))? = after;
+            *ctrl += 16;
+            (inline, addr)
+        }
+        6 if depth == 0 => {
+            end = true;
+            (inline, after)
+        }
+        6 => {
+            let next = *stack
+                .get(depth - 1)
+                .ok_or_else(|| format!("invalid {channel} DMA stack"))?;
+            *ctrl -= 16;
+            (inline, next)
+        }
+        _ => return Err(format!("unsupported {channel} DMA tag {id}")),
+    };
+    Ok(SourceTag {
+        addr,
+        next,
+        count,
+        end,
+    })
 }
 
 impl VifDma {
@@ -360,6 +493,7 @@ impl VifDma {
             && matches!(cmd >> 24, 0x50 | 0x51)
             && setup.payload.is_none()
             && !setup.mask_pending
+            && setup.registers.pending.is_none()
         {
             self.direct = match cmd & 65535 {
                 0 => 65536,
@@ -383,18 +517,17 @@ impl VifDma {
         debug_assert_ne!(self.ctrl & DMA_START, 0);
         if self.count == 0 && self.ctrl & 4 != 0 && !setup.end {
             let tag = Io::dma_word(mem, setup.tag)?;
-            let kind = (tag >> 28) & 7;
-            let address = (tag >> 32) as u32 & !15;
-            let inline = setup.tag.wrapping_add(16);
-            self.count = tag as u32 & 65535;
-            self.ctrl = (self.ctrl & 65535) | (tag as u32 & 0xffff0000);
-            setup.end = matches!(kind, 0 | 7) || (tag & (1 << 31) != 0 && self.ctrl & 128 != 0);
-            (self.addr, setup.tag) = match kind {
-                0 | 3 => (address, inline),
-                1 | 7 => (inline, inline.wrapping_add(16 * self.count)),
-                2 => (inline, address),
-                _ => return Err(format!("unsupported VIF{id} DMA tag {kind}")),
-            };
+            let chain = source_chain(
+                if id == 0 { "VIF0" } else { "VIF1" },
+                tag as u64,
+                &mut self.ctrl,
+                setup.tag,
+                &mut self.stack,
+            )?;
+            self.addr = chain.addr;
+            setup.tag = chain.next;
+            self.count = chain.count;
+            setup.end = chain.end;
             if self.ctrl & 0x40 != 0 {
                 self.feed(setup, vif, id, (tag >> 64) as u32)?;
                 self.feed(setup, vif, id, (tag >> 96) as u32)?;
@@ -427,7 +560,7 @@ impl VifDma {
                 } else if let Some(upload) = &mut setup.payload
                     && self.direct == 0
                     && !upload.micro
-                    && setup.vu.pack & 11 == 0
+                    && setup.vu.pack & (11 | MASKED_V3_32) == 0
                     && upload.words >= 4
                     && (upload.words % 4 == 0
                         || (vif[0] & 255) == (vif[0] >> 8)
@@ -542,39 +675,20 @@ impl Io {
 
     fn gif_chain(&mut self, mem: &crate::memory::Memory) -> Result<(), String> {
         let tag = Self::dma_word(mem, self.gif_tag)? as u64;
-        let id = (tag >> 28) & 7;
-        let addr = (tag >> 32) as u32 & !15;
-        let inline = self.gif_tag.wrapping_add(16);
-        self.gif_count = tag as u32 & 0xffff;
-        self.gif_ctrl = (self.gif_ctrl & 0xffff) | (tag as u32 & 0xffff0000);
-        self.gif_end = matches!(id, 0 | 7) || (tag & (1 << 31) != 0 && self.gif_ctrl & 0x80 != 0);
-        (self.gif_addr, self.gif_tag) = match id {
-            0 | 3 => (addr, inline),                                     // REFE, REF
-            1 | 7 => (inline, inline.wrapping_add(16 * self.gif_count)), // CNT, END
-            2 => (inline, addr),                                         // NEXT
-            5 | 6 => {
-                let depth = ((self.gif_ctrl >> 4) & 3) as usize;
-                if id == 5 {
-                    if depth >= 2 {
-                        return Err("GIF DMA stack overflow".into());
-                    }
-                    self.gif_stack[depth] = inline.wrapping_add(16 * self.gif_count);
-                    self.gif_ctrl += 16;
-                    (inline, addr)
-                } else if depth == 0 {
-                    self.gif_end = true;
-                    (inline, inline.wrapping_add(16 * self.gif_count))
-                } else if depth <= 2 {
-                    self.gif_ctrl -= 16;
-                    (inline, self.gif_stack[depth - 1])
-                } else {
-                    return Err("invalid GIF DMA stack".into());
-                }
-            }
-            _ => return Err(format!("unsupported GIF DMA tag {id}")),
-        };
+        let chain = source_chain(
+            "GIF",
+            tag,
+            &mut self.gif_ctrl,
+            self.gif_tag,
+            &mut self.gif_stack,
+        )?;
+        self.gif_addr = chain.addr;
+        self.gif_tag = chain.next;
+        self.gif_count = chain.count;
+        self.gif_end = chain.end;
         Ok(())
     }
+
     pub fn dma_condition(&self) -> bool {
         let selected = self.dma_config[0] & 0x3ff;
         self.dma_stat & selected == selected
@@ -666,6 +780,7 @@ impl Io {
             0x1000_9010 => self.vif1.addr,
             0x1000_9020 => self.vif1.count,
             0x1000_9030 => self.setup[1].tag,
+            0x1000_9040 | 0x1000_9050 => self.vif1.stack[(p >> 4 & 1) as usize],
             0x1000_a000 => self.gif_ctrl,
             0x1000_a010 => self.gif_addr,
             0x1000_a020 => self.gif_count,
@@ -684,6 +799,11 @@ impl Io {
             0x1000_0000..=0x1000_1830 => self.timers[((p >> 11) & 3) as usize]
                 .read(p & 0x7ff)
                 .ok_or_else(bad)?,
+            0x1000_3900..=0x1000_3970 | 0x1000_3d00..=0x1000_3d70 if p & 15 == 0 => {
+                let regs = &self.setup[((p >> 10) & 1) as usize].registers;
+                let values = if p & 0x40 == 0 { &regs.row } else { &regs.col };
+                values[((p >> 4) & 3) as usize]
+            }
             0x10003820 | 0x10003c20 => self.setup[((p >> 10) & 1) as usize].err,
             0x10003800 => 0,
             0x10003830 | 0x10003c30 => self.setup[((p >> 10) & 1) as usize].mark,
@@ -721,6 +841,7 @@ impl Io {
             0x1000_8010 => self.vif0.addr,
             0x1000_8020 => self.vif0.count,
             0x1000_8030 => self.setup[0].tag,
+            0x1000_8040 | 0x1000_8050 => self.vif0.stack[(p >> 4 & 1) as usize],
             0x1000c000..=0x1000c030 | 0x1000c400..=0x1000c430 if p & 15 == 0 => {
                 self.links[(p >> 10 & 1) as usize].ee[(p >> 4 & 3) as usize]
             }
@@ -745,6 +866,15 @@ impl Io {
             }
             0x1000_0000..=0x1000_1830 => {
                 self.timers[((p >> 11) & 3) as usize].write(p & 0x7ff, value as u16)?
+            }
+            0x1000_3900..=0x1000_3970 | 0x1000_3d00..=0x1000_3d70 if p & 15 == 0 => {
+                let regs = &mut self.setup[((p >> 10) & 1) as usize].registers;
+                let values = if p & 0x40 == 0 {
+                    &mut regs.row
+                } else {
+                    &mut regs.col
+                };
+                values[((p >> 4) & 3) as usize] = value;
             }
             0x10003820 | 0x10003c20 => self.setup[((p >> 10) & 1) as usize].err = value & 7,
             0x10003830 | 0x10003c30 => self.setup[((p >> 10) & 1) as usize].mark = value & 0xffff,
@@ -810,12 +940,16 @@ impl Io {
             0x1000_8010 => self.vif0.addr = value & !15,
             0x1000_8020 => self.vif0.count = value & 65535,
             0x1000_8030 => self.setup[0].tag = value & !15,
+            0x1000_8040 | 0x1000_8050 => self.vif0.stack[(p >> 4 & 1) as usize] = value & !15,
+            0x1000_9040 | 0x1000_9050 => self.vif1.stack[(p >> 4 & 1) as usize] = value & !15,
             0x1000_9030 => self.setup[1].tag = value & !15,
             0x1000_9010 => self.vif1.addr = value & !15,
             0x1000_9020 => self.vif1.count = value & 65535,
             0x1000_a000 => {
-                if value & DMA_START != 0 && value & 0x48 != 0 {
-                    return Err("unsupported GIF DMA mode".into());
+                // Keep TTE in CHCR. Only VIF consumes the two extra tag
+                // words as commands. PATH3 receives whole payload qwords.
+                if value & DMA_START != 0 && value & 8 != 0 {
+                    return Err(format!("unsupported GIF DMA mode {value:#010x}"));
                 }
                 self.gif_ctrl = value;
                 self.gif_end = value & 4 == 0;
