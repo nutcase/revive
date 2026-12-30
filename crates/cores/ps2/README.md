@@ -384,8 +384,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   V2-16 and V4-32/16/8 UNPACK with destination skipping. VIF1 MSCAL, MSCALF and
   MSCNT run microcode synchronously. The interpreter handles a subset
   of vector pairs, MTIR and MFIR register transfers, integer branches,
-  delay slots, double buffering and XGKICK. It has an instruction limit
-  and no pipeline timing model.
+  delay slots, double buffering and XGKICK. FMAND approximates the
+  four-cycle MAC flag delay by counting issued instruction pairs.
+  Pipeline stalls are not modeled. Microprograms have an instruction limit.
   VU0 can also run uploaded code through VCALLMS.
 - Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
   a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,

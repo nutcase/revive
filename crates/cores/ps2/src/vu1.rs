@@ -9,6 +9,9 @@ pub(super) use worker::Worker;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Vu1 {
     pub vf: Vu0,
+    // Transient within execute(). No in-flight pairs survive a microprogram.
+    #[serde(skip)]
+    pub(super) mac_history: u64,
 
     pub vi: [u16; 16],
     pub pc: u16,
@@ -84,6 +87,7 @@ impl Vu1 {
         if data.is_empty() {
             data.resize(code.len(), 0);
         }
+        self.mac_history = u64::from(self.vf.mac) * 0x0001_0001_0001_0001;
         let mut end = false;
         // A taken branch replaces the PC following the delay slot.
         let mut next_pc = (self.pc + 1) & pc_mask;
@@ -110,6 +114,9 @@ impl Vu1 {
                 let pc = self.pc;
                 self.pc = next_pc;
                 next_pc = (next_pc + 1) & pc_mask;
+                // FMAND sees flags four cycles after the producing upper op.
+                // Approximate one cycle per issued pair, including delay slots.
+                self.mac_history = (self.mac_history << 16) | u64::from(self.vf.mac);
                 if CACHED {
                     exec(self, hi, lo, data, pc, pc_mask, &mut next_pc)?;
                 } else {
@@ -138,7 +145,6 @@ impl Vu1 {
         next_pc: &mut u16,
     ) -> Result<(), String> {
         let old_clip = self.vf.clip;
-        let old_mac = self.vf.mac;
         let old_s = self.vf.read((lo >> 11 & 31) as usize);
         // A paired upper instruction can overwrite the divisor while
         // itself reading Q. Latch both inputs before committing either.
@@ -202,7 +208,7 @@ impl Vu1 {
                 Lower::ClipAnd => self.vi[1] = u16::from(old_clip & lo & 0xffffff != 0),
                 Lower::ClipOr => self.vi[1] = u16::from((old_clip | lo) & 0xffffff == 0xffffff),
                 Lower::ClipGet => self.vi[t & 15] = old_clip as u16 & 4095,
-                Lower::MacAnd => self.vi[t & 15] = is & old_mac,
+                Lower::MacAnd => self.vi[t & 15] = is & (self.mac_history >> 48) as u16,
                 Lower::Link => {
                     self.vi[t & 15] = (pc + 2) & pc_mask;
                     *next_pc = if lo >> 25 == 0x21 {
@@ -318,6 +324,42 @@ impl Vu1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fmand_reads_successive_sign_masks_four_pairs_later_across_branch() {
+        // SUB.x and SUB.y generate different signs for two clipping planes.
+        // Branch over a NOP. The delay slot still advances the flag pipeline.
+        let pairs = [
+            0x0101_002c_8000_033cu64, // SUB.x vf0, vf0, vf1
+            0x0081_002c_8000_033c,    // SUB.y vf0, vf0, vf1
+            0x0000_02ff_4000_0002,    // B +2
+            0x0000_02ff_3402_0800,    // FMAND vi2, vi1 (incoming MAC)
+            0x0000_02ff_8000_033c,    // skipped
+            0x4000_02ff_3403_0800,    // FMAND vi3, vi1 (X)
+            0x0000_02ff_3404_0800,    // FMAND vi4, vi1 (Y)
+        ];
+        for size in [4096, 16384] {
+            let mut code = vec![0; size];
+            let bytes = pairs.map(u64::to_le_bytes);
+            code[..bytes.len() * 8].copy_from_slice(bytes.as_flattened());
+            let mut vu = Vu1::default();
+            vu.vf.write(1, 0x3f80_0000_3f80_0000);
+            vu.vi[1] = 0xf0;
+            let mut blocks = Blocks::new(size / 8);
+            for cached in [false, true] {
+                vu.vf.mac = 0x21;
+                vu.vi[2..5].fill(0);
+                let mut data = Vec::new();
+                if cached {
+                    vu.execute::<true>(&code, &mut data, Some(0), &mut blocks)
+                        .unwrap();
+                } else {
+                    vu.run(&code, &mut data, Some(0)).unwrap();
+                }
+                assert_eq!(&vu.vi[2..5], &[0x20, 0x80, 0x40]);
+            }
+        }
+    }
 
     #[test]
     fn kick_wraps_through_payload_and_stops_at_complete_eop() {
