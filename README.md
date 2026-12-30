@@ -813,7 +813,7 @@ cargo test --release -p revive-cli ps2_local_menu_with_keyboard_and_virtual_pad 
 ## Nintendo 64
 
 ```sh
-cargo run --release -- "roms/nintendo64/Super Mario 64 (USA).z64"
+cargo run --release -- "roms/nintendo64/Super Mario 64 (Japan).n64"
 cargo run --release -- run game.v64 --system n64
 ```
 
@@ -823,13 +823,12 @@ required. `.z64`, `.n64`, and `.v64` cartridge dumps are validated and normalize
 by their headers. N64 archives must first be extracted; PS1 CUE ZIP handling is
 unchanged. Output stays 4:3, including resolution changes, with the cartridge's
 NTSC/PAL pacing and stereo audio. Release builds are recommended.
-Angrylion uses four workers including the main thread and shares them with
-frame conversion. Apple Silicon automatically uses NEON for video interpolation,
-pixel conversion and RSP accumulator saturation.
 
 Initial scope: one player, 8 MiB Expansion Pak, Controller Pak and cartridge
 saves. 64DD, Transfer Pak, rumble, online play and high-resolution rendering
 are not exposed.
+
+### Controls
 
 | N64 control | Keyboard | SDL gamepad |
 | --- | --- | --- |
@@ -844,6 +843,8 @@ are not exposed.
 The gamepad connects automatically and can be unplugged/reconnected. Analog
 input has a radial deadzone; keyboard diagonals have a normalized magnitude.
 Focus loss and UI keyboard capture release both buttons and the stick.
+
+### Saves and cheats
 
 Cartridge EEPROM/SRAM/FlashRAM and Controller Pak data share
 `states/n64/<rom-stem>/<rom-sha256>/cartridge.srm`, written atomically every 60 frames when
@@ -868,11 +869,43 @@ The memory panel exposes `rdram` in N64 guest byte-address order; existing
 `cheats/n64/<rom-stem>/cheats.json`. Offsets start at zero, not at the virtual
 CPU address `0x80000000`. GameShark-code import is not implemented.
 
+### Performance on Apple Silicon
+
+The default build uses four Angrylion workers, including the main thread.
+They render the frame and then split large XRGB8888 frames into rows for
+RGBA conversion. Apple Silicon uses NEON automatically for pixel conversion,
+horizontal 2× interpolation and RSP accumulator saturation. The core also
+skips the 8 MiB RDRAM copy until a tool requests a guest memory snapshot.
+
+To measure core speed with scripted input and temporary saves, run the
+following command from the repository root with a local cartridge dump.
+
+```sh
+cargo run --release -p n64-core --example n64_probe -- \
+  "roms/nintendo64/Super Mario 64 (Japan).n64" 2400
+```
+
+On an Apple M2, the median of three 2,400-frame runs with that cartridge
+gave the following results. The probe times `step_frame()` only. Window
+presentation, frame pacing and audio playback are outside the measurement.
+Timings vary with host load. For comparisons, repeat the probe under similar
+conditions and use the same ROM, input sequence and frame count.
+
+| Core time per frame | Before (`7af9a0c`) | After (`d75fa16`) | Reduction |
+| --- | ---: | ---: | ---: |
+| Mean | 4.83 ms | 3.82 ms | 21% |
+| 95th percentile | 10.75 ms | 9.06 ms | 16% |
+
+A separate 3,600-frame comparison found identical video and audio hashes
+across the two builds. RDRAM hashes also matched every 600 frames.
+
+### Validation
+
 See [N64 upstream/build/validation notes](crates/cores/n64/UPSTREAM.md) for the
 pinned source, native fixes, build dependencies, and opt-in local-ROM tests.
 
-Validation targets macOS on Apple Silicon with the local Super Mario 64 (USA)
-cartridge. It covers boot, scripted input, video/audio output, RDRAM access,
+The local checks below use Super Mario 64 (Japan) on macOS with Apple Silicon.
+They cover boot, scripted input, video/audio output, RDRAM access,
 state restoration and continued execution, save-file reopening, rejection of
 invalid saves/states, and coexistence with the PS1 core. This is not a full
 playthrough or an all-games compatibility claim. Physical gamepad operation
@@ -881,6 +914,7 @@ occur during long host scheduling stalls.
 
 ```sh
 cargo test -p n64-core -p revive-core -p revive-cli
-REVIVE_N64_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (USA).z64" \
-  cargo test --release -p revive-core --test n64_local_rom -- --ignored --nocapture
+export REVIVE_N64_TEST_ROM="$PWD/roms/nintendo64/Super Mario 64 (Japan).n64"
+cargo test --release -p n64-core -- --include-ignored --test-threads=1
+cargo test --release -p revive-core --test n64_local_rom -- --ignored --nocapture
 ```
