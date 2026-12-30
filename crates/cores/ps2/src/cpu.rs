@@ -218,22 +218,11 @@ impl InstructionCache {
         }
         // The JIT does not interleave DMA reads with guest stores.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let end = *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if !DMA
-            && end - *elapsed + 1 >= crate::jit::MIN_WORDS
+            && until - *elapsed + 1 >= crate::jit::MIN_WORDS
             && !cursor.delay
             && cursor.next == pc.wrapping_add(4)
-            && let Some((count, next)) = ee.jit.run(
-                pc,
-                crate::jit::Memory {
-                    ram: &mut ee.mem.ram,
-                    cop0: &mut ee.cop0,
-                    code: at as usize,
-                },
-                &mut ee.regs,
-                end - *elapsed + 1,
-            )
+            && let Some((count, next)) = ee.run_native(pc, at, until - *elapsed + 1)
         {
             *elapsed += count - 1;
             *ticks = *elapsed;
@@ -382,6 +371,7 @@ impl Machine {
         }
         let p = self.cop0.translate(addr, true)?;
         if (p as usize) < crate::RAM_BYTES {
+            self.mem.note_write(p as usize, N);
             self.mem.ram.as_chunks_mut::<N>().0[p as usize / N]
                 .copy_from_slice(&value.to_le_bytes()[..N]);
             return Ok(());
@@ -553,7 +543,7 @@ impl Machine {
     // Keep common operations in the fetch loop. Single stepping and cached
     // execution share the same instruction semantics.
     #[inline(always)]
-    fn execute_word(
+    pub(super) fn execute_word(
         &mut self,
         op: u32,
         cursor: &mut Cursor,
@@ -788,6 +778,7 @@ impl Machine {
                     self.regs[rt]
                 };
                 if (base as usize) < crate::RAM_BYTES {
+                    self.mem.note_write(base as usize, 16);
                     self.mem.ram.as_chunks_mut::<16>().0[base as usize / 16] = value.to_le_bytes();
                     return Ok(false);
                 }

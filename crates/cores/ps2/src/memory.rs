@@ -22,6 +22,9 @@ pub(super) struct Memory {
     pub iop_ram: Vec<u8>,
     #[serde(with = "crate::state::bytes")]
     pub ram: Vec<u8>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    pub code: crate::jit::CodePages,
     #[serde(skip)]
     pub rom: Vec<u8>,
     #[serde(with = "crate::state::bytes")]
@@ -33,6 +36,8 @@ impl Memory {
         Self {
             iop_ram: vec![0; 0x200000],
             ram,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            code: Default::default(),
             rom,
             scratch: vec![0; 0x4000],
         }
@@ -53,7 +58,18 @@ impl Memory {
         Ok(bytes.try_into().unwrap())
     }
 
+    // CPU stores, SIF/DMA writes and external edits must all invalidate
+    // native instructions by physical page, regardless of the virtual alias.
+    #[inline(always)]
+    pub fn note_write(&mut self, _start: usize, _len: usize) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.code.write(_start, _len);
+    }
+
     pub fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        if (addr as usize) < crate::RAM_BYTES {
+            self.note_write(addr as usize, bytes.len());
+        }
         let (bank, base) = match addr {
             0x1c000000..=0x1c1fffff => (&mut self.iop_ram, 0x1c000000),
             0..=0x01ff_ffff => (&mut self.ram, 0),

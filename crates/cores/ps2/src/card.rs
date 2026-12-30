@@ -229,6 +229,9 @@ impl Card {
     }
 
     fn dispatch(&mut self, mem: &mut Memory, fno: u32, addr: u32, len: u32) -> u32 {
+        // RPCs can write several non-contiguous EE buffers via raw slices.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        mem.code.invalidate_all();
         let start = addr as usize;
         let args = mem.iop_ram.get(start..start + len.min(1056) as usize);
         args.ok_or(INVALID)

@@ -140,6 +140,7 @@ impl Machine {
             return false;
         };
         *byte = value;
+        self.mem.note_write(offset, 1);
         true
     }
 

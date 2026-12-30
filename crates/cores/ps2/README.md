@@ -220,18 +220,35 @@ tracks ASID and is discarded on TLB writes and state loads. Sequential
 RAM blocks reuse the page translation and fetch each instruction after
 the preceding stores, including stores through aliases.
 
-On Apple Silicon macOS, set `REVIVE_PS2_JIT=1` before launch to try the
-experimental ARM64 EE recompiler. It translates hot integer blocks and
-selected branches with their delay slots. It supports scalar GPR loads and
-stores and 128-bit LQ/SQ transfers to EE main RAM. Each call checks live
-instruction bytes, address translations, alignment and write permissions.
-Constant-stride loops stop at page boundaries. Writes overlapping the
-executing block and accesses using a modified base fall back to the
-interpreter. Device events, graphics DMA, unsupported operations
-and unavailable executable memory use the interpreter. The code cache is
-host-only and is never included in save states. Leave the variable unset
-for the default interpreter. Short blocks can cost more to look up and
-validate than to interpret.
+On macOS running on Apple Silicon, the ARM64 EE recompiler is enabled by
+default. Set `REVIVE_PS2_JIT=0` to force the interpreter or `REVIVE_PS2_JIT=1`
+to explicitly enable the recompiler. Other platforms use the interpreter.
+
+The recompiler translates hot integer, multiply/divide,
+branch and delay slot instructions, MMI operations, scalar and quadword RAM
+transfers and unaligned merge loads/stores. COP1 arithmetic, comparisons,
+conversions, accumulator operations and transfers use ARM64 instructions.
+VU0 macro instructions use NEON with per-lane write masks and MAC/status
+updates. COP1/COP2 branches latch conditions before the delay slot. VU0
+microprogram calls and VU reset writes return to the interpreter.
+
+Compiled user blocks link directly
+or use a tagged target table for register jumps. Kernel branches return to the
+scheduler for idle detection. Each block checks its budget against the existing
+IOP and device deadlines. Graphics DMA retains per-instruction interleaving.
+
+RAM translations are cached by virtual page with write permission checks.
+Writes to physical code pages invalidate all aliases and incoming links.
+TLB writes, ASID changes and state loads discard compiled mappings.
+A failed memory guard resumes interpretation at the access or, for a delay
+slot, at its branch. MMIO, scratchpad, unsupported operations and unavailable
+executable memory use the interpreter. Save states contain no native code.
+
+For debugging with the JIT enabled, set `REVIVE_PS2_JIT_VERIFY=1`.
+This disables chaining and replays each native block or completed prefix
+with the interpreter. It checks control flow, GPRs, both HI/LO pairs, SA,
+FPU registers and flags, VU0 vector, integer and control registers, and
+the RAM spans touched by stores. Verification adds significant overhead.
 
 On little-endian AArch64 builds with NEON, VU0 and VU1 share four-lane
 implementations of add, subtract, multiply, multiply-add/subtract, MAX
