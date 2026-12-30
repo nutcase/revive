@@ -2254,6 +2254,46 @@ fn deferred_gs_error_stops_snapshot_and_resize_invalidates_scanout() {
 }
 
 #[test]
+fn graphics_dma_polls_stay_in_a_block_until_a_clock_read() {
+    for channel in [0x1000_9000, 0x1000_a000] {
+        let setup = || {
+            let mut m = idle_pair();
+            // Cross an instruction page, then loop over live channel
+            // registers. The timer read must observe all preceding ticks.
+            m.pc = 0x8000_0ff8;
+            m.next_pc = m.pc + 4;
+            m.regs[8] = channel as u128;
+            m.regs[9] = 0x1000_0000;
+            let code = [
+                0x8d0a_0000u32, // lw t2,CHCR(t0)
+                0x240b_0005,    // li t3,5
+                0x8d0c_0010,    // lw t4,MADR(t0)
+                0x256b_ffff,    // addiu t3,t3,-1
+                0x1560_fffd,    // bnez t3,loop
+                0x8d0d_0020,    // lw t5,QWC(t0) in the delay slot
+                0x8d2e_0000,    // lw t6,T0_COUNT(t1)
+            ];
+            m.mem
+                .write(0xff8, code.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            m.io.write(0x1000_e000, 1).unwrap();
+            m.io.write(channel + 0x10, 0x2000).unwrap();
+            m.io.write(channel + 0x20, 32).unwrap();
+            m.io.write(channel, 0x101).unwrap();
+            m
+        };
+        let (mut fast, mut reference) = (setup(), setup());
+        assert_eq!(fast.run_batch::<true>(32).unwrap(), (23, false));
+        for _ in 0..23 {
+            assert!(!reference.step().unwrap());
+        }
+        assert_eq!(fast.regs[12], 0x2000 + 19 * 16);
+        assert_eq!(fast.regs[13], 10);
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+    }
+}
+
+#[test]
 fn gif_batch_preserves_dma_order_and_delay_slot_interrupt() {
     let setup = || {
         let mut m = idle_pair();

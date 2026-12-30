@@ -194,10 +194,9 @@ impl InstructionCache {
     }
 
     // The caller has counted the first instruction. Run through branches
-    // within one translated page, up to the next event. During DMA the
-    // budget is just one instruction.
+    // within one translated page, up to the next event.
     #[inline(always)]
-    pub fn execute_block(
+    pub fn execute_block<const DMA: bool>(
         &mut self,
         ee: &mut Machine,
         cursor: &mut Cursor,
@@ -206,6 +205,9 @@ impl InstructionCache {
         ticks: &mut u32,
     ) -> Result<bool, String> {
         let pc = cursor.pc;
+        if DMA && ee.tick_graphics_dma(pc)? {
+            return ee.finish_graphics_dma(cursor, ticks);
+        }
         let at = self
             .translate(ee, pc)
             .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
@@ -214,10 +216,12 @@ impl InstructionCache {
                 .execute_mapped(at, cursor, ticks)
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"));
         }
+        // The JIT does not interleave DMA reads with guest stores.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let end = *elapsed + (until - *elapsed).min((4095 - (at & 4095)) / 4);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if end - *elapsed + 1 >= crate::jit::MIN_WORDS
+        if !DMA
+            && end - *elapsed + 1 >= crate::jit::MIN_WORDS
             && !cursor.delay
             && cursor.next == pc.wrapping_add(4)
             && let Some((count, next)) = ee.jit.run(
@@ -254,21 +258,42 @@ impl InstructionCache {
                 Ok(true) => return Ok(true),
                 Err(e) => return Err(format!("EE at {current:#010x}: {e}")),
             }
-            // Keep kernel and JIT block boundaries intact. The scheduler
-            // checks for a kernel idle loop after its branch delay slot.
+            // Outside DMA the scheduler checks for kernel idle loops
+            // after the branch delay slot. DMA can follow in-page branches.
             if *ticks == 0
                 || *elapsed == until
                 || cursor.pc & !0xffc != page
-                || (sequential && cursor.pc != current.wrapping_add(4))
+                || (!DMA && sequential && cursor.pc != current.wrapping_add(4))
             {
                 return Ok(false);
             }
             *elapsed += 1;
+            // Read DMA sources before the corresponding EE instruction,
+            // even across branches and writes to the same page.
+            if DMA && ee.tick_graphics_dma(cursor.pc)? {
+                *ticks = *elapsed;
+                return ee.finish_graphics_dma(cursor, ticks);
+            }
         }
     }
 }
 
 impl Machine {
+    // An interrupt on the completion tick can redirect this very fetch.
+    #[inline(never)]
+    fn finish_graphics_dma(
+        &mut self,
+        cursor: &mut Cursor,
+        ticks: &mut u32,
+    ) -> Result<bool, String> {
+        self.sync_clocks(ticks);
+        cursor.commit(self);
+        let pc = cursor.pc;
+        let result = self.execute_after_tick();
+        *cursor = Cursor::from_machine(self);
+        result.map_err(|e| format!("EE at {pc:#010x}: {e}"))
+    }
+
     // Scalar instructions update only the low 64 bits of a 128-bit GPR.
     fn write64(&mut self, reg: usize, value: u64) {
         if reg != 0 {
@@ -314,6 +339,14 @@ impl Machine {
     // Keep scratchpad and device handling out of the RAM instruction loop.
     #[inline(never)]
     fn load_non_ram<const N: usize>(&mut self, p: u32, ticks: &mut u32) -> Result<u64, String> {
+        // These registers are updated by the per-instruction DMA tick,
+        // independent of deferred timers and the field clock. Polling
+        // them cannot schedule an event or change the active channel.
+        if N == 4
+            && let Some(value) = self.io.read_graphics_dma(p)
+        {
+            return Ok(u64::from(value));
+        }
         if matches!(p >> 16, 0x1000 | 0x1200) {
             self.sync_clocks(ticks);
         }

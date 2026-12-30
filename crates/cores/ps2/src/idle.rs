@@ -95,25 +95,10 @@ impl Machine {
                 // A clock sync clears ticks and always ends the batch.
                 ticks = elapsed;
                 let pc = cursor.pc;
-                // DMA reads the current RAM contents before the EE can
-                // overwrite them. Completion can interrupt this very
-                // instruction, so retire clocks and check interrupt lines.
-                let done = DMA
-                    && self
-                        .tick_graphics_dma()
-                        .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
                 let first = elapsed;
-                stopped = if done {
-                    self.sync_clocks(&mut ticks);
-                    cursor.commit(self);
-                    let result = self.execute_after_tick();
-                    *cursor = crate::cpu::Cursor::from_machine(self);
-                    result.map_err(|e| format!("EE at {pc:#010x}: {e}"))?
-                } else {
-                    let end = if DMA { first } else { until };
-                    code.execute_block(self, cursor, &mut elapsed, end, &mut ticks)?
-                };
-                // Only kernel blocks remain sequential through the delay
+                stopped =
+                    code.execute_block::<DMA>(self, cursor, &mut elapsed, until, &mut ticks)?;
+                // Outside DMA, kernel blocks stay sequential through the delay
                 // slot, so only they can use this PC to detect idle loops.
                 let last = pc.wrapping_add((elapsed - first) * 4);
                 exit = stopped

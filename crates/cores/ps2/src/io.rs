@@ -535,6 +535,7 @@ impl Io {
         }
     }
 
+    #[inline(always)]
     pub(super) fn dma_word(mem: &crate::memory::Memory, address: u32) -> Result<u128, String> {
         Ok(u128::from_le_bytes(mem.read(Self::dma_address(address)?)?))
     }
@@ -657,6 +658,23 @@ impl Io {
         Ok(())
     }
 
+    // Side-effect-free channel registers. These always reflect the
+    // current DMA tick, even when the EE clock update is deferred.
+    pub(super) fn read_graphics_dma(&self, p: u32) -> Option<u32> {
+        Some(match p {
+            0x1000_9000 => self.vif1.ctrl,
+            0x1000_9010 => self.vif1.addr,
+            0x1000_9020 => self.vif1.count,
+            0x1000_9030 => self.setup[1].tag,
+            0x1000_a000 => self.gif_ctrl,
+            0x1000_a010 => self.gif_addr,
+            0x1000_a020 => self.gif_count,
+            0x1000_a030 => self.gif_tag,
+            0x1000_a040 | 0x1000_a050 => self.gif_stack[(p >> 4 & 1) as usize],
+            _ => return None,
+        })
+    }
+
     pub fn read(&mut self, p: u32) -> Result<u32, String> {
         let bad = || format!("unsupported MMIO read at {p:#010x}");
         Ok(match p {
@@ -703,18 +721,9 @@ impl Io {
             0x1000_8010 => self.vif0.addr,
             0x1000_8020 => self.vif0.count,
             0x1000_8030 => self.setup[0].tag,
-            0x1000_9030 => self.setup[1].tag,
-            0x1000_9000 => self.vif1.ctrl,
-            0x1000_9010 => self.vif1.addr,
-            0x1000_9020 => self.vif1.count,
-            0x1000_a000 => self.gif_ctrl,
-            0x1000_a010 => self.gif_addr,
-            0x1000_a020 => self.gif_count,
             0x1000c000..=0x1000c030 | 0x1000c400..=0x1000c430 if p & 15 == 0 => {
                 self.links[(p >> 10 & 1) as usize].ee[(p >> 4 & 3) as usize]
             }
-            0x1000a030 => self.gif_tag,
-            0x1000a040 | 0x1000a050 => self.gif_stack[(p >> 4 & 1) as usize],
             0x1000e020 | 0x1000e030 | 0x1000e040 | 0x1000e050 => {
                 self.dma_config[((p - 0x1000e020) >> 4) as usize]
             }
@@ -725,7 +734,7 @@ impl Io {
             0x1000_f430 => 0,
             0x1000_f440 => self.rdram_reply(),
             0x1000_f520 => self.dma_enable,
-            _ => return Err(bad()),
+            _ => return self.read_graphics_dma(p).ok_or_else(bad),
         })
     }
 
@@ -874,15 +883,17 @@ impl Machine {
     // PATH1 output from the preceding tick is always forwarded before
     // the next VIF1 or GIF transfer, including when clocks are batched.
     #[inline(always)]
-    pub(super) fn tick_graphics_dma(&mut self) -> Result<bool, String> {
+    pub(super) fn tick_graphics_dma(&mut self, pc: u32) -> Result<bool, String> {
+        let error = |e| format!("EE at {pc:#010x}: {e}");
         if self.io.setup[1].has_path1() {
-            self.io.setup[1].forward(&mut self.gs)?;
+            self.io.setup[1].forward(&mut self.gs).map_err(error)?;
         }
         if self.io.vif1.ctrl & DMA_START != 0 {
             self.tick_vif1()
         } else {
             self.tick_gif()
         }
+        .map_err(error)
     }
 
     #[inline(always)]
