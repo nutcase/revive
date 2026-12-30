@@ -394,6 +394,21 @@ impl GsState {
             let at = base + (y * stride + x) * 4;
             let old = u32::from_le_bytes(self.vram[at..at + 4].try_into().unwrap());
             dst.copy_from_slice(&old.to_le_bytes()[..3]);
+            // Transparent flat sprites keep RGB but can clear alpha and
+            // write depth independently, depending on TEST.AFAIL.
+            if color[3] == 0 && raster.prim & 0x57 == 0x46 && raster.blend != SCALED_DIFFERENCE {
+                let pass = raster.alpha_passes(0);
+                let fail = raster.test >> 12 & 3;
+                if pass || fail == 2 {
+                    // ZB_ONLY
+                    self.depth.store(write);
+                }
+                if pass || fail == 1 {
+                    // FB_ONLY
+                    self.vram[at + 3] &= (mask >> 24) as u8;
+                }
+                return;
+            }
             if let Some(alpha) = raster.shade::<LINEAR>(&self.vram, dst, color, u, v, fog) {
                 self.depth.store(write);
                 let rgba = u32::from_le_bytes([dst[0], dst[1], dst[2], alpha]);
@@ -756,6 +771,25 @@ impl Raster {
             .unwrap_or_default()
     }
 
+    #[inline]
+    fn alpha_passes(&self, out_alpha: i32) -> bool {
+        let test = self.test;
+        if test & 1 == 0 {
+            return true;
+        }
+        let reference = (test >> 4 & 255) as i32;
+        match test >> 1 & 7 {
+            0 => false,
+            1 => true,
+            2 => out_alpha < reference,
+            3 => out_alpha <= reference,
+            4 => out_alpha == reference,
+            5 => out_alpha >= reference,
+            6 => out_alpha > reference,
+            _ => out_alpha != reference,
+        }
+    }
+
     #[inline(always)]
     fn shade<const LINEAR: bool>(
         &self,
@@ -774,22 +808,8 @@ impl Raster {
             [128; 4]
         };
         let out_alpha = (tex[3] as i32 * color[3] as i32 / 128).min(255);
-        let test = self.test;
-        if test & 1 != 0 {
-            let reference = (test >> 4 & 255) as i32;
-            let pass = match test >> 1 & 7 {
-                0 => false,
-                1 => true,
-                2 => out_alpha < reference,
-                3 => out_alpha <= reference,
-                4 => out_alpha == reference,
-                5 => out_alpha >= reference,
-                6 => out_alpha > reference,
-                _ => out_alpha != reference,
-            };
-            if !pass && test >> 12 & 3 == 0 {
-                return None;
-            }
+        if self.test & 0x3000 == 0 && !self.alpha_passes(out_alpha) {
+            return None;
         }
         let alpha = if self.prim & 0x40 != 0 {
             out_alpha
@@ -799,9 +819,7 @@ impl Raster {
         let blend = self.blend;
         // With D=zero an alpha of zero writes black instead of preserving Cd.
         if alpha == 0 && blend != SCALED_DIFFERENCE {
-            // A flat sprite can clear framebuffer alpha while blending
-            // leaves RGB intact. A later texture read sees the stored alpha.
-            return (self.prim & 0x17 == 6).then_some(0);
+            return None;
         }
         if self.prim & FGE == 0
             && color[..3] == [128; 3]
@@ -3574,6 +3592,28 @@ mod tests {
             gs.rectangle(0, 0, 16, 16, 0);
             assert_eq!(&gs.state.vram[..4], &[17, 33, 55, alpha]);
             assert_eq!(gs.state.vram[7], 128);
+        }
+    }
+
+    #[test]
+    fn transparent_sprite_obeys_alpha_fail_write_controls() {
+        for (fail, alpha, depth) in [
+            (0, 128, 7),  // KEEP
+            (1, 0, 7),    // FB_ONLY
+            (2, 128, 42), // ZB_ONLY
+            (3, 128, 7),  // RGB_ONLY
+        ] {
+            let mut gs = Graphics::new();
+            gs.state.prim = 0x46;
+            gs.state.blend[0] = 0x44;
+            gs.state.alpha = 0;
+            gs.frame[0] = 1 << 16;
+            gs.state.depth.test[0] = 0x30001 | (fail << 12); // ATST=NEVER, ZTST=ALWAYS
+            gs.state.depth.fill(0, 0, 7, 1);
+            gs.state.vram = [17, 33, 55, 128].repeat(64).into();
+            gs.rectangle(0, 0, 16, 16, 42);
+            assert_eq!(&gs.state.vram[..4], &[17, 33, 55, alpha], "AFAIL={fail}");
+            assert_eq!(gs.state.depth.data[0], depth, "AFAIL={fail}");
         }
     }
 
