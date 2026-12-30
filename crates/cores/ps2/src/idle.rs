@@ -159,34 +159,7 @@ impl Machine {
         if limit == 0 {
             return Ok((0, false));
         }
-        let mut elapsed = limit;
-        let mut replaced = false;
-        if let Some(iop) = &mut self.iop {
-            let phase = u32::from(self.phase);
-            let iop_ticks = (limit + phase) / 8;
-            let mut left = iop_ticks;
-            while left > 0 {
-                let executed = iop.run_quiet(&mut self.mem, &mut self.io, left)?;
-                if executed > 0 {
-                    left -= executed;
-                    continue;
-                }
-                let pc = iop.pc;
-                iop.step(&mut self.mem, &mut self.io)
-                    .map_err(|e| format!("IOP at {pc:#010x}: {e}"))?;
-                left -= 1;
-                // The paired EE fetch happens after this tick. A direct
-                // card reply may have replaced either word of the loop.
-                replaced = self.mem.ram[p..p + 8] != 0x1000_ffffu64.to_le_bytes();
-                // The IOP can arm a new SIF transfer. Stop before its first
-                // tick could write EE memory or assert the DMA interrupt.
-                if replaced || self.io.links.iter().any(crate::sif::Link::active) {
-                    elapsed = (iop_ticks - left) * 8 - phase;
-                    break;
-                }
-            }
-            self.phase = ((phase + elapsed) % 8) as u8;
-        }
+        let (elapsed, replaced) = self.idle_devices(p, limit)?;
         let skipped = elapsed - u32::from(replaced);
         if skipped != 0 {
             self.advance_clocks(skipped);

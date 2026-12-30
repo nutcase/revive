@@ -1130,10 +1130,24 @@ fn card_reply_replaces_cached_ee_code_and_idle_branches_before_fetch() {
             m
         };
         let (mut fast, mut reference) = (setup(), setup());
-        for _ in 0..64 {
+        let budget = if idle {
+            // A card reply must also stop a worker before the original
+            // idle limit, even when GS commands are being submitted.
+            fast.set_double_resolution(false).unwrap();
+            fast.gs.begin_slice();
+            for m in [&mut fast, &mut reference] {
+                m.gs.push((14u128 << 64) | (1 << 60) | 1).unwrap();
+                m.gs.push(0x61 << 64).unwrap();
+            }
+            assert!(fast.gs.has_pending_gif());
+            POLL_TICKS
+        } else {
+            64
+        };
+        for _ in 0..budget {
             assert!(!reference.step().unwrap());
         }
-        assert_eq!(fast.run_slice(64).unwrap(), SliceResult::Yield);
+        assert_eq!(fast.run_slice(budget).unwrap(), SliceResult::Yield);
         assert_eq!(fast.pc, reference.pc);
         assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
     }
@@ -1625,6 +1639,27 @@ fn idle_batch_matches_single_steps_across_timers_audio_and_blanking() {
 }
 
 #[test]
+fn idle_iop_with_pending_gif_matches_serial_execution_through_field_end() {
+    let (mut fast, mut reference) = (idle_pair(), idle_pair());
+    fast.set_double_resolution(false).unwrap();
+    for m in [&mut fast, &mut reference] {
+        m.phase = 5;
+        m.gs.field_ticks = gs::FIELD_TICKS - 100001;
+        m.gs.begin_slice();
+        m.gs.push((14u128 << 64) | (1 << 60) | 1).unwrap();
+        m.gs.push(0x61 << 64).unwrap();
+    }
+    assert!(fast.gs.has_pending_gif());
+    assert_eq!(fast.skip_idle(100001).unwrap(), (100000, false));
+    assert!(!fast.gs.has_pending_gif());
+    fast.step().unwrap();
+    for _ in 0..100001 {
+        reference.step().unwrap();
+    }
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
 fn idle_batch_preserves_delay_slot_interrupt_and_dma_replacing_code() {
     let mut m = idle_pair();
     m.cop0.write(12, 0x1041_8001);
@@ -1852,8 +1887,18 @@ fn spu2_wet_only_voice_has_a_tail_and_restores_the_delay_line() {
     assert!(audio[16..].iter().any(|&v| v > 5000));
     assert!(audio.as_chunks::<2>().0.iter().all(|pair| pair[1] == 0));
     assert_eq!(m.iop.as_mut().unwrap().sound.read(0x1f900740) & 1, 1);
+    // Exercise two full worker blocks and a partial tail, including a
+    // save while the mixer owns the reverb RAM and voice state.
+    m.set_double_resolution(false).unwrap();
     m.load_state(&state).unwrap();
-    assert_eq!(render(&mut m, 140), audio);
+    let s = &mut m.iop.as_mut().unwrap().sound;
+    for _ in 0..70 * 768 {
+        s.tick(&m.mem).unwrap();
+    }
+    let mid = m.save_state().unwrap();
+    assert_eq!(render(&mut m, 70), audio);
+    m.load_state(&mid).unwrap();
+    assert_eq!(render(&mut m, 70), audio[140..]);
     m.load_state(&state).unwrap();
     m.iop.as_mut().unwrap().sound.write(0x1f90078c, 0).unwrap();
     assert_eq!(render(&mut m, 140), vec![0; 280]);

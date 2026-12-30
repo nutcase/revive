@@ -3,6 +3,7 @@
 use crate::memory::Memory;
 mod reverb;
 mod voice;
+mod worker;
 use voice::Voices;
 
 const START: u32 = 1 << 24;
@@ -71,6 +72,8 @@ pub(super) struct Sound {
     samples: Vec<i16>,
     #[serde(skip)]
     muted: bool,
+    #[serde(skip)]
+    mixer: Option<worker::Mixer>,
 }
 
 impl Sound {
@@ -91,6 +94,7 @@ impl Sound {
     }
 
     pub fn read(&mut self, p: u32) -> u32 {
+        self.sync_mixer();
         match p {
             0x1f801500..=0x1f801508 => self.dma[(p as usize >> 2) & 3],
             0x1f9005b0 => self.admas.into(),
@@ -113,6 +117,7 @@ impl Sound {
         }
     }
     pub fn write(&mut self, p: u32, value: u32) -> Result<(), String> {
+        self.sync_mixer();
         match p {
             0x1f801500..=0x1f801508 => {
                 if p == 0x1f801500 && self.position < self.length {
@@ -221,6 +226,7 @@ impl Sound {
             let end = start + words * 4;
             dma[0] = end as u32;
             dma[2] &= !START;
+            self.sync_mixer();
             self.spu
                 .transfer(core, &mut mem.iop_ram[start..end], ctrl & 1 != 0);
             done |= 1 << core;
@@ -246,7 +252,7 @@ impl Sound {
             return Ok(false);
         }
         self.phase = 0;
-        let voices = self.voices.mix(&mut self.spu, &self.volumes);
+
         let mut pair = [0i16; 2];
         if self.stream0[0] < self.stream0[1] && self.spu.get(0x1b0) & 1 != 0 {
             let pos = self.stream0[0];
@@ -273,12 +279,7 @@ impl Sound {
         if active {
             self.position += 1;
         }
-        if !self.muted && self.samples.len() < 96000 {
-            for (pcm, sample) in pair.into_iter().zip(voices) {
-                self.samples
-                    .push((i32::from(pcm) + sample).clamp(-32768, 32767) as i16);
-            }
-        }
+        self.mix_sample(pair);
         if active && self.position == self.length {
             self.dma[0] += self.length * 4;
             self.dma[2] &= !START;
@@ -300,12 +301,14 @@ impl Sound {
         self.muted
     }
     pub fn set_muted(&mut self, muted: bool) {
+        self.sync_mixer();
         self.muted = muted;
         if muted {
             self.samples.clear();
         }
     }
     pub fn drain(&mut self, out: &mut Vec<i16>) {
+        self.sync_mixer();
         out.clear();
         std::mem::swap(out, &mut self.samples);
     }

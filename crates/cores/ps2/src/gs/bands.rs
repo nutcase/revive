@@ -15,51 +15,32 @@ pub(super) fn render(
     draw: impl Fn(Band<'_>) -> bool + Sync,
 ) -> bool {
     const HEIGHT: usize = 8;
-    const WORKERS: usize = 4;
+    use crate::parallel::LANES as WORKERS;
     let Band {
         y,
         color,
         rgb,
         depth,
     } = target;
-    let mut jobs: [Vec<_>; WORKERS] = std::array::from_fn(|_| Vec::new());
+    let mut jobs: [(Vec<_>, bool); WORKERS] = std::array::from_fn(|_| (Vec::new(), false));
     let mut zs = depth.chunks_mut(stride * HEIGHT);
     for (i, (color, rgb)) in color
         .chunks_mut(stride * HEIGHT)
         .zip(rgb.chunks_mut(width * HEIGHT))
         .enumerate()
     {
-        jobs[i % WORKERS].push(Band {
+        jobs[i % WORKERS].0.push(Band {
             y: y + i * HEIGHT,
             color,
             rgb,
             depth: zs.next().unwrap_or_default(),
         });
     }
-    let render = |job: &mut Vec<Band<'_>>| {
-        let mut dirty = false;
+    let n = jobs.iter().take_while(|(job, _)| !job.is_empty()).count();
+    crate::parallel::run(&mut jobs[..n], |(job, changed)| {
         for band in job.drain(..) {
-            dirty |= draw(band);
+            *changed |= draw(band);
         }
-        dirty
-    };
-    let (local, helpers) = jobs.split_first_mut().unwrap();
-    let mut dirty = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for job in helpers.iter_mut().filter(|j| !j.is_empty()) {
-            if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, || render(job)) {
-                handles.push(h);
-            }
-        }
-        let mut dirty = render(local);
-        for h in handles {
-            dirty |= h.join().unwrap();
-        }
-        dirty
     });
-    // If a thread could not be started, its bands are still pending.
-    for job in helpers {
-        dirty |= render(job);
-    }
-    dirty
+    jobs.iter().any(|(_, changed)| *changed)
 }

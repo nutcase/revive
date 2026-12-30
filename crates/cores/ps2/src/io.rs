@@ -138,9 +138,32 @@ impl VifSetup {
     // V4-8 / V2-16 vectors. Expand once before applying STCYCL gaps.
     #[inline(never)]
     fn unpack_quad(&mut self, vif: &[u32; 2], word: u128, size: usize) -> Result<(), String> {
-        let unsigned = self.vu.pack & 4 != 0;
-        let pack = self.vu.pack & 11;
+        // STCYCL, wrap and remaining word count are observable by the EE.
+        // Only the independent sign/zero extension goes to the VU1 worker.
+        let pack = self.vu.pack;
+        let half = pack & 11 == 1;
+        let mut offsets = [0u16; 4];
+        for dst in &mut offsets[..if half { 2 } else { 4 }] {
+            let upload = self.payload.as_mut().unwrap();
+            let at = upload.offset & (size - 16);
+            *dst = at as u16;
+            upload.offset = at + 16;
+            self.advance_upload(vif, if half { 2 } else { 1 });
+        }
         let bytes = word.to_le_bytes();
+        if !self.defer_packed(pack, offsets, bytes)? {
+            if self.data.is_empty() {
+                self.data.resize(size, 0);
+            }
+            Self::expand(&mut self.data, pack, offsets, bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expand(data: &mut [u8], format: u8, offsets: [u16; 4], bytes: [u8; 16]) {
+        let unsigned = format & 4 != 0;
+        let pack = format & 11;
+
         let mut vectors = [0; 4];
         let count = if pack == 2 {
             for (dst, v) in vectors.iter_mut().zip(bytes.as_chunks::<4>().0) {
@@ -174,14 +197,10 @@ impl VifSetup {
                 2
             }
         };
-        for &vector in &vectors[..count] {
-            let upload = self.payload.as_mut().unwrap();
-            let at = upload.offset & (size - 16);
-            upload.offset = at + 16;
-            self.write_vector(at, size, vector)?;
-            self.advance_upload(vif, if pack == 1 { 2 } else { 1 });
+        for (at, v) in offsets.into_iter().zip(&vectors[..count]) {
+            let at = usize::from(at);
+            data[at..at + 16].copy_from_slice(&v.to_le_bytes());
         }
-        Ok(())
     }
 
     fn command(&mut self, vif: &mut [u32; 2], id: usize, cmd: u32) -> Result<(), String> {
@@ -990,7 +1009,7 @@ mod tests {
 
     #[test]
     fn aligned_unpack_matches_single_words_across_cycle_gaps_and_wrap() {
-        for id in 0..=1 {
+        for (id, threaded) in [(0, false), (1, false), (1, true)] {
             for (cmd, cycle) in [
                 (0x6c03_03ff, 0x103),
                 (0x650c_03ff, 0x203),
@@ -1009,6 +1028,12 @@ mod tests {
                 let mut gs = crate::gs::Graphics::new();
                 let mut vif = [cycle, 0];
                 let mut fast = VifSetup::default();
+                if threaded {
+                    fast.worker = Some(crate::vu1::Worker::start().unwrap());
+                    fast.micro = 0x4000_02ff_8000_033cu64.to_le_bytes().repeat(2048);
+                    fast.begin_batch();
+                    fast.run_vu1(Some(0)).unwrap();
+                }
                 let mut slow = VifSetup::default();
                 for setup in [&mut fast, &mut slow] {
                     setup.command(&mut vif, id, cmd).unwrap();
@@ -1022,7 +1047,10 @@ mod tests {
                     for word in words {
                         slow.command(&mut vif, id, word).unwrap();
                     }
-                    assert_eq!(fast.data, slow.data);
+                    if !threaded || i == 2 {
+                        fast.end_batch().unwrap();
+                        assert_eq!(fast.data, slow.data);
+                    }
                     assert_eq!(fast.vu.cycle, slow.vu.cycle);
                     assert_eq!(fast.payload.is_none(), i == 2);
                 }

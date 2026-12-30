@@ -241,7 +241,7 @@ struct Decoder<'a> {
     scale: i32,
 }
 impl Decoder<'_> {
-    fn block(&self, b: &mut Bits, dc: &mut i32, luma: bool) -> Result<[u8; 64], String> {
+    fn block(&self, b: &mut Bits, dc: &mut i32, luma: bool) -> Result<[i32; 64], String> {
         *dc += b.dc(luma)?;
         let mut coeff = [0; 64];
         coeff[0] = (*dc << self.shift).clamp(-2048, 2047);
@@ -275,12 +275,12 @@ impl Decoder<'_> {
             coeff[self.scan[index]] = (level * self.scale * q / 16).clamp(-2048, 2047);
         }
         if index == 0 {
-            return Ok([((coeff[0] + 4) >> 3).clamp(0, 255) as u8; 64]);
+            return Ok(coeff);
         }
         if coeff.iter().sum::<i32>() & 1 == 0 {
             coeff[63] ^= 1;
         }
-        Ok(idct(&coeff))
+        Ok(coeff)
     }
 }
 
@@ -309,13 +309,13 @@ pub fn intra(
         scale: 0,
     };
     let mut qsc = (cmd >> 16 & 31) as usize;
-    let mut output = Vec::new();
+    let mut blocks = Vec::new();
     loop {
-        if !output.is_empty() {
+        if !blocks.is_empty() {
             if bits.peek(8) == 0 {
                 bits.pos = bits.pos.next_multiple_of(8);
                 if bits.peek(24) == 1 {
-                    return Ok((bits.pos, output));
+                    break;
                 }
             }
             if bits.take(1)? != 1 {
@@ -340,36 +340,96 @@ pub fn intra(
         for (i, block) in mb.iter_mut().enumerate() {
             *block = decoder.block(&mut bits, &mut pred[i.saturating_sub(3)], i < 4)?;
         }
-        if output.len() >= 4 * 1024 * 1024 {
+        if blocks.len() >= 4096 {
             return Err("IPU slice too large".into());
         }
-        for y in 0..16 {
-            for x in 0..16 {
-                let l = 298 * (mb[y / 8 * 2 + x / 8][(y % 8) * 8 + x % 8] as i32 - 16).max(0);
-                let cb = mb[4][y / 2 * 8 + x / 2] as i32 - 128;
-                let cr = mb[5][y / 2 * 8 + x / 2] as i32 - 128;
-                let [r, g, b] = [409 * cr, -100 * cb - 208 * cr, 516 * cb]
-                    .map(|c| ((l + c + 128) >> 8).clamp(0, 255) as u8);
-                let max = r.max(g).max(b) as u32;
-                let sign = if cmd & (1 << 25) != 0 { 128 } else { 0 };
-                output.extend_from_slice(&if max < thresholds & 511 {
-                    [0; 4]
-                } else {
-                    [
-                        r ^ sign,
-                        g ^ sign,
-                        b ^ sign,
-                        if max < thresholds >> 16 { 64 } else { 128 },
-                    ]
-                });
+        blocks.push(mb);
+    }
+    Ok((bits.pos, reconstruct(&blocks, cmd, thresholds)))
+}
+
+type Macroblock = [[i32; 64]; 6];
+
+fn pixels(block: [i32; 64]) -> [u8; 64] {
+    if block[1..].iter().all(|&v| v == 0) {
+        [((block[0] + 4) >> 3).clamp(0, 255) as u8; 64]
+    } else {
+        idct(&block)
+    }
+}
+
+// The entropy stream and DC predictors are serial. After inverse quantization
+// every macroblock owns exactly 1024 output bytes, in bitstream order.
+fn reconstruct(blocks: &[Macroblock], cmd: u32, thresholds: u32) -> Vec<u8> {
+    let mut output = vec![0; blocks.len() * 1024];
+    let chunk = blocks.len().div_ceil(crate::parallel::LANES).max(8);
+    let mut jobs: Vec<_> = blocks
+        .chunks(chunk)
+        .zip(output.chunks_mut(chunk * 1024))
+        .collect();
+    crate::parallel::run(&mut jobs, |(input, out)| {
+        for (coeff, dst) in input.iter().zip(out.as_chunks_mut::<1024>().0) {
+            let mb = coeff.map(pixels);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let l = 298 * (mb[y / 8 * 2 + x / 8][(y % 8) * 8 + x % 8] as i32 - 16).max(0);
+                    let cb = mb[4][y / 2 * 8 + x / 2] as i32 - 128;
+                    let cr = mb[5][y / 2 * 8 + x / 2] as i32 - 128;
+                    let [r, g, b] = [409 * cr, -100 * cb - 208 * cr, 516 * cb]
+                        .map(|c| ((l + c + 128) >> 8).clamp(0, 255) as u8);
+                    let max = r.max(g).max(b) as u32;
+                    let sign = if cmd & (1 << 25) != 0 { 128 } else { 0 };
+                    let at = (16 * y + x) * 4;
+                    dst[at..at + 4].copy_from_slice(&if max < thresholds & 511 {
+                        [0; 4]
+                    } else {
+                        [
+                            r ^ sign,
+                            g ^ sign,
+                            b ^ sign,
+                            if max < thresholds >> 16 { 64 } else { 128 },
+                        ]
+                    });
+                }
             }
         }
-    }
+    });
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_slice_keeps_predictor_order_and_partial_last_job() {
+        let mut bytes = Vec::new();
+        let mut stream = String::new();
+        for i in 0..35 {
+            if i > 0 {
+                stream.push('1');
+            }
+            stream.push('1');
+            stream.push_str(&"00110".repeat(4)); // four Y blocks, DC +1
+            stream.push_str("00100010"); // Cb and Cr, DC unchanged
+        }
+        for bits in stream.as_bytes().chunks(8) {
+            bytes.push(
+                bits.iter()
+                    .enumerate()
+                    .fold(0u8, |a, (i, b)| a | ((b - b'0') << (7 - i))),
+            );
+        }
+        let end = bytes.len() * 8;
+        bytes.extend([0, 0, 1, 0]);
+        let (pos, out) = intra(&bytes, 0, 0, 0, &[[0; 16]; 8], 0).unwrap();
+        assert_eq!(pos, end);
+        assert_eq!(out.len(), 35 * 1024);
+        for (i, block) in out.as_chunks::<1024>().0.iter().enumerate() {
+            let y = (129 + 4 * i).min(255);
+            let v = ((298 * (y - 16) + 128) >> 8).min(255) as u8;
+            assert_eq!(&block[..4], &[v, v, v, 128]);
+        }
+    }
     #[test]
     fn ac_tables_cover_both_formats_and_escape_coefficients() {
         for one in [false, true] {
@@ -396,16 +456,18 @@ mod tests {
                 for (i, v) in format!("100{ac}{eob}").bytes().enumerate() {
                     bytes[i / 8] |= (v - b'0') << (7 - i % 8);
                 }
-                decoder
-                    .block(
-                        &mut Bits {
-                            data: &bytes,
-                            pos: 0,
-                        },
-                        &mut 128,
-                        true,
-                    )
-                    .unwrap()
+                pixels(
+                    decoder
+                        .block(
+                            &mut Bits {
+                                data: &bytes,
+                                pos: 0,
+                            },
+                            &mut 128,
+                            true,
+                        )
+                        .unwrap(),
+                )
             };
             let plus = decode(&format!("{unit}0"));
             assert!(plus[0] > plus[7]);

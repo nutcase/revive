@@ -28,8 +28,20 @@ struct Unit {
 }
 
 enum Write {
-    Word { micro: bool, at: u16, word: u32 },
-    Vector { at: u16, bytes: [u8; 16] },
+    Word {
+        micro: bool,
+        at: u16,
+        word: u32,
+    },
+    Vector {
+        at: u16,
+        bytes: [u8; 16],
+    },
+    Packed {
+        format: u8,
+        offsets: [u16; 4],
+        bytes: [u8; 16],
+    },
 }
 
 impl Unit {
@@ -48,6 +60,11 @@ impl Unit {
                     let at = usize::from(at);
                     dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
                 }
+                Write::Packed {
+                    format,
+                    offsets,
+                    bytes,
+                } => VifSetup::expand(&mut self.data, format, offsets, bytes),
                 Write::Vector { at, bytes } => {
                     let at = usize::from(at);
                     self.data[at..at + 16].copy_from_slice(&bytes);
@@ -206,6 +223,19 @@ impl VifSetup {
         self.enqueue_write(Write::Vector {
             at: at as u16,
             bytes: word.to_le_bytes(),
+        })
+    }
+
+    pub(crate) fn defer_packed(
+        &mut self,
+        format: u8,
+        offsets: [u16; 4],
+        bytes: [u8; 16],
+    ) -> Result<bool, String> {
+        self.enqueue_write(Write::Packed {
+            format,
+            offsets,
+            bytes,
         })
     }
 

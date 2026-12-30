@@ -233,7 +233,7 @@ impl Drive {
         if cmd <= 1 && params.is_empty() {
             return self.finish(0);
         }
-        let Some(disc) = &self.disc else {
+        let Some(disc) = &mut self.disc else {
             return self.finish(NO_DISC);
         };
         match cmd {
@@ -265,6 +265,7 @@ impl Drive {
                 }
                 self.lba = lba;
                 self.remaining = count;
+                disc.prefetch(lba, count);
                 self.sector_wait = sector_ticks(disc.media) - 1;
                 self.set_status(6);
                 return;
@@ -339,8 +340,9 @@ impl Drive {
             if self.command != 9 {
                 self.lba += 1;
                 if self.remaining != 0 {
-                    self.sector_wait =
-                        sector_ticks(self.disc.as_ref().ok_or("read without disc")?.media) - 1;
+                    let disc = self.disc.as_mut().ok_or("read without disc")?;
+                    disc.prefetch(self.lba, self.remaining);
+                    self.sector_wait = sector_ticks(disc.media) - 1;
                 }
             }
             if self.remaining == 0 {
@@ -436,6 +438,25 @@ mod tests {
             d.write(0x1f402005, byte.into()).unwrap();
         }
         d.write(0x1f402004, cmd).unwrap();
+    }
+    #[test]
+    fn cancelled_prefetch_cannot_replace_a_different_sector() {
+        let img = Image::new();
+        let mut d = Disc::open(&img.0, None).unwrap();
+        let mut block = [0; SECTOR];
+        for lba in [31, 22, 24, 0, 29] {
+            d.prefetch(17, 4);
+            d.prefetch(lba, 2);
+            d.read(lba, &mut block).unwrap();
+            assert_eq!(block, [lba as u8; SECTOR]);
+        }
+        d.prefetch(6, 8);
+        assert_eq!(
+            d.digest().unwrap(),
+            Disc::open(&img.0, None).unwrap().digest().unwrap()
+        );
+        d.read(9, &mut block).unwrap();
+        assert_eq!(block, [9; SECTOR]);
     }
     #[test]
     fn descriptor_and_track_bounds() {

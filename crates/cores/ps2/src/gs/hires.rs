@@ -159,6 +159,27 @@ impl Graphics {
         Ok(())
     }
 
+    pub(crate) fn native_busy(&self) -> bool {
+        self.feed.as_ref().is_some_and(|f| f.busy)
+    }
+
+    pub(crate) fn has_pending_gif(&self) -> bool {
+        self.feed
+            .as_ref()
+            .is_some_and(|f| f.busy && !f.pending.is_empty())
+    }
+
+    pub(crate) fn submit_pending_gif(&mut self) -> Result<(), String> {
+        if let Some(feed) = self
+            .feed
+            .as_mut()
+            .filter(|f| f.busy && !f.pending.is_empty())
+        {
+            feed.submit_gif()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sync_native(&mut self) -> Result<(), String> {
         self.flush_metal();
         self.check_metal()?;

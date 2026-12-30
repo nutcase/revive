@@ -53,6 +53,9 @@ struct DevicesV4 {
 impl Machine {
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         self.sync_graphics()?;
+        if let Some(iop) = &mut self.iop {
+            iop.sound.sync_mixer();
+        }
         let mut header = STATE.to_vec();
         header.extend_from_slice(&Sha256::digest(&self.mem.rom));
         let mut stream = ZlibEncoder::new(header, Compression::fast());

@@ -9,11 +9,13 @@ mod gs;
 mod idle;
 mod io;
 mod iop;
+mod iop_worker;
 mod ipu;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod jit;
 mod memory;
 mod mpeg;
+mod parallel;
 mod sif;
 mod sio2;
 mod sound;
@@ -239,6 +241,9 @@ impl Machine {
     /// Keep native scanout available until the first complete enhanced frame.
     pub fn set_render_scale(&mut self, scale: RenderScale) -> Result<(), String> {
         self.end_batch()?;
+        if let Some(iop) = &mut self.iop {
+            iop.sound.enable_worker();
+        }
         let worker = &mut self.io.setup[1].worker;
         if worker.is_none() {
             *worker = vu1::Worker::start()
@@ -319,6 +324,13 @@ impl Machine {
         self.gs.begin_slice();
         self.io.setup[1].begin_batch();
         let result = self.execute_slice(budget);
+        // Let mixer blocks span input polling slices. Reads, DMA and saves
+        // independently synchronize at the exact emulated sample.
+        if result != Ok(SliceResult::Yield)
+            && let Some(iop) = &mut self.iop
+        {
+            iop.sound.sync_mixer();
+        }
         // A reset or resize invalidates the scanout. Reclaim the native
         // image before exposing the new dimensions to the caller.
         let keep_native =
