@@ -63,6 +63,8 @@ pub(super) struct VifSetup {
     #[serde(with = "crate::state::bytes")]
     pub micro: Vec<u8>,
     #[serde(skip)]
+    vu0_blocks: Option<Box<crate::vu1::Blocks>>,
+    #[serde(skip)]
     pub vu: crate::vu1::Vu1,
     #[serde(with = "crate::state::bytes")]
     pub data: Vec<u8>,
@@ -98,6 +100,16 @@ impl VifSetup {
                 .payload
                 .as_ref()
                 .is_none_or(|u| (1..=1024).contains(&u.words))
+    }
+
+    // VCALLMS and VCALLMSR share the 4 KiB VU0 instruction memory.
+    // Keep the derived cache with the code, outside the serialized state.
+    pub(super) fn run_vu0(&mut self, start: Option<u16>) -> Result<(), String> {
+        let blocks = self
+            .vu0_blocks
+            .get_or_insert_with(|| Box::new(crate::vu1::Blocks::new(512)));
+        self.vu
+            .execute::<true>(&self.micro, &mut self.data, start, blocks)
     }
 
     fn tops(&self) -> u32 {
@@ -245,6 +257,12 @@ impl VifSetup {
                         };
                         if dst.is_empty() {
                             dst.resize(size, 0);
+                        }
+                        if upload.micro
+                            && let Some(blocks) = self.vu0_blocks.as_mut()
+                            && dst[at..at + 4] != word.to_le_bytes()
+                        {
+                            blocks.invalidate();
                         }
                         dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
                     }
@@ -976,6 +994,39 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vu0_redecodes_overlapping_blocks_after_mpg_and_state_restore() {
+        let mut setup = VifSetup::default();
+        let mut vif = [0; 2];
+        // Start at the last pair so the E-bit delay slot wraps to pair 0.
+        let write = |setup: &mut VifSetup, vif: &mut [u32; 2], at, lo, hi| {
+            for w in [0x4a01_0000u32 | at, lo, hi] {
+                setup.command(vif, 0, w).unwrap();
+            }
+        };
+        write(&mut setup, &mut vif, 510, 0x8000_033c, 0x0000_02ff);
+        write(&mut setup, &mut vif, 511, 0x1001_0801, 0x4000_02ff);
+        write(&mut setup, &mut vif, 0, 0x1001_0802, 0x0000_02ff);
+        setup.data.resize(4096, 0);
+        let before = bincode::serialize(&setup).unwrap();
+        for pc in [510, 511] {
+            setup.vu.vi[1] = 0;
+            setup.run_vu0(Some(pc)).unwrap();
+            assert_eq!(setup.vu.vi[1], 3);
+        }
+        assert_eq!(before, bincode::serialize(&setup).unwrap());
+        write(&mut setup, &mut vif, 511, 0x1001_0804, 0x4000_02ff);
+        for pc in [511, 510] {
+            setup.vu.vi[1] = 0;
+            setup.run_vu0(Some(pc)).unwrap();
+            assert_eq!(setup.vu.vi[1], 6);
+        }
+        let mut restored: VifSetup = bincode::deserialize(&before).unwrap();
+        assert!(restored.vu0_blocks.is_none());
+        restored.run_vu0(Some(510)).unwrap();
+        assert_eq!(restored.vu.vi[1], 3);
+    }
 
     #[test]
     fn packed_vectors_extend_and_wrap_on_both_sides_of_the_worker_queue() {

@@ -190,23 +190,23 @@ impl Instruction {
     }
 }
 
-// The worker owns the code while a batch is running. A new batch or
-// changed MPG word invalidates all entry points, including overlapping
-// blocks. No instruction bytes are read on a cache hit.
+// Changed MPG words invalidate all entry points, including overlapping
+// blocks. VU1 also invalidates on worker ownership changes. VU0 keeps
+// its cache until the next code change or interface reset.
 #[derive(Default)]
-pub(super) struct Blocks {
+pub(crate) struct Blocks {
     entries: Vec<Instruction>,
     generation: u32,
 }
 impl Blocks {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new(pairs: usize) -> Self {
         Self {
-            entries: vec![Instruction::default(); 2048],
+            entries: vec![Instruction::default(); pairs],
             generation: 1,
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.entries.fill(Instruction::default());
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn compare(code: &[u8], start: u16) -> (Vu1, Result<(), String>) {
-        let mut cache = Blocks::new();
+        let mut cache = Blocks::new(2048);
         let mut vu = Vu1::default();
         let mut reference = Vu1::default();
         let mut memory = Vec::new();
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn overlapping_entries_and_rewritten_end_bits() {
-        let mut cache = Blocks::new();
+        let mut cache = Blocks::new(2048);
         let mut code = program(0, &[NOP, NOP, NOP | END, NOP, NOP | END, NOP]);
         assert_eq!(cache.get(&code, 1).len(), 3);
         assert_eq!(cache.get(&code, 0).len(), 4);

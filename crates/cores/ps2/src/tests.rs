@@ -926,6 +926,52 @@ fn vif1_direct_and_reverse_dma_read_back_drawn_pixels() {
 }
 
 #[test]
+fn ee_fast_dispatch_preserves_register_widths_and_packed_aliases() {
+    let mut m = idle_pair();
+    let ops = [
+        0x7022_1b89u32, // PCPYLD r3,r1,r2
+        0x7022_2489,    // PAND r4,r1,r2
+        0x7022_2808,    // PADDW r5,r1,r2
+        0x7022_3588,    // PEXTLH r6,r1,r2
+        0x7022_0e88,    // PEXTLB r1,r1,r2 (in place)
+        0x7022_0008,    // PADDW r0,r1,r2
+        0x2007_ffff,    // ADDI r7,r0,-1
+        0x00e7_4020,    // ADD r8,r7,r7
+        0x0007_487c,    // DSLL32 r9,r7,1
+        0x0007_5078,    // DSLL r10,r7,1
+        0xa107_0102,    // SB r7,258(r8) at 0x100
+        0xa508_0104,    // SH r8,260(r8) at 0x102
+        0x810b_0102,    // LB
+        0x850c_0104,    // LH
+        0x910d_0102,    // LBU
+        0x9d0e_0102,    // LWU
+        13,
+    ];
+    m.mem
+        .write(0, ops.map(u32::to_le_bytes).as_flattened())
+        .unwrap();
+    let a = 0xffff_ffff_1234_5678_0011_2233_4455_6677u128;
+    let b = 0x0000_0001_0000_0001_8899_aabb_ccdd_eeffu128;
+    m.regs[1] = a;
+    m.regs[2] = b;
+    m.regs[8] = 1 << 127;
+    assert_eq!(m.run_slice(128).unwrap(), SliceResult::Break);
+    assert_eq!(m.regs[0], 0);
+    assert_eq!(m.regs[1], 0x0088_1199_22aa_33bb_44cc_55dd_66ee_77ff);
+    assert_eq!(m.regs[3], 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+    assert_eq!(m.regs[4], a & b);
+    assert_eq!(m.regs[5], 0x0000_0000_1234_5679_88aa_ccee_1133_5576);
+    assert_eq!(m.regs[6], 0x0011_8899_2233_aabb_4455_ccdd_6677_eeff);
+    assert_eq!(m.regs[8], (1 << 127) | u128::from(u64::MAX - 1));
+    assert_eq!(m.regs[9], 0xffff_fffe_0000_0000);
+    assert_eq!(m.regs[10], u128::from(u64::MAX - 1));
+    assert_eq!(m.regs[11], u128::from(u64::MAX));
+    assert_eq!(m.regs[12], u128::from(u64::MAX - 1));
+    assert_eq!(m.regs[13], 255);
+    assert_eq!(m.regs[14], 0xfffe_00ff);
+}
+
+#[test]
 fn packed_lanes_saturate_wrap_and_shift_across_quadwords() {
     let mut m = rom(&[
         0x70221c28, // padduw r3,r1,r2

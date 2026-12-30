@@ -97,7 +97,7 @@ enum Path {
 }
 
 fn worker(jobs: Receiver<Job>, recycle: SyncSender<Vec<Write>>) {
-    let mut blocks = super::Blocks::new();
+    let mut blocks = super::Blocks::new(MEMORY / 8);
     while let Ok(Job::Start(mut unit)) = jobs.recv() {
         blocks.invalidate();
         // Retire nothing past a fault. Every later program reports it too.

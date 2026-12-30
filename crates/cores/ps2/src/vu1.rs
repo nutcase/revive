@@ -1,7 +1,8 @@
 //! Synchronous VU1 micro mode. Addresses are instruction or vector indices.
 use crate::vu0::Vu0;
 mod blocks;
-use blocks::{Blocks, Instruction, Lower};
+pub(super) use blocks::Blocks;
+use blocks::{Instruction, Lower};
 mod worker;
 pub(super) use worker::Worker;
 
@@ -66,7 +67,7 @@ impl Vu1 {
         self.execute::<false>(code, data, start, &mut Blocks::default())
     }
 
-    fn execute<const CACHED: bool>(
+    pub(super) fn execute<const CACHED: bool>(
         &mut self,
         code: &[u8],
         data: &mut Vec<u8>,

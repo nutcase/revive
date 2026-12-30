@@ -30,6 +30,7 @@ fn mul_div(op: u32, x: u32, y: u32) -> (u64, u64) {
     }
 }
 
+#[inline(always)]
 fn packed(op: u32, x: u128, y: u128, sa: u32) -> Result<u128, String> {
     let result = match (op & 63, (op >> 6) & 31) {
         (kind @ (0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f), shift) => {
@@ -248,18 +249,19 @@ impl InstructionCache {
             let index = (current.wrapping_add(offset) >> 2) as usize;
             let word = ee.mem.ram.as_chunks::<4>().0[index];
             *ticks = *elapsed;
-            let stopped = ee
-                .execute_word(u32::from_le_bytes(word), cursor, ticks)
-                .map_err(|e| format!("EE at {current:#010x}: {e}"))?;
+            match ee.execute_word(u32::from_le_bytes(word), cursor, ticks) {
+                Ok(false) => (),
+                Ok(true) => return Ok(true),
+                Err(e) => return Err(format!("EE at {current:#010x}: {e}")),
+            }
             // Keep kernel and JIT block boundaries intact. The scheduler
             // checks for a kernel idle loop after its branch delay slot.
-            if stopped
-                || *ticks == 0
+            if *ticks == 0
                 || *elapsed == until
                 || cursor.pc & !0xffc != page
                 || (sequential && cursor.pc != current.wrapping_add(4))
             {
-                return Ok(stopped);
+                return Ok(false);
             }
             *elapsed += 1;
         }
@@ -441,7 +443,6 @@ impl Machine {
                 }
                 self.lo
             }
-            0x20 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
             0x22 => sx((x as i32).checked_sub(y as i32).ok_or("SUB overflow")? as u32),
             0x26 => a ^ b,
             0x27 => !(a | b),
@@ -460,10 +461,8 @@ impl Machine {
                 }
                 return Ok(());
             }
-            0x38 => b << sh,
             0x3a => b >> sh,
             0x3b => ((b as i64) >> sh) as u64,
-            0x3c => b << (sh + 32),
             0x3e => b >> (sh + 32),
             0x3f => ((b as i64) >> (sh + 32)) as u64,
             _ => return Err(format!("unsupported SPECIAL instruction {op:#010x}")),
@@ -550,29 +549,34 @@ impl Machine {
         let imm = op as i16 as i32;
         let addr = (x as u32).wrapping_add_signed(imm);
         let branch_target = || current.pc.wrapping_add(4).wrapping_add_signed(imm * 4);
-        let value = match kind {
-            0 => {
-                dest = rd;
-                match op & 63 {
-                    0 => sx((y as u32) << ((op >> 6) & 31)),
-                    0x02 => sx((y as u32) >> ((op >> 6) & 31)),
-                    0x03 => ((y as i32) >> ((op >> 6) & 31)) as u64,
-                    0x08 => {
-                        cursor.branch(true, false, x as u32);
-                        return Ok(false);
-                    }
-                    0x04 => sx((y as u32) << (x & 31)),
-                    0x0f => return Ok(false), // SYNC: single coherent memory view
-                    0x2a => ((x as i64) < (y as i64)) as u64,
-                    0x23 => sx((x as u32).wrapping_sub(y as u32)),
-                    0x24 => x & y,
-                    0x2b => (x < y) as u64,
-                    0x21 => sx((x as u32).wrapping_add(y as u32)),
-                    0x25 => x | y,
-                    0x2d => x.wrapping_add(y),
-                    _ => return self.execute_slow(op, current, cursor, ticks),
-                }
+        // Fold SPECIAL's function into the same dispatch as the primary
+        // opcode. Use 0x40..=0x7f for SPECIAL (function + 0x40).
+        let code = if kind == 0 {
+            dest = rd;
+            0x40 | (op & 63)
+        } else {
+            kind
+        };
+        let value = match code {
+            0x40 => sx((y as u32) << ((op >> 6) & 31)),
+            0x42 => sx((y as u32) >> ((op >> 6) & 31)),
+            0x43 => ((y as i32) >> ((op >> 6) & 31)) as u64,
+            0x48 => {
+                cursor.branch(true, false, x as u32);
+                return Ok(false);
             }
+            0x44 => sx((y as u32) << (x & 31)),
+            0x4f => return Ok(false), // SYNC: single coherent memory view
+            0x6a => ((x as i64) < (y as i64)) as u64,
+            0x63 => sx((x as u32).wrapping_sub(y as u32)),
+            0x64 => x & y,
+            0x6b => (x < y) as u64,
+            0x78 => y << ((op >> 6) & 31),
+            0x7c => y << (((op >> 6) & 31) + 32),
+            0x60 => sx((x as i32).checked_add(y as i32).ok_or("ADD overflow")? as u32),
+            0x61 => sx((x as u32).wrapping_add(y as u32)),
+            0x65 => x | y,
+            0x6d => x.wrapping_add(y),
             1 if rt & !0x13 == 0 => {
                 if rt & 16 != 0 {
                     self.write64(31, sx(current.pc.wrapping_add(8)));
@@ -602,6 +606,7 @@ impl Machine {
                 cursor.branch(take, kind >= 20, branch_target());
                 return Ok(false);
             }
+            8 => sx((x as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
             10 => ((x as i64) < imm as i64) as u64,
             11 => (x < imm as u64) as u64,
             12 => x & u64::from(op as u16),
@@ -701,6 +706,24 @@ impl Machine {
                 }
                 return Ok(false);
             }
+            0x1c => {
+                // Specialize common packed operations with a constant function
+                // and sub-opcode. These read only the two vector registers.
+                let a = self.regs[rs];
+                let b = self.regs[rt];
+                let result = match op & 0x7ff {
+                    0x389 => packed(0x389, a, b, 0)?, // PCPYLD
+                    0x489 => packed(0x489, a, b, 0)?, // PAND
+                    0x008 => packed(0x008, a, b, 0)?, // PADDW
+                    0x688 => packed(0x688, a, b, 0)?, // PEXTLB
+                    0x588 => packed(0x588, a, b, 0)?, // PEXTLH
+                    _ => return self.execute_slow(op, current, cursor, ticks),
+                };
+                if rd != 0 {
+                    self.regs[rd] = result;
+                }
+                return Ok(false);
+            }
             0x1e | 0x1f | 0x36 | 0x3e => {
                 let vector = kind >= 0x36;
                 let store = matches!(kind, 0x1f | 0x3e);
@@ -753,8 +776,21 @@ impl Machine {
                 }
                 return Ok(false);
             }
-            // Frequent word transfers share the same alignment, TLB and
+            // Frequent transfers share the same alignment, TLB and
             // device checks as other widths, without decoding twice.
+            0x20 => self.load::<1>(addr, ticks)? as i8 as u64,
+            0x21 => self.load::<2>(addr, ticks)? as i16 as u64,
+            0x24 => self.load::<1>(addr, ticks)?,
+            0x27 => self.load::<4>(addr, ticks)?,
+
+            0x28 | 0x29 => {
+                if kind == 0x28 {
+                    self.store::<1>(addr, y, ticks)?;
+                } else {
+                    self.store::<2>(addr, y, ticks)?;
+                }
+                return Ok(false);
+            }
             0x25 => self.load::<2>(addr, ticks)?,
             0x37 => {
                 let value = self.load::<8>(addr, ticks)?;
@@ -832,7 +868,6 @@ impl Machine {
                 };
                 return Ok(false);
             }
-            8 => sx((a as i32).checked_add(imm).ok_or("ADDI overflow")? as u32),
             16 => {
                 self.sync_clocks(ticks);
                 match op {
@@ -914,11 +949,7 @@ impl Machine {
             0x12 if rs >= 16 && matches!(op & 63, 56 | 57) => {
                 let setup = &mut self.io.setup[0];
                 std::mem::swap(&mut setup.vu.vf, &mut self.vu0);
-                let res = setup.vu.run(
-                    &setup.micro,
-                    &mut setup.data,
-                    (op & 1 == 0).then_some((op >> 6) as u16),
-                );
+                let res = setup.run_vu0((op & 1 == 0).then_some((op >> 6) as u16));
                 std::mem::swap(&mut setup.vu.vf, &mut self.vu0);
                 res?;
                 return Ok(false);
@@ -1010,8 +1041,6 @@ impl Machine {
                 }
                 return Ok(false);
             }
-            0x20 => self.load::<1>(addr, ticks)? as i8 as u64,
-            0x21 => self.load::<2>(addr, ticks)? as i16 as u64,
             0x22 | 0x26 => sx(merge_load(
                 self.load::<4>(addr & !3, ticks)? as u32,
                 b as u32,
@@ -1030,17 +1059,6 @@ impl Machine {
                 let (start, bytes) = partial_store(&buf, addr, kind == 0x2a);
                 let p = self.cop0.translate(start, true)?;
                 self.write_memory(p, bytes, ticks)?;
-                return Ok(false);
-            }
-            0x24 => self.load::<1>(addr, ticks)?,
-            0x27 => self.load::<4>(addr, ticks)?,
-
-            0x28 | 0x29 => {
-                if kind == 0x28 {
-                    self.store::<1>(addr, b, ticks)?;
-                } else {
-                    self.store::<2>(addr, b, ticks)?;
-                }
                 return Ok(false);
             }
             _ => return Err(format!("unsupported instruction {op:#010x}")),
