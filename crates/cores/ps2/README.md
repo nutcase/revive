@@ -430,7 +430,9 @@ cargo run --release --locked -p ps2-core --example probe -- input.elf output.ppm
   Pipeline stalls are not modeled. Microprograms have an instruction limit.
   VU0 can also run uploaded code through VCALLMS.
 - Channel 1 handles DIRECT packets and linear GS readback. GIF accepts
-  a subset of PACKED, REGLIST and IMAGE packets. GS draws sprites,
+  a subset of PACKED, REGLIST and IMAGE packets. GS draws untextured
+  lines and line strips with flat or interpolated colors and approximate
+  AA1 coverage. It also draws sprites,
   triangles, strips and fans with affine UV or perspective STQ,
   partial alpha and depth testing, and approximate blending including
   source subtraction. UV and STQ triangles and sprites use the

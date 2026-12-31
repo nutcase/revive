@@ -1,6 +1,7 @@
 //! GIF paths, linear GS memory and RGB scanout.
 mod bands;
 mod hires;
+mod line;
 mod spans;
 mod storage;
 use storage::Storage;
@@ -1906,7 +1907,7 @@ impl Graphics {
                     self.state.tex1 = data
                 }
             }
-            4 | 5 | 12 | 13 if matches!(self.state.prim & 7, 3..=5) => self.vertex(data, reg < 12),
+            4 | 5 | 12 | 13 if matches!(self.state.prim & 7, 1..=5) => self.vertex(data, reg < 12),
             4 | 5 | 12 | 13 if self.sprite => {
                 let x = (data as u16 as i32) - self.offset.0;
                 let y = ((data >> 16) as u16 as i32) - self.offset.1;
@@ -2103,7 +2104,9 @@ impl Graphics {
     }
 
     fn prim(&mut self, value: u64) -> Result<(), String> {
-        if !matches!(value & !0x2e8, 0 | 3..=6 | 0x13..=0x16 | 0x103..=0x106 | 0x113..=0x116) {
+        // Untextured lines and line strips ignore FST. Keep textured lines
+        // and reserved primitive types out of the untextured rasterizer.
+        if !matches!(value & !0x2e8, 0..=6 | 0x13..=0x16 | 0x101..=0x106 | 0x113..=0x116) {
             return Err(format!("unsupported GS PRIM {value:#x}"));
         }
         self.strip.clear();
@@ -2128,6 +2131,18 @@ impl Graphics {
                 self.state.alpha,
             ],
         };
+        if matches!(self.state.prim & 7, 1 | 2) {
+            // XYZ3/ADC advances the vertex queue without a drawing kick.
+            // A strip always reuses the last vertex, including a skipped one.
+            let previous = self.strip.pop();
+            if previous.is_none() || self.state.prim & 7 == 2 {
+                self.strip.push(vertex);
+            }
+            if kick && let Some(a) = previous {
+                self.line(a, vertex);
+            }
+            return;
+        }
         if self.strip.len() == 2 {
             let a = self.strip[0];
             let b = self.strip[1];

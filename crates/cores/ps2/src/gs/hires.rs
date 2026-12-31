@@ -283,6 +283,7 @@ pub(super) enum Op {
     },
     ReadImage,
     Grow(usize),
+    Line(Box<super::line::Line>),
     Sprite(Box<Sprite>),
     Present,
 }
@@ -555,6 +556,10 @@ fn render(
                 Op::Grow(end) => {
                     gs.flush_metal();
                     gs.state.vram.resize(end, 0);
+                }
+                Op::Line(ref line) => {
+                    gs.flush_metal();
+                    gs.draw_line(line);
                 }
                 Op::Sprite(ref sprite) => {
                     gs.flush_metal();

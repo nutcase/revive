@@ -89,6 +89,26 @@ fn tag_pre_sets_primitive_and_zero_loops_skip_payload() {
 }
 
 #[test]
+fn ee_draws_gouraud_aa_line_through_gif_fifo() {
+    let mut m = send(&[
+        TAG | (1 << 46) | (0xc9 << 47) | 5,
+        ad(0x42, 0x44),
+        ad(1, 0x80000080),
+        ad(5, 0x0010_0008),
+        ad(1, 0x80800000),
+        ad(5, 0x0010_0048),
+    ]);
+    m.run_until_break(64).unwrap();
+    // A horizontal edge halfway between rows covers each by one half.
+    for row in m.rgb().as_chunks::<3>().0.chunks(WIDTH).take(2) {
+        assert_eq!(
+            &row[..5],
+            &[[64, 0, 0], [48, 0, 16], [32, 0, 32], [16, 0, 48], [0; 3]]
+        );
+    }
+}
+
+#[test]
 fn rejects_bad_elf_headers_segments_and_entry_points() {
     let valid = elf(&[BREAK], &[]);
     for len in [0, 51, 83, valid.len() - 1] {
@@ -114,7 +134,7 @@ fn rejects_bad_elf_headers_segments_and_entry_points() {
 fn incomplete_or_unsupported_packets_are_errors() {
     for (packet, reason) in [
         (&[TAG | 1][..], "incomplete GIF packet"),
-        (&[TAG | 1, ad(0, 1)], "unsupported GS PRIM"),
+        (&[TAG | 1, ad(0, 7)], "unsupported GS PRIM"),
         (&[TAG | 1, ad(0x55, 0)], "unsupported GS write"),
         (&[TAG | 1 | (1 << 58)], "unsupported GIF tag"),
     ] {
