@@ -235,7 +235,16 @@ microprogram calls and VU reset writes return to the interpreter.
 Compiled user blocks link directly
 or use a tagged target table for register jumps. Kernel branches return to the
 scheduler for idle detection. Each block checks its budget against the existing
-IOP and device deadlines. Graphics DMA retains per-instruction interleaving.
+IOP and device deadlines. Long blocks can return after four or eight
+instructions, moving a cut back one instruction to keep a branch with its
+delay slot. The scheduler still steps the IOP at the original boundary.
+The recompiler reserves a 32 MiB code cache.
+
+During forward VIF1 or GIF DMA, the first transfer precedes the EE fetch.
+The JIT can defer further payload reads within one physical RAM page
+while guarding that page against stores through all aliases. Transfers
+catch up only for retired instructions. Chain tags, scratchpad transfers,
+MMIO and the completion interrupt retain their original ordering.
 
 RAM translations are cached by virtual page with write permission checks.
 Writes to physical code pages invalidate all aliases and incoming links.

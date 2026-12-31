@@ -765,6 +765,7 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
     e.code.extend([0x710001ff, 0x54000062]);
     e.code.extend(RET);
     let mut branched = false;
+    let mut splits = [None; 2];
     while (e.n as usize) < words.len() {
         e.room(3);
         let op = u32::from_le_bytes(words[e.n as usize]);
@@ -773,6 +774,16 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
             || matches!(k, 17 | 18) && op >> 21 & 31 == 8 && op >> 16 & 31 < 4
             || k == 0 && matches!(op & 63, 8 | 9)
             || k == 1 && (op >> 16 & 31) & !0x13 == 0;
+        // Leave room for the delay slot, even on a short IOP or DMA
+        // budget. Keep cached registers live when continuing past a cut.
+        if matches!(e.n, 4 | 8) || (branch && matches!(e.n, 3 | 7)) {
+            let index = (e.n > 4) as usize;
+            splits[index] = Some((e.n, e.code.len()));
+            e.code.push(0x710001ff); // cmp w15,#next_cut (patched below)
+            let resume = e.jump_if(0x54000002); // b.hs
+            e.bail();
+            e.patch(resume);
+        }
         if branch {
             let slot = u32::from_le_bytes(*words.get(e.n as usize + 1)?);
             if !e.branch(op, slot) {
@@ -798,10 +809,15 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
         e.finish(e.n);
         e.edge(next);
     }
-    e.code[0] |= e.n << 10;
+    let mut len = e.n;
+    for (prefix, at) in splits.into_iter().flatten().rev() {
+        e.code[at] |= len << 10;
+        len = len.min(prefix);
+    }
+    e.code[0] |= len << 10;
     Some(Block {
         code: e.code,
-        len: e.n,
+        len,
         links: e.links,
     })
 }

@@ -216,13 +216,15 @@ impl InstructionCache {
                 .execute_mapped(at, cursor, ticks)
                 .map_err(|e| format!("EE at {pc:#010x}: {e}"));
         }
-        // The JIT does not interleave DMA reads with guest stores.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if !DMA
-            && until - *elapsed + 1 >= crate::jit::MIN_WORDS
+        if until - *elapsed + 1 >= crate::jit::MIN_WORDS
             && !cursor.delay
             && cursor.next == pc.wrapping_add(4)
-            && let Some((count, next)) = ee.run_native(pc, at, until - *elapsed + 1)
+            && let Some((count, next)) = (if DMA {
+                ee.run_native_dma(pc, at, until - *elapsed + 1)?
+            } else {
+                ee.run_native(pc, at, until - *elapsed + 1)
+            })
         {
             *elapsed += count - 1;
             *ticks = *elapsed;

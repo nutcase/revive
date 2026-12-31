@@ -6,9 +6,9 @@ use std::{collections::HashMap, ptr::NonNull};
 
 pub(super) const MIN_WORDS: u32 = 2;
 const LIMIT: usize = 32;
-const HOT: u8 = 10;
+const HOT: u8 = 7;
 const SLOTS: usize = 65536;
-const CAPACITY: usize = 8 << 20;
+const CAPACITY: usize = 32 << 20;
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
@@ -332,6 +332,17 @@ impl Cache {
 impl Machine {
     #[inline(always)]
     pub(super) fn run_native(&mut self, pc: u32, at: u32, budget: u32) -> Option<(u32, u32)> {
+        self.run_guarded(pc, at, budget, None)
+    }
+
+    #[inline(always)]
+    fn run_guarded(
+        &mut self,
+        pc: u32,
+        at: u32,
+        budget: u32,
+        dma_page: Option<usize>,
+    ) -> Option<(u32, u32)> {
         let cache = self.jit.0.as_deref_mut()?;
         let mapping = (self.cop0.jit_epoch, self.cop0.read(10) as u8);
         if !self.mem.code.dirty.is_empty()
@@ -354,7 +365,41 @@ impl Machine {
         if target.len > budget || self.regs[0] != 0 || self.mem.ram.len() != RAM_BYTES {
             return None;
         }
+        // Reuse the physical code-page store guard across every linked
+        // block, including stores through aliases and guarded delay slots.
+        // Install first: compilation itself can mark this page as code.
+        if let Some(page) = dma_page {
+            let old = std::mem::replace(&mut self.mem.code.marked[page], 1);
+            let result = self.invoke_native(pc, budget, target);
+            self.mem.code.marked[page] = old;
+            return result;
+        }
         self.invoke_native(pc, budget, target)
+    }
+
+    #[inline]
+    pub(super) fn run_native_dma(
+        &mut self,
+        pc: u32,
+        at: u32,
+        budget: u32,
+    ) -> Result<Option<(u32, u32)>, String> {
+        let Some((limit, page)) = self.io.native_dma_window(budget) else {
+            return Ok(None);
+        };
+        if limit < MIN_WORDS {
+            return Ok(None);
+        }
+        let result = self.run_guarded(pc, at, limit, Some(page));
+        if let Some((count, _)) = result {
+            // Native execution cannot access devices or change the source
+            // page. Keep PATH1 and DMA in their original tick order.
+            for _ in 1..count {
+                let done = self.tick_graphics_dma(pc)?;
+                debug_assert!(!done);
+            }
+        }
+        Ok(result)
     }
 
     #[inline(never)]
@@ -760,7 +805,8 @@ mod tests {
             assert_eq!(fast.cop0.read(9), reference.cop0.read(9));
         }
         assert_eq!(fast.regs[10], 33);
-        assert_eq!(fast.jit.0.as_ref().unwrap().calls, 2);
+        // Two long loop runs and the four-instruction prefix in between.
+        assert_eq!(fast.jit.0.as_ref().unwrap().calls, 3);
     }
 
     #[test]
@@ -810,7 +856,115 @@ mod tests {
     }
 
     #[test]
-    fn code_changes_and_short_budgets_bypass_cached_block() {
+    fn dma_guards_ram_aliases_and_retires_before_completion() {
+        for channel in [0x1000_9000, 0x1000_a000] {
+            let setup = || {
+                let mut m = machine();
+                // The fifth store aliases the qword read on the fifth tick.
+                // A prematurely written command is invalid on either channel.
+                let mut ops = [0x2463_0001u32; 16];
+                ops[4] = 0xad09_0048;
+                ops[8] = 0x8d4b_0020; // QWC after the ninth DMA tick
+                ops[14] = 0x1000_0002;
+                m.regs[8] = 0x8000_2000;
+                m.regs[9] = 0x7000_0070;
+                m.regs[10] = channel as u128;
+                m.mem
+                    .write(0, ops.map(u32::to_le_bytes).as_flattened())
+                    .unwrap();
+                if channel == 0x1000_a000 {
+                    let mut packet = [0x7fu128 << 64; 16];
+                    packet[0] = (0xe << 64) | (1 << 60) | 0x800f;
+                    m.mem
+                        .write(0x2000, packet.map(u128::to_le_bytes).as_flattened())
+                        .unwrap();
+                }
+                m.io.write(0x1000_e000, 1).unwrap();
+                m.io.write(channel + 0x10, 0x2000).unwrap();
+                m.io.write(channel + 0x20, 16).unwrap();
+                m.io.write(channel, 0x101).unwrap();
+                let cache = m.jit.0.as_mut().unwrap();
+                cache.pages[0x80002] = 0x2000;
+                cache.heat[0] = HOT;
+                cache.heat[slot(16)] = HOT;
+                m
+            };
+            let (mut fast, mut reference) = (setup(), setup());
+            assert_eq!(fast.run_batch::<true>(20).unwrap(), (16, false));
+            for _ in 0..16 {
+                assert!(!reference.step().unwrap());
+            }
+            assert_eq!(fast.regs[11], 7);
+            assert_eq!(fast.mem.code.marked[1..3], [0, 0]);
+            assert!(fast.jit.0.as_ref().unwrap().retired > 0);
+            assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+        }
+    }
+
+    #[test]
+    fn active_iop_runs_long_native_block_in_eight_instruction_slices() {
+        let setup = || {
+            let mut m = Machine::from_bios(&vec![0; crate::ROM_BYTES]).unwrap();
+            m.pc = 0;
+            m.next_pc = 4;
+            m.phase = 7;
+            // Live IOP at the reset vector. The ninth EE instruction stores
+            // the counter and must not be visible after the first eight.
+            let mut code = [0x2463_0001u32; 16];
+            code[8] = 0xac03_1000;
+            code[14] = 0x0800_0000;
+            m.mem
+                .write(0, code.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            m
+        };
+        let (mut fast, mut reference) = (setup(), setup());
+        fast.jit = Engine::new(true);
+        let cache = fast.jit.0.as_mut().unwrap();
+        cache.heat[0] = HOT;
+        cache.verify = true;
+        for step in 1..=2 {
+            assert_eq!(fast.run_quiet(8).unwrap(), (8, false));
+            for _ in 0..8 {
+                assert!(!reference.step().unwrap());
+            }
+            if step == 1 {
+                assert_eq!(fast.jit.0.as_ref().unwrap().retired, 8);
+                assert_eq!(fast.mem.ram[0x1000], 0);
+            } else {
+                assert_eq!(fast.mem.ram[0x1000], 8);
+            }
+            assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+        }
+    }
+
+    #[test]
+    fn linked_budget_exit_before_branch_preserves_delay_slot() {
+        let mut m = machine();
+        // J to a long block whose eighth instruction is a JAL. With ten
+        // ticks in total the last tick must only execute the JAL.
+        let mut code = [0x2463_0001u32; 9];
+        code[7] = 0x0c00_0080; // jal 0x200
+        code[8] = 0x27e4_0001; // addiu a0,ra,1
+        m.mem
+            .write(0x100, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m.mem.write(0, &0x0800_0040u32.to_le_bytes()).unwrap();
+        let cache = m.jit.0.as_mut().unwrap();
+        cache.heat[slot(0x100)] = HOT;
+        cache.heat[0] = HOT;
+        assert_eq!(m.run_native(0x100, 0x100, 7), Some((7, 0x11c)));
+        assert_eq!(m.regs[31], 0);
+        assert_eq!(m.run_quiet(10).unwrap(), (10, false));
+        assert_eq!(m.jit.0.as_ref().unwrap().retired, 7 + 2 + 7);
+        assert_eq!((m.pc, m.next_pc, m.delay), (0x120, 0x200, true));
+        assert_eq!((m.regs[3], m.regs[4], m.regs[31]), (14, 0, 0x124));
+        m.run_quiet(1).unwrap();
+        assert_eq!((m.pc, m.regs[4]), (0x200, 0x125));
+    }
+
+    #[test]
+    fn short_budget_uses_a_prefix_and_code_changes_invalidate_the_whole_block() {
         let mut m = machine();
         let code = [0x25080001u32; 8];
         m.mem
@@ -825,14 +979,16 @@ mod tests {
         assert!(calls > 0);
         m.pc = 0;
         m.next_pc = 4;
+        let retired = m.jit.0.as_ref().unwrap().retired;
         m.run_quiet(6).unwrap();
         assert_eq!(m.regs[8], 166);
+        assert_eq!(m.jit.0.as_ref().unwrap().retired, retired + 4);
         m.pc = 0;
         m.next_pc = 4;
         m.write_ram(20, 9);
         m.run_quiet(8).unwrap();
         assert_eq!(m.regs[8], 182);
-        assert_eq!(m.jit.0.as_ref().unwrap().calls, calls);
+        assert_eq!(m.jit.0.as_ref().unwrap().calls, calls + 1);
     }
 
     #[test]
