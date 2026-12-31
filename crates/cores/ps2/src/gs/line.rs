@@ -17,13 +17,31 @@ impl Graphics {
             return;
         }
         let [left, right, top, bottom] = self.scissor;
-        let right = right.min(self.width as i32 - 1);
-        let bottom = bottom.min((self.pixels.len() / 3 / self.width) as i32 - 1);
+        // The scissor can extend past VRAM even when the line fits.
+        // Bound all sample planes (offsets up to 4/16 pixel). On the
+        // minor axis AA1 also reaches ceil((position - 8) / 16).
+        let vertical = (b.y - a.y).abs() >= (b.x - a.x).abs();
+        let sample = if self.samples.is_some() { 4 } else { 0 };
+        let aa = if self.state.prim & 0x80 != 0 { 7 } else { 0 };
+        // The major axis includes the start pixel and excludes the end.
+        let upper = |from: i32, to: i32, major: bool| {
+            if major {
+                ((from.max(to) + sample) >> 4) - i32::from(to > from)
+            } else {
+                (from.max(to) + sample + aa) >> 4
+            }
+        };
+        let xmax = upper(a.x, b.x, !vertical);
+        let ymax = upper(a.y, b.y, vertical);
+        let right = right.min(self.width as i32 - 1).min(xmax);
+        let bottom = bottom
+            .min((self.pixels.len() / 3 / self.width) as i32 - 1)
+            .min(ymax);
         if left > right || top > bottom {
             return;
         }
         self.flush_metal();
-        let target = self.target();
+        let target = self.target_for_bounds(right as usize + 1, bottom as usize + 1);
         let raster = Raster::new(&self.state, target);
         let line = Line {
             a,
@@ -143,6 +161,25 @@ mod tests {
 
     fn xyz(x: u64, y: u64, z: u64) -> u64 {
         (z << 32) | ((y * 16 + 8) << 16) | (x * 16 + 8)
+    }
+
+    #[test]
+    fn short_line_on_last_vram_page_keeps_color_and_depth() {
+        let mut gs = Graphics::new();
+        gs.register(0x4c, (1 << 16) | 511).unwrap();
+        gs.register(0x47, 0x70000).unwrap();
+        gs.register(0, 1).unwrap();
+        for (z, color) in [(10, 0x80000080), (9, 0x80008000)] {
+            gs.register(1, color).unwrap();
+            gs.register(5, xyz(60, 31, z)).unwrap();
+            gs.register(5, xyz(64, 31, z)).unwrap();
+        }
+        assert_eq!(gs.state.vram.len(), 1 << 22);
+        assert_eq!(
+            &gs.state.vram[(1 << 22) - 16..],
+            &[128, 0, 0, 128].repeat(4)
+        );
+        assert_eq!(&gs.pixels[(31 * WIDTH + 60) * 3..][..3], &[128, 0, 0]);
     }
 
     #[test]
