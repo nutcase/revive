@@ -566,6 +566,14 @@ struct Raster {
     linear: bool,
 }
 impl Raster {
+    fn indexed_opaque(&self) -> bool {
+        matches!(self.target, Some((_, _, 0)))
+            && self.prim & 0x150 == 0x10
+            && self.test & 0x300f == 0xd
+            && matches!(self.tex >> 20 & 63, 0x13 | 0x14 | 0x1b)
+            && self.layout & 0x8000 == 0
+    }
+
     // Keep fast paths in sync with the fallback blend equation in shade().
     #[inline]
     fn alpha_threshold<const MODE: u8>(&self) -> u8 {
@@ -767,6 +775,11 @@ impl Raster {
                 true,
             )
         };
+        self.palette_color(vram, entry)
+    }
+
+    #[inline(always)]
+    fn palette_color(&self, vram: &[u8], entry: usize) -> [u8; 4] {
         let addr = ((self.tex >> 37) & 0x3fff) as usize * 64 + entry;
         vram.as_chunks::<4>()
             .0
@@ -2155,12 +2168,7 @@ impl Graphics {
         if raster.prim & FGE != 0 {
             return self.rasterize::<GENERAL>(tri, &raster);
         }
-        if let Some((_, _, 0)) = target
-            && raster.prim & 0x150 == 0x10
-            && raster.test & 0x300f == 0xd
-            && matches!(raster.tex >> 20 & 63, 0x13 | 0x14 | 0x1b)
-            && raster.layout & 0x8000 == 0
-        {
+        if raster.indexed_opaque() {
             return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
         }
         // Blends that always discard zero alpha can also use GREATER 0.
@@ -2226,8 +2234,7 @@ impl Graphics {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(all(target_feature = "neon", target_endian = "little"))]
-        if MODE != GENERAL
-            && self.metal_worker
+        if self.metal_worker
             && !metal::enabled()
             && neon::parallel::queue::<MODE>(self, tri, raster)
         {

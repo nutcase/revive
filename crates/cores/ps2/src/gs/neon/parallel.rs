@@ -1,14 +1,24 @@
 //! Batch compatible textured triangles at the existing GS worker fences.
-//! Read-only indices, palettes and RGBA textures live above the render
-//! target. Color and depth have the same pitch and never wrap within a job.
+//! Keep texture and palette reads disjoint from the render target.
+//! Color and depth have the same pitch and never wrap within a job.
 use super::{Shader, overlay};
 use crate::gs::{
-    Deferred, Depth, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_OVER,
-    INDEXED_REPEAT, INDEXED_SUBTRACT, LINEAR_OVER, RGBA_OVER, Raster, Triangle, bands,
-    covered_span, edge,
+    Deferred, Depth, FGE, GENERAL, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE,
+    INDEXED_OVER, INDEXED_REPEAT, INDEXED_SUBTRACT, LINEAR_OVER, RGBA_OVER, Raster, Triangle,
+    bands, covered_span, edge,
 };
 
 pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, tri: Triangle, r: &Raster) -> bool {
+    // Fogged indexed draws can use the vector shader, but must keep the
+    // general scalar callback if the batch is too small or aliases VRAM.
+    let mode = if MODE == GENERAL {
+        if r.prim & FGE == 0 || !r.indexed_opaque() {
+            return false;
+        }
+        INDEXED_OPAQUE
+    } else {
+        MODE
+    };
     let Some((_, stride, 0)) = r.target else {
         return false;
     };
@@ -29,12 +39,12 @@ pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, tri: Triangle, r: 
         || gs
             .worker_draws
             .first()
-            .is_some_and(|d| d.mode != MODE || d.raster != *r || d.zbuf != zbuf)
+            .is_some_and(|d| d.mode != mode || d.raster != *r || d.zbuf != zbuf)
     {
         drain(gs);
     }
     gs.worker_draws.push(Deferred {
-        mode: MODE,
+        mode,
         draw: Graphics::rasterize_clipped::<MODE>,
         tri,
         raster: *r,
@@ -75,7 +85,19 @@ fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
     let end = base + 4 * stride * (bottom + 1);
     let width = gs.width;
     let palette = (r.tex >> 37 & 0x3fff) as usize * 256;
-    if end > gs.state.vram.len() || end > r.base || (first.mode != RGBA_OVER && end > palette) {
+    if end > gs.state.vram.len() || (first.mode != RGBA_OVER && end > palette) {
+        return false;
+    }
+    // A region-clamped PSMT8H texture can live below the target while
+    // the CLUT lives above it. Bound every tap, including bilinear neighbors.
+    let below = r.base < end;
+    if below
+        && !(first.mode == INDEXED_OPAQUE
+            && r.linear
+            && r.tex >> 20 & 63 == 0x1b
+            && r.clamp & 15 == 10
+            && r.base + 4 * (r.coord(i32::MAX, 1) * r.stride + r.coord(i32::MAX, 0) + 1) <= start)
+    {
         return false;
     }
     let cached = matches!(
@@ -98,9 +120,10 @@ fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
         gs.state.depth.data[zstart..zend].as_chunks_mut::<4>().0
     };
     let (dst, source) = gs.state.vram.split_at_mut(end);
+    let (prefix, dst) = dst.split_at_mut(start);
     let target = bands::Band {
         y: top,
-        color: dst[start..].as_chunks_mut::<4>().0,
+        color: dst.as_chunks_mut::<4>().0,
         rgb: gs.pixels[top * width * 3..(bottom + 1) * width * 3]
             .as_chunks_mut::<3>()
             .0,
@@ -123,12 +146,22 @@ fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
         });
         return true;
     }
+    let mut raster = *r;
+    let indices = if below {
+        // Only rebase the palette. The index slice starts at VRAM address 0.
+        raster.tex -= ((end / 256) as u64) << 37;
+        &prefix[..]
+    } else {
+        raster = r.rebased(end, first.mode);
+        &source[..]
+    };
     let pass = Pass {
         draws,
         width,
         stride,
         shader: Shader {
-            raster: r.rebased(end, first.mode),
+            raster,
+            indices,
             source,
             cache: cached.then_some(tex),
             z_mask: mask,
@@ -345,6 +378,72 @@ mod tests {
         assert_eq!(gs.state.vram, reference.state.vram);
     }
 
+    #[test]
+    fn fogged_indexed_batches_match_scalar_color_alpha_and_depth() {
+        for (format, fog, flat) in [
+            (0x13, [0, 137, 255], true),
+            (0x14, [0; 3], false),
+            (0x1b, [255; 3], false),
+            (0x1b, [0, 137, 255], false),
+        ] {
+            let (mut gs, _, mut tri) = scene();
+            let st = &mut gs.state;
+            st.prim = 0x1b | FGE;
+            st.fog_color = [12, 241, 79];
+            st.depth.test[0] = 0x5010d;
+            st.depth.buffer[0] = 0;
+            st.depth.data = (0..80_000u32)
+                .flat_map(|i| (i % 21).to_le_bytes())
+                .collect();
+            st.tex0 = (st.tex0 & !(63 << 20)) | (format << 20);
+            if format == 0x1b {
+                // Indices below the framebuffer, palette above it.
+                gs.frame[0] |= 8;
+                st.tex0 &= !0x3fff;
+                st.clamp[0] = 10 | (255 << 14) | (63 << 34);
+            }
+            let target = gs.target();
+            let r = Raster::new(&gs.state, target);
+            [tri.a.fog, tri.b.fog, tri.c.fog] = fog;
+            tri.flat = flat;
+            tri.a.color = [255, 1, 63, 0];
+            tri.b.color = [12, 233, 192, 171];
+            tri.b.stq[2] = 0.72f32.to_bits();
+            let mut reference = gs.clone();
+            reference.rasterize_cpu::<GENERAL>(tri, &r);
+            assert!(queue::<GENERAL>(&mut gs, tri, &r));
+            let draws = std::mem::take(&mut gs.worker_draws);
+            assert!(draw(&mut gs, &draws));
+            assert!(gs.dirty && reference.dirty);
+            assert!(gs.pixels == reference.pixels);
+            assert!(gs.state.vram == reference.state.vram);
+            assert!(gs.state.depth.data == reference.state.depth.data);
+        }
+    }
+
+    #[test]
+    fn overlapping_fogged_indices_fall_back_to_scalar_fog() {
+        let (mut gs, _, mut tri) = scene();
+        gs.frame[0] |= 8;
+        gs.state.prim = 0x13 | FGE;
+        gs.state.fog_color = [109, 65, 33];
+        gs.state.tex0 = (gs.state.tex0 & !((63 << 20) | 0x3fff)) | (0x1b << 20);
+        gs.state.clamp[0] = 10 | (255 << 14) | (127 << 34);
+        gs.state.depth.test[0] = 0x5000d;
+        gs.state.depth.data.resize(320 * 237 * 4, 0);
+        let target = gs.target();
+        let r = Raster::new(&gs.state, target);
+        tri.a.fog = 0;
+        let mut reference = gs.clone();
+        reference.rasterize_cpu::<GENERAL>(tri, &r);
+        assert!(queue::<GENERAL>(&mut gs, tri, &r));
+        let draws = std::mem::take(&mut gs.worker_draws);
+        assert!(!draw(&mut gs, &draws));
+        gs.draw_cpu_list(&draws);
+        assert!(gs.pixels == reference.pixels);
+        assert!(gs.state.vram == reference.state.vram);
+    }
+
     fn compare<const MODE: u8>(test: u32, masked: bool) {
         let (mut gs, mut r, mut tri) = scene();
         let zbuf = (u64::from(masked) << 32) | (2 << 24) | 1;
@@ -428,6 +527,7 @@ mod tests {
             shader: Shader {
                 raster: r,
                 source: &gs.state.vram,
+                indices: &gs.state.vram,
                 cache: None,
                 z_mask: u32::MAX,
                 write_z: false,
