@@ -1451,8 +1451,12 @@ impl Graphics {
         self.dirty = false;
     }
 
+    fn display_buffer(&self) -> u64 {
+        self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }]
+    }
+
     fn scanout(&mut self) {
-        let display = self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }];
+        let display = self.display_buffer();
         let stride = (display as usize >> 9 & 63) * 64;
         if stride < self.width || display >> 15 & 31 > 1 {
             return;
@@ -1460,17 +1464,25 @@ impl Graphics {
         let start = (display as usize & 511) * 8192
             + 4 * ((display >> 32 & 2047) as usize + stride * (display >> 43 & 2047) as usize);
         let h = self.pixels.len() / 3 / self.width;
-        if start + ((h - 1) * stride + self.width) * 4 > self.state.vram.len() {
+        if start + ((h - 1) * stride + self.width) * 4 > 4 * 1024 * 1024 {
             return;
         }
         for (y, row) in self.pixels.chunks_exact_mut(self.width * 3).enumerate() {
             let a = start + y * stride * 4;
-            for (dst, src) in row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(self.state.vram[a..].as_chunks::<4>().0)
-            {
+            // VRAM grows on writes. Unallocated pixels read as zero, never
+            // as the previous draw's scratch RGB.
+            let src = self
+                .state
+                .vram
+                .get(a..)
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0;
+            let dst = row.as_chunks_mut::<3>().0;
+            if src.len() < dst.len() {
+                dst[src.len()..].fill([0; 3]);
+            }
+            for (dst, src) in dst.iter_mut().zip(src) {
                 dst.copy_from_slice(&src[..3]);
             }
         }
@@ -1571,7 +1583,14 @@ impl Graphics {
                     self.width = w as usize;
                     self.pixels.resize(self.width * h as usize * 3, 0);
                 }
+                let previous = self.display_buffer();
                 self.display[((p & 255) >> 4) as usize] = data;
+                // A page flip can expose a completed buffer without drawing.
+                // Ignore initial setup and rewrites of the same surface.
+                if self.frames != 0 && self.display[0] & 3 != 0 && previous != self.display_buffer()
+                {
+                    self.dirty = true;
+                }
             }
             _ => return Err(format!("unsupported GS write {p:#010x}={data:#x}")),
         }
@@ -3919,6 +3938,20 @@ mod tests {
         gs.field_ticks = 4_920_114;
         assert!(gs.tick().unwrap());
         assert_eq!(gs.frames, 1);
+    }
+
+    #[test]
+    fn scanout_zeroes_unwritten_parts_of_the_display_buffer() {
+        let mut gs = Graphics::new();
+        gs.write(0x12000000, 1, 8).unwrap();
+        gs.write(0x12000070, 1 << 9, 8).unwrap();
+        gs.write(0x12000080, (1 << 32) | (1 << 44), 8).unwrap();
+        assert!(!gs.dirty);
+        gs.state.vram = vec![12, 34, 56, 128].into();
+        gs.pixels.fill(99);
+        gs.scanout();
+        assert_eq!(gs.pixels, vec![12, 34, 56, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(gs.state.vram.len(), 4);
     }
 
     #[test]

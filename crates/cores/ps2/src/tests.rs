@@ -2229,9 +2229,23 @@ fn offscreen_only_fields_keep_the_selected_display_buffer() {
             m.sync_graphics().unwrap();
             assert_eq!(m.render_scale(), scale);
             assert!(
-                m.rgb().chunks_exact(3).all(|rgb| rgb == expected),
+                m.rgb()
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|&rgb| rgb == expected),
                 "{scale:?} display {display} target {target}"
             );
+        }
+        // Flip to the prepared blue buffer without submitting any more draws.
+        let frames = m.drawn_fields();
+        for _ in 0..2 {
+            m.gs.write(0x12000090, 1 << 9, 8).unwrap();
+            m.gs.field_ticks = gs::FIELD_TICKS - 1;
+            m.tick_devices().unwrap();
+            m.sync_graphics().unwrap();
+            assert_eq!(m.drawn_fields(), frames + 1, "{scale:?}");
+            assert_eq!(&m.rgb()[..3], &[0, 0, 255], "{scale:?}");
         }
     }
 }
