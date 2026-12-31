@@ -76,8 +76,6 @@ pub(super) struct Graphics {
     #[serde(skip)]
     pub trxpos: u64,
     #[serde(skip)]
-    pub scan: bool,
-    #[serde(skip)]
     pub stq: [u32; 3],
     pub pixels: Storage,
     pub field_ticks: u32,
@@ -1366,7 +1364,6 @@ impl Graphics {
             busdir: false,
             frame: [0; 2],
             strip: Vec::new(),
-            scan: false,
             trxpos: 0,
             stq: [0, 0, 1f32.to_bits()],
             pixels: Storage::default(),
@@ -1445,10 +1442,11 @@ impl Graphics {
 
     fn present(&mut self) {
         self.flush_metal();
-        if self.scan {
-            self.scanout();
-        }
-        self.scan = false;
+        // Drawing also updates the RGB scratch image for offscreen targets.
+        // At VBlank, DISPFB selects the visible surface even if no primitive
+        // touched it this field. Keep the direct RGB fallback for an
+        // unconfigured or unsupported display.
+        self.scanout();
         self.frames += 1;
         self.dirty = false;
     }
@@ -1493,11 +1491,6 @@ impl Graphics {
         let stride = (frame as usize >> 16 & 63) * 64;
         if stride == 0 {
             return None;
-        }
-        let disp = self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }];
-        if !self.scan && disp & 511 == frame & 511 && (disp >> 9 & 63) == (frame >> 16 & 63) {
-            self.record(Op::Scan);
-            self.scan = true;
         }
         let end = base + 4 * (stride * (bottom - 1) + right);
         if end > 4194304 {
