@@ -49,6 +49,9 @@ pub(super) struct Cop0 {
     pages: PageCache,
     #[serde(skip)]
     pub counters: [u32; 2],
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    pub jit_epoch: u64,
 }
 
 impl Cop0 {
@@ -196,6 +199,10 @@ impl Cop0 {
             }
             2 | 6 => {
                 self.pages = Default::default();
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    self.jit_epoch = self.jit_epoch.wrapping_add(1);
+                }
                 self.tlb.write(
                     r[if funct == 2 { INDEX } else { RANDOM }],
                     r[PAGE_MASK],

@@ -221,7 +221,6 @@ pub(super) enum Op {
     },
     ReadImage,
     Grow(usize),
-    Scan,
     Sprite(Box<Sprite>),
     Present,
 }
@@ -483,7 +482,6 @@ fn render(
                 Op::ReadImage => {
                     gs.read_image()?;
                 }
-                Op::Scan => gs.scan = true,
                 Op::Grow(end) => {
                     gs.flush_metal();
                     gs.state.vram.resize(end, 0);

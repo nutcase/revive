@@ -100,7 +100,7 @@ impl Machine {
                         (
                             self.gs.trxpos,
                             self.gs.stq,
-                            self.gs.scan,
+                            false, // Legacy per-field scan flag in DevicesV4.
                             &self.gs.state.pitches,
                         ),
                         self.iop.as_ref().map(|i| i.sound.stream0),
@@ -334,7 +334,7 @@ impl Machine {
                 (
                     machine.gs.trxpos,
                     machine.gs.stq,
-                    machine.gs.scan,
+                    _,
                     machine.gs.state.pitches,
                 ) = gs;
                 match (&mut machine.iop, stream) {

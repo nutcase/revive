@@ -10,6 +10,7 @@ mod neon;
 // writable registers on disk for compatibility with existing states.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "[u128; 31]", into = "[u128; 31]")]
+#[repr(transparent)]
 struct Registers([u128; 32]);
 impl From<[u128; 31]> for Registers {
     fn from(values: [u128; 31]) -> Self {
@@ -29,7 +30,8 @@ impl Default for Registers {
         Self::from([0; 31])
     }
 }
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[repr(C)]
 pub(super) struct Vu0 {
     // VF00 is hardwired to (0, 0, 0, 1).
     registers: Registers,
@@ -185,12 +187,12 @@ impl Vu0 {
     }
 
     #[inline]
-    fn extended(op: u32) -> u32 {
+    pub(super) fn extended(op: u32) -> u32 {
         ((op >> 6 & 31) << 2) | (op & 3)
     }
 
     #[inline]
-    fn writes_acc(extended: u32) -> bool {
+    pub(super) fn writes_acc(extended: u32) -> bool {
         matches!(extended, 0..=15 | 0x18..=0x1c | 0x1e | 0x20..=0x2a | 0x2c..=0x2e)
     }
 

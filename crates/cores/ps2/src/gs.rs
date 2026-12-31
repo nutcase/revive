@@ -49,6 +49,10 @@ pub(super) struct Graphics {
     worker_draws: Vec<Deferred>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
+    // Only one of worker_draws and worker_blits can be nonempty.
+    worker_blits: Vec<Sprite>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
     metal_pending: bool,
     #[serde(skip)]
     sample_offset: (i32, i32),
@@ -71,8 +75,6 @@ pub(super) struct Graphics {
     pub strip: Vec<Vertex>,
     #[serde(skip)]
     pub trxpos: u64,
-    #[serde(skip)]
-    pub scan: bool,
     #[serde(skip)]
     pub stq: [u32; 3],
     pub pixels: Storage,
@@ -562,6 +564,14 @@ struct Raster {
     linear: bool,
 }
 impl Raster {
+    fn indexed_opaque(&self) -> bool {
+        matches!(self.target, Some((_, _, 0)))
+            && self.prim & 0x150 == 0x10
+            && self.test & 0x300f == 0xd
+            && matches!(self.tex >> 20 & 63, 0x13 | 0x14 | 0x1b)
+            && self.layout & 0x8000 == 0
+    }
+
     // Keep fast paths in sync with the fallback blend equation in shade().
     #[inline]
     fn alpha_threshold<const MODE: u8>(&self) -> u8 {
@@ -763,6 +773,11 @@ impl Raster {
                 true,
             )
         };
+        self.palette_color(vram, entry)
+    }
+
+    #[inline(always)]
+    fn palette_color(&self, vram: &[u8], entry: usize) -> [u8; 4] {
         let addr = ((self.tex >> 37) & 0x3fff) as usize * 64 + entry;
         vram.as_chunks::<4>()
             .0
@@ -1334,6 +1349,8 @@ impl Graphics {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             worker_draws: Vec::new(),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            worker_blits: Vec::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_pending: false,
             sample_offset: (0, 0),
             rendered: [0; 8],
@@ -1347,7 +1364,6 @@ impl Graphics {
             busdir: false,
             frame: [0; 2],
             strip: Vec::new(),
-            scan: false,
             trxpos: 0,
             stq: [0, 0, 1f32.to_bits()],
             pixels: Storage::default(),
@@ -1395,6 +1411,12 @@ impl Graphics {
     }
 
     fn flush_metal(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.flush_blits();
+        self.flush_triangles();
+    }
+
+    fn flush_triangles(&mut self) {
         if self.samples.as_ref().is_some_and(|s| !s.draws.is_empty()) {
             self.flush_draws();
         }
@@ -1420,16 +1442,21 @@ impl Graphics {
 
     fn present(&mut self) {
         self.flush_metal();
-        if self.scan {
-            self.scanout();
-        }
-        self.scan = false;
+        // Drawing also updates the RGB scratch image for offscreen targets.
+        // At VBlank, DISPFB selects the visible surface even if no primitive
+        // touched it this field. Keep the direct RGB fallback for an
+        // unconfigured or unsupported display.
+        self.scanout();
         self.frames += 1;
         self.dirty = false;
     }
 
+    fn display_buffer(&self) -> u64 {
+        self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }]
+    }
+
     fn scanout(&mut self) {
-        let display = self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }];
+        let display = self.display_buffer();
         let stride = (display as usize >> 9 & 63) * 64;
         if stride < self.width || display >> 15 & 31 > 1 {
             return;
@@ -1437,17 +1464,25 @@ impl Graphics {
         let start = (display as usize & 511) * 8192
             + 4 * ((display >> 32 & 2047) as usize + stride * (display >> 43 & 2047) as usize);
         let h = self.pixels.len() / 3 / self.width;
-        if start + ((h - 1) * stride + self.width) * 4 > self.state.vram.len() {
+        if start + ((h - 1) * stride + self.width) * 4 > 4 * 1024 * 1024 {
             return;
         }
         for (y, row) in self.pixels.chunks_exact_mut(self.width * 3).enumerate() {
             let a = start + y * stride * 4;
-            for (dst, src) in row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(self.state.vram[a..].as_chunks::<4>().0)
-            {
+            // VRAM grows on writes. Unallocated pixels read as zero, never
+            // as the previous draw's scratch RGB.
+            let src = self
+                .state
+                .vram
+                .get(a..)
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0;
+            let dst = row.as_chunks_mut::<3>().0;
+            if src.len() < dst.len() {
+                dst[src.len()..].fill([0; 3]);
+            }
+            for (dst, src) in dst.iter_mut().zip(src) {
                 dst.copy_from_slice(&src[..3]);
             }
         }
@@ -1468,11 +1503,6 @@ impl Graphics {
         let stride = (frame as usize >> 16 & 63) * 64;
         if stride == 0 {
             return None;
-        }
-        let disp = self.display[if self.display[0] & 1 != 0 { 7 } else { 9 }];
-        if !self.scan && disp & 511 == frame & 511 && (disp >> 9 & 63) == (frame >> 16 & 63) {
-            self.record(Op::Scan);
-            self.scan = true;
         }
         let end = base + 4 * (stride * (bottom - 1) + right);
         if end > 4194304 {
@@ -1553,7 +1583,14 @@ impl Graphics {
                     self.width = w as usize;
                     self.pixels.resize(self.width * h as usize * 3, 0);
                 }
+                let previous = self.display_buffer();
                 self.display[((p & 255) >> 4) as usize] = data;
+                // A page flip can expose a completed buffer without drawing.
+                // Ignore initial setup and rewrites of the same surface.
+                if self.frames != 0 && self.display[0] & 3 != 0 && previous != self.display_buffer()
+                {
+                    self.dirty = true;
+                }
             }
             _ => return Err(format!("unsupported GS write {p:#010x}={data:#x}")),
         }
@@ -1810,7 +1847,11 @@ impl Graphics {
         // Only submit on actual state changes. Repeated register writes
         // are common between strips sharing the same texture and depth.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if reg == 0x53 && (!self.worker_draws.is_empty() || self.metal_pending) {
+        if reg == 0x53
+            && (!self.worker_draws.is_empty()
+                || !self.worker_blits.is_empty()
+                || self.metal_pending)
+        {
             self.flush_metal();
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2106,6 +2147,8 @@ impl Graphics {
     // Top-left fill rule. FST selects affine 12.4 UV coordinates.
     // Otherwise interpolate S, T and Q before dividing by Q.
     fn triangle(&mut self, a: Vertex, mut b: Vertex, mut c: Vertex) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.flush_blits();
         if (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) & 0xffffff == 0xffffff {
             return;
         }
@@ -2137,12 +2180,7 @@ impl Graphics {
         if raster.prim & FGE != 0 {
             return self.rasterize::<GENERAL>(tri, &raster);
         }
-        if let Some((_, _, 0)) = target
-            && raster.prim & 0x150 == 0x10
-            && raster.test & 0x300f == 0xd
-            && matches!(raster.tex >> 20 & 63, 0x13 | 0x14 | 0x1b)
-            && raster.layout & 0x8000 == 0
-        {
+        if raster.indexed_opaque() {
             return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
         }
         // Blends that always discard zero alpha can also use GREATER 0.
@@ -2208,8 +2246,7 @@ impl Graphics {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         #[cfg(all(target_feature = "neon", target_endian = "little"))]
-        if MODE != GENERAL
-            && self.metal_worker
+        if self.metal_worker
             && !metal::enabled()
             && neon::parallel::queue::<MODE>(self, tri, raster)
         {
@@ -2493,7 +2530,9 @@ impl Graphics {
                 }
             }
         }
-        self.flush_metal();
+        // Leave compatible sprite strips pending until we know the next
+        // rectangle's source and destination. Triangles must retire first.
+        self.flush_triangles();
         // Approximate LOD with K (signed 7.4) at the base mip level.
         let tex1 = self.state.filter[(self.state.prim >> 9 & 1) as usize];
         let k = (tex1 << 20) as i64 >> 52;
@@ -2556,6 +2595,13 @@ impl Graphics {
         if self.samples.is_some() {
             self.record(Op::Sprite(Box::new(sprite)));
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_worker && self.samples.is_none() && !metal::enabled() {
+            if self.queue_blit(sprite) {
+                return;
+            }
+            self.flush_blits();
+        }
         self.draw_sprite(sprite);
     }
 
@@ -2581,11 +2627,7 @@ impl Graphics {
             self.sample_offset
         };
 
-        if linear
-            && raster.prim & FGE == 0
-            && rgb == [128; 3]
-            && self.blend_scaled_rgb(&sprite, (dx, dy))
-        {
+        if linear && raster.prim & FGE == 0 && self.blend_scaled_rgb(&sprite, (dx, dy)) {
             return;
         }
         let double_width = linear
@@ -3896,6 +3938,20 @@ mod tests {
         gs.field_ticks = 4_920_114;
         assert!(gs.tick().unwrap());
         assert_eq!(gs.frames, 1);
+    }
+
+    #[test]
+    fn scanout_zeroes_unwritten_parts_of_the_display_buffer() {
+        let mut gs = Graphics::new();
+        gs.write(0x12000000, 1, 8).unwrap();
+        gs.write(0x12000070, 1 << 9, 8).unwrap();
+        gs.write(0x12000080, (1 << 32) | (1 << 44), 8).unwrap();
+        assert!(!gs.dirty);
+        gs.state.vram = vec![12, 34, 56, 128].into();
+        gs.pixels.fill(99);
+        gs.scanout();
+        assert_eq!(gs.pixels, vec![12, 34, 56, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(gs.state.vram.len(), 4);
     }
 
     #[test]

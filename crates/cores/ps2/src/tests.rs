@@ -2195,6 +2195,62 @@ fn horizontal_samples_preserve_native_rows_and_survive_state_load() {
 }
 
 #[test]
+fn offscreen_only_fields_keep_the_selected_display_buffer() {
+    for scale in [
+        RenderScale::Native,
+        RenderScale::Horizontal2x,
+        RenderScale::Double,
+    ] {
+        let mut m = rom(&[]);
+        m.set_render_scale(scale).unwrap();
+        m.gs.write(0x12000000, 2, 8).unwrap(); // Enable circuit 2.
+        m.gs.write(0x120000a0, 1 << 32 | 1 << 44, 8).unwrap();
+        // Draw red to the front buffer, then prepare green offscreen.
+        // Only a DISPFB2 switch should reveal green, even as blue is drawn.
+        for (display, target, color, expected) in [
+            (0, 0, 0xff, [255, 0, 0]),
+            (0, 1, 0xff00, [255, 0, 0]),
+            (1, 0, 0xff0000, [0, 255, 0]),
+        ] {
+            m.gs.write(0x12000090, (1 << 9) | display, 8).unwrap();
+            m.gs.begin_slice();
+            for word in [
+                (14u128 << 64) | (1 << 60) | 5,
+                (0x4c << 64) | (1 << 16) | target,
+                6,
+                (1 << 64) | color,
+                5 << 64,
+                (5 << 64) | (32 << 16) | 32,
+            ] {
+                m.gs.push(word).unwrap();
+            }
+            m.gs.field_ticks = gs::FIELD_TICKS - 1;
+            m.tick_devices().unwrap();
+            m.sync_graphics().unwrap();
+            assert_eq!(m.render_scale(), scale);
+            assert!(
+                m.rgb()
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|&rgb| rgb == expected),
+                "{scale:?} display {display} target {target}"
+            );
+        }
+        // Flip to the prepared blue buffer without submitting any more draws.
+        let frames = m.drawn_fields();
+        for _ in 0..2 {
+            m.gs.write(0x12000090, 1 << 9, 8).unwrap();
+            m.gs.field_ticks = gs::FIELD_TICKS - 1;
+            m.tick_devices().unwrap();
+            m.sync_graphics().unwrap();
+            assert_eq!(m.drawn_fields(), frames + 1, "{scale:?}");
+            assert_eq!(&m.rgb()[..3], &[0, 0, 255], "{scale:?}");
+        }
+    }
+}
+
+#[test]
 fn double_resolution_retires_one_image_per_field_in_order() {
     let mut m = rom(&[]);
     m.set_double_resolution(true).unwrap();

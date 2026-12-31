@@ -1,7 +1,7 @@
 //! Interpolate four covered samples in parallel. Overlapping texture and
 //! framebuffer accesses still retire left to right.
 use super::{
-    Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, INDEXED_SUBTRACT,
+    FGE, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, INDEXED_SUBTRACT,
     LINEAR_OVER, RGBA_OVER, Raster, Triangle, indexed8_column, indexed8_combine, indexed8_row,
 };
 use std::arch::aarch64::*;
@@ -15,35 +15,12 @@ fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4]
     if tri.flat {
         return [tri.last; 4];
     }
-    let [x, y, z] = weights;
     let channel = |i: usize| {
-        // Large triangles can overflow a 32-bit color numerator. The
-        // weighted sum fits in 39 bits, so f64 represents it exactly.
-        // Any non-integer quotient is at least 1/area from an integer,
-        // well beyond the rounding error of division for values <= 255.
-        if tri.area >= 1 << 24 {
-            return interpolate(
-                weights,
-                [tri.a, tri.b, tri.c].map(|v| f64::from(v.color[i])),
-                tri.area,
-            );
-        }
-        // Nonnegative weights sum to area. With area < 2^24, even
-        // 256 * area fits in u32, including the correction below.
-        let sum = vreinterpretq_u32_s32(vaddq_s32(
-            vaddq_s32(
-                vmulq_n_s32(x, tri.a.color[i].into()),
-                vmulq_n_s32(y, tri.b.color[i].into()),
-            ),
-            vmulq_n_s32(z, tri.c.color[i].into()),
-        ));
-        // ceil(2^32 / area) overestimates the quotient by at most one.
-        // Add the comparison mask (-1) only for a rounded-up result.
-        let high = |s| vshrn_n_u64::<32>(vmull_n_u32(s, inverse));
-        let estimate = vcombine_u32(high(vget_low_u32(sum)), high(vget_high_u32(sum)));
-        vaddq_u32(
-            estimate,
-            vcgtq_u32(vmulq_n_u32(estimate, tri.area as u32), sum),
+        interpolate_byte(
+            weights,
+            [tri.a.color[i], tri.b.color[i], tri.c.color[i]],
+            tri.area,
+            inverse,
         )
     };
     let rg = vsliq_n_u32::<8>(channel(0), channel(1));
@@ -51,6 +28,58 @@ fn colors(tri: &Triangle, weights: [int32x4_t; 3], inverse: u32) -> [[u8; 4]; 4]
     let packed = vsliq_n_u32::<16>(rg, ba);
     // SAFETY: Four little-endian u32 lanes each contain one RGBA pixel.
     unsafe { std::mem::transmute::<uint32x4_t, [[u8; 4]; 4]>(packed) }
+}
+
+#[target_feature(enable = "neon")]
+fn interpolate_byte(
+    weights: [int32x4_t; 3],
+    values: [u8; 3],
+    area: i64,
+    inverse: u32,
+) -> uint32x4_t {
+    let [x, y, z] = weights;
+    // Large triangles can overflow a 32-bit color numerator. The
+    // weighted sum fits in 39 bits, so f64 represents it exactly.
+    // Any non-integer quotient is at least 1/area from an integer,
+    // well beyond the rounding error of division for values <= 255.
+    if area >= 1 << 24 {
+        return interpolate(weights, values.map(f64::from), area);
+    }
+    // Nonnegative weights sum to area. With area < 2^24, even
+    // 256 * area fits in u32, including the correction below.
+    let sum = vreinterpretq_u32_s32(vaddq_s32(
+        vaddq_s32(
+            vmulq_n_s32(x, values[0].into()),
+            vmulq_n_s32(y, values[1].into()),
+        ),
+        vmulq_n_s32(z, values[2].into()),
+    ));
+    // ceil(2^32 / area) overestimates the quotient by at most one.
+    // Add the comparison mask (-1) only for a rounded-up result.
+    let high = |s| vshrn_n_u64::<32>(vmull_n_u32(s, inverse));
+    let estimate = vcombine_u32(high(vget_low_u32(sum)), high(vget_high_u32(sum)));
+    vaddq_u32(estimate, vcgtq_u32(vmulq_n_u32(estimate, area as u32), sum))
+}
+
+#[target_feature(enable = "neon")]
+fn apply_fog(src: uint8x16_t, fog: uint32x4_t, color: [u8; 3]) -> uint8x16_t {
+    // Use the unmodified source at F=255 and in the alpha byte.
+    let f = vreinterpretq_u8_u32(vorrq_u32(
+        vmulq_n_u32(fog, 0x010101),
+        vdupq_n_u32(0xff000000),
+    ));
+    let [r, g, b] = color;
+    let far = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes([r, g, b, 0])));
+    // Truncate each product separately, as in Raster::shade.
+    let scale = |a, b| {
+        vcombine_u8(
+            vshrn_n_u16::<8>(vmull_u8(vget_low_u8(a), vget_low_u8(b))),
+            vshrn_n_u16::<8>(vmull_high_u8(a, b)),
+        )
+    };
+    let mixed = vaddq_u8(scale(src, f), scale(far, vmvnq_u8(f)));
+    let mixed = vbslq_u8(vceqzq_u8(f), far, mixed);
+    vbslq_u8(vceqq_u8(f, vdupq_n_u8(255)), src, mixed)
 }
 
 #[target_feature(enable = "neon")]
@@ -168,8 +197,7 @@ fn broadcast_alpha(src: uint8x16_t) -> uint8x16_t {
 fn blend_pixels<const MODE: u8>(
     dst: &mut [u8; 16],
     rgb: &mut [u8; 12],
-    tex: [[u8; 4]; 4],
-    colors: [[u8; 4]; 4],
+    src: uint8x16_t,
     pass: uint32x4_t,
     reference: u8,
 ) -> uint32x4_t {
@@ -177,12 +205,6 @@ fn blend_pixels<const MODE: u8>(
     // exactly 12 bytes, so only copy the packed prefix of the result.
     unsafe {
         let old = vld1q_u8(dst.as_ptr());
-        let tex = vld1q_u8(tex.as_ptr().cast());
-        let src = if MODE == RGBA_OVER {
-            tex
-        } else {
-            modulate(tex, vld1q_u8(colors.as_ptr().cast()))
-        };
         let alpha = broadcast_alpha(src);
         let sum = if MODE == INDEXED_OPAQUE {
             src
@@ -278,8 +300,10 @@ impl ScaledQuad {
             blend_pixels::<LINEAR_OVER>(
                 out.as_flattened_mut().try_into().unwrap(),
                 rgb.as_flattened_mut().try_into().unwrap(),
-                tex,
-                [color; 4],
+                modulate(
+                    vld1q_u8(tex.as_ptr().cast()),
+                    vld1q_u8([color; 4].as_ptr().cast()),
+                ),
                 vdupq_n_u32(u32::MAX),
                 0,
             );
@@ -430,7 +454,13 @@ impl Repeat8 {
 // The largest intermediate is 255 * 16 * 16, so no lane can overflow.
 #[inline]
 #[target_feature(enable = "neon")]
-fn filter_quad<const MODE: u8>(r: &Raster, vram: &[u8], u: [i32; 4], v: [i32; 4]) -> [[u8; 4]; 4] {
+fn filter_quad<const MODE: u8>(
+    r: &Raster,
+    vram: &[u8],
+    indices: &[u8],
+    u: [i32; 4],
+    v: [i32; 4],
+) -> [[u8; 4]; 4] {
     if !r.linear
         || (matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT)
             && (!r.stride.is_multiple_of(128) || r.coord(i32::MAX, 0) >= r.stride))
@@ -478,7 +508,10 @@ fn filter_quad<const MODE: u8>(r: &Raster, vram: &[u8], u: [i32; 4], v: [i32; 4]
     };
     let gather = |x: [usize; 4], y: [usize; 4]| {
         let taps: [[u8; 4]; 4] = std::array::from_fn(|i| {
-            if matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT) {
+            if MODE == INDEXED_OPAQUE {
+                let entry = r.linear_entry(indices, y[i] * r.stride + x[i]);
+                r.palette_color(vram, entry)
+            } else if matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT) {
                 r.fetch_indexed::<MODE>(vram, indexed8_combine(x[i], y[i]))
             } else {
                 r.fetch::<MODE>(vram, x[i], y[i])
@@ -594,6 +627,7 @@ impl Graphics {
             let shader = Shader {
                 raster: raster.rebased(split, MODE),
                 source,
+                indices: source,
                 cache: cached.then_some(&self.texture),
                 z_mask: span.z_mask,
                 write_z: !super::Depth::write_masked(
@@ -677,6 +711,7 @@ impl Raster {
 struct Shader<'a> {
     raster: Raster,
     source: &'a [u8],
+    indices: &'a [u8],
     cache: Option<&'a Repeat8>,
     z_mask: u32,
     write_z: bool,
@@ -747,17 +782,22 @@ impl Shader<'_> {
                     {
                         cache.sample(u, v)
                     } else {
-                        filter_quad::<MODE>(raster, source, u, v)
+                        filter_quad::<MODE>(raster, source, self.indices, u, v)
                     }
                 };
-                let write = blend_pixels::<MODE>(
-                    out,
-                    scan,
-                    tex,
-                    colors(tri, w, inverse),
-                    pass,
-                    raster.alpha_threshold::<MODE>(),
-                );
+                // SAFETY: Both arrays contain four RGBA pixels.
+                let mut src = unsafe { vld1q_u8(tex.as_ptr().cast()) };
+                if MODE != RGBA_OVER {
+                    let tint = colors(tri, w, inverse);
+                    src = modulate(src, unsafe { vld1q_u8(tint.as_ptr().cast()) });
+                }
+                if MODE == INDEXED_OPAQUE && raster.prim & FGE != 0 {
+                    let fog =
+                        interpolate_byte(w, [tri.a.fog, tri.b.fog, tri.c.fog], tri.area, inverse);
+                    src = apply_fog(src, fog, raster.fog_color);
+                }
+                let write =
+                    blend_pixels::<MODE>(out, scan, src, pass, raster.alpha_threshold::<MODE>());
                 if write_z {
                     // SAFETY: The same 16-byte Z slice was loaded above.
                     unsafe {
@@ -862,7 +902,7 @@ mod tests {
                 let u = [-16 + x, 127 * 16 + y, 255 * 16 + x, 7 * 16 + 15 - x];
                 let v = [63 * 16 + y, -16 + x, 2 * 16 + y, 3 * 16 + 15 - y];
                 // SAFETY: This module requires little-endian AArch64 NEON.
-                let got = unsafe { filter_quad::<MODE>(r, vram, u, v) };
+                let got = unsafe { filter_quad::<MODE>(r, vram, vram, u, v) };
                 let want = std::array::from_fn(|i| r.texel::<MODE>(vram, u[i], v[i]));
                 assert_eq!(got, want, "mode {MODE}, fraction {f}");
             }
@@ -883,9 +923,9 @@ mod tests {
             // SAFETY: This module requires little-endian AArch64 NEON.
             let got = unsafe {
                 [
-                    filter_quad::<INDEXED_SUBTRACT>(&r, vram, u, v),
-                    filter_quad::<INDEXED_ADD>(&r, vram, u, v),
-                    filter_quad::<LINEAR_OVER>(&r, vram, u, v),
+                    filter_quad::<INDEXED_SUBTRACT>(&r, vram, vram, u, v),
+                    filter_quad::<INDEXED_ADD>(&r, vram, vram, u, v),
+                    filter_quad::<LINEAR_OVER>(&r, vram, vram, u, v),
                 ]
             };
             let expected = std::array::from_fn(|i| r.texel::<GENERAL>(vram, u[i], v[i]));

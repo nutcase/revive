@@ -712,6 +712,24 @@ impl Io {
             && !self.links.iter().any(crate::sif::Link::active)
     }
 
+    // The first DMA tick has already run. Only defer payload reads from
+    // one physical RAM page. Stop before any chain tag, page crossing or
+    // completion tick (which can redirect the very next EE fetch).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[inline]
+    pub(super) fn native_dma_window(&self, budget: u32) -> Option<(u32, usize)> {
+        let (addr, remaining) = if self.vif1.ctrl & DMA_START != 0 {
+            (self.vif1.addr, self.vif1.count)
+        } else {
+            (self.gif_addr, self.gif_count)
+        };
+        if addr as usize >= crate::RAM_BYTES {
+            return None;
+        }
+        let words = (4096 - (addr & 4095)) / 16;
+        Some((budget.min(remaining).min(1 + words), (addr >> 12) as usize))
+    }
+
     pub(super) fn timer_limit(&self) -> u32 {
         self.timers.iter().map(Timer::quiet_ticks).min().unwrap()
     }

@@ -697,6 +697,11 @@ Save states require the exact BIOS used to create them. Set
 `REVIVE_PS2_BIOS` to the path of a raw 4 MiB ROM0 to override automatic
 selection when loading a state made with a different build.
 
+On Apple Silicon Macs, Revive enables the ARM64 EE JIT by default.
+Set `REVIVE_PS2_JIT=0` before launch to use the interpreter for troubleshooting.
+Other platforms and Macs where executable memory is unavailable use the
+interpreter automatically.
+
 Kingdom Hearts Final Mix (Japan) has been tested through New Game,
 the opening movie and the first movement tutorial with this BIOS.
 Press Circle (X key) to dismiss the instructions and use the left stick
