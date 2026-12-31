@@ -338,17 +338,23 @@ impl Graphics {
         }
     }
 
+    // A Metal batch may be recording the upload for an in-flight pass.
+    #[cfg(target_endian = "little")]
+    fn can_copy_upload(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_batch.is_some() {
+            return false;
+        }
+        self.linear_upload()
+    }
+
     // Process contiguous IMAGE payloads in one copy, including a final
     // partially used qword. Do not consume the following GIF tag. Strided
     // indexed transfers and high-bit formats still use the per-word path.
     fn consume_gif(&mut self, mut words: &[u128]) -> Result<(), String> {
         while let Some((&word, rest)) = words.split_first() {
             #[cfg(target_endian = "little")]
-            if self.remaining != 0
-                && self.state.format == 2
-                && self.samples.is_some()
-                && self.linear_upload()
-            {
+            if self.remaining != 0 && self.state.format == 2 && self.can_copy_upload() {
                 self.flush_metal();
                 self.check_metal()?;
                 let count = words.len().min(self.remaining as usize);
@@ -357,7 +363,9 @@ impl Graphics {
                 // the native byte layout is identical to GIF wire order.
                 let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
                 if n != 0 {
-                    self.record_upload(bytes);
+                    if self.samples.is_some() {
+                        self.record_upload(bytes);
+                    }
                     let at = self.state.cursor;
                     self.state.vram[at..at + n].copy_from_slice(bytes);
                     self.state.cursor += n;
@@ -763,6 +771,36 @@ mod tests {
                 let y = 2 * (j / plane.width) + i / 2;
                 let at = 3 * (y * display.width + x);
                 assert_eq!(&display.rgb[at..at + 3], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn native_image_batches_match_word_uploads_across_packet_boundaries() {
+        let ad = (14u128 << 64) | (1 << 60);
+        // Both tight and padded PSMT8 rows, plus a partial final PSMCT32 word.
+        for (format, width, height, words) in [(0x13, 64, 2, 8), (0x13, 19, 3, 4), (0, 9, 1, 3)] {
+            let mut packet = vec![
+                ad | 3,
+                (0x50 << 64) | (format << 56) | (1 << 48),
+                (0x52 << 64) | (height << 32) | width,
+                0x53 << 64,
+                (2 << 58) | (words + 1),
+            ];
+            packet.extend((0..words).map(|i| u128::MAX / 0xff * (i + 1)));
+            packet.extend([u128::MAX, ad | 1, 0x61 << 64]);
+            let mut serial = Graphics::new();
+            for &word in &packet {
+                serial.push(word).unwrap();
+            }
+            for split in 4..packet.len() {
+                let mut native = Graphics::new();
+                native.consume_gif(&packet[..split]).unwrap();
+                native.consume_gif(&packet[split..]).unwrap();
+                assert!(native.state.vram == serial.state.vram);
+                assert_eq!(native.state.cursor, serial.state.cursor);
+                assert_eq!(native.remaining, 0);
+                assert_eq!(native.csr & 2, 2);
             }
         }
     }

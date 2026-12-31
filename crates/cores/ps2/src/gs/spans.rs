@@ -248,9 +248,10 @@ impl Graphics {
         };
         let width = self.width;
         let pixels = self.pixels.as_chunks_mut::<3>().0;
-        // Band only large independent blits. High-resolution planes are
-        // already distributed to separate workers.
-        if (y1 - y0) * xs.len() >= 128 * 1024
+        // Tall narrow strips can also amortize dispatch. Require at least
+        // two bands and keep enhanced sample planes on their own workers.
+        if (y1 - y0) * xs.len() >= 8 * 1024
+            && y1 - y0 > super::bands::HEIGHT
             && self.sample_offset == (0, 0)
             && self.samples.is_none()
             && stride >= x1
@@ -672,10 +673,11 @@ mod tests {
         };
         let mut serial = gs.clone();
         assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
-        for (top, bottom) in [(3, 150), (150, 296)] {
+        // Keep the reference below the band dispatch threshold.
+        for top in (3..296).step_by(8) {
             assert!(serial.blend_scaled_rgb(
                 &Sprite {
-                    bounds: [7, top, 510, bottom],
+                    bounds: [7, top, 510, (top + 8).min(296)],
                     ..sprite
                 },
                 (0, 0)
