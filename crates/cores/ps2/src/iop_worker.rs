@@ -56,9 +56,10 @@ impl Machine {
         };
         let phase = u32::from(self.phase);
         let (mem, io, gs) = (&mut self.mem, &mut self.io, &mut self.gs);
-        // A field boundary already requires the full native fence. Let the
-        // IOP run during that wait without advancing the actual field.
-        let fence = gs.field_ticks + limit == crate::gs::FIELD_TICKS - 1;
+        // Overlap a mandatory field fence with IOP work. Native threaded
+        // scanout can instead let the GS continue into the next field.
+        let fence =
+            gs.field_ticks + limit == crate::gs::FIELD_TICKS - 1 && !self.native_scanout.valid(gs);
         let result = if limit >= crate::POLL_TICKS
             && gs.feed.is_some()
             && (io.setup[1].has_queued() || gs.has_pending_gif() || (fence && gs.native_busy()))

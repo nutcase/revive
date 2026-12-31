@@ -723,11 +723,11 @@ to select the sample grid. All modes display at 4:3.
 
 Each additional worker rasterizes an independent color and depth sample.
 Guest VRAM stays at native resolution for readback and save states. Textures
-and video retain their original detail. Both enhanced modes display each
-image one field later (about 17 ms at 60 Hz) to overlap rendering with
-emulation. Loading a state preserves the selected scale and shows the native
-frame until the first enhanced image is ready. Unsupported
-texture formats can leave missing surfaces.
+and video retain their original detail. After startup, all three modes
+display each image one field later (about 17 ms at 60 Hz) so drawing can
+overlap emulation of the next field. Loading a state preserves the selected
+scale and shows the native frame until the first enhanced image is ready.
+Unsupported texture formats can leave missing surfaces.
 
 At native PS2 resolution, FXAA and contrast adaptive sharpening (CAS) run
 by default on the GPU before bicubic scaling. They affect the whole frame,

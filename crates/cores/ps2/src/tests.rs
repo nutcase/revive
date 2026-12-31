@@ -2250,6 +2250,97 @@ fn offscreen_only_fields_keep_the_selected_display_buffer() {
     }
 }
 
+fn native_field(m: &mut Machine, color: Option<u128>) {
+    // Start the slice before queuing GIF words so the display snapshot
+    // is taken while the EE still owns the GS.
+    m.gs.field_ticks = gs::FIELD_TICKS - 2;
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+    if let Some(color) = color {
+        for word in [
+            (14u128 << 64) | (1 << 60) | 4,
+            6,
+            (1 << 64) | color,
+            5 << 64,
+            (5 << 64) | (32 << 16) | 32,
+        ] {
+            m.gs.push(word).unwrap();
+        }
+    }
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Field);
+}
+
+fn native_display() -> Machine {
+    let mut m = rom(&[]);
+    m.set_render_scale(RenderScale::Native).unwrap();
+    m.gs.write(0x12000000, 1, 8).unwrap();
+    m.gs.write(0x12000080, 1 << 32 | 1 << 44, 8).unwrap();
+    for _ in 0..2 {
+        native_field(&mut m, Some(0xff));
+        assert_eq!(&m.rgb()[..3], &[255, 0, 0]);
+    }
+    assert_eq!(m.drawn_fields(), 2);
+    m
+}
+
+#[test]
+fn native_scanout_retires_in_order_across_register_reads_and_idle_fields() {
+    let mut m = native_display();
+    native_field(&mut m, Some(0xff00));
+    assert!(m.gs.native_busy());
+    assert_eq!(&m.rgb()[..3], &[255, 0, 0]);
+    // A guest read observes the current FIELD bit without consuming the
+    // queued image or replacing the immutable image exposed to the host.
+    assert_ne!(m.gs.read(0x12001000, 4).unwrap() & (1 << 13), 0);
+    assert_eq!(&m.rgb()[..3], &[255, 0, 0]);
+    native_field(&mut m, Some(0xff0000));
+    assert_eq!(&m.rgb()[..3], &[0, 255, 0]);
+    native_field(&mut m, None);
+    assert_eq!(&m.rgb()[..3], &[0, 0, 255]);
+    m.sync_graphics().unwrap();
+    assert_eq!(m.drawn_fields(), 4);
+    assert_eq!(&m.rgb()[..3], &[0, 0, 255]);
+}
+
+#[test]
+fn native_scanout_fences_snapshots_resize_and_scale_changes() {
+    let mut m = native_display();
+    native_field(&mut m, Some(0xff00));
+    let saved = m.save_state().unwrap();
+    assert_eq!(&m.rgb()[..3], &[0, 255, 0]);
+    native_field(&mut m, Some(0xff0000));
+    m.load_state(&saved).unwrap();
+    native_field(&mut m, None);
+    assert_eq!(&m.rgb()[..3], &[0, 255, 0]);
+    m.gs.write(0x12000080, 3 << 32 | 1 << 44, 8).unwrap();
+    assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+    assert_eq!(m.dimensions(), (4, 2));
+    assert_eq!(m.rgb().len(), 24);
+    native_field(&mut m, Some(0xff0000));
+    m.set_render_scale(RenderScale::Horizontal2x).unwrap();
+    assert_eq!(&m.rgb()[..3], &[0, 0, 255]);
+    assert_eq!(m.dimensions(), (4, 2));
+}
+
+#[test]
+fn native_scanout_reports_worker_errors_at_the_next_field_or_save() {
+    for save in [false, true] {
+        let mut m = native_display();
+        m.gs.field_ticks = gs::FIELD_TICKS - 2;
+        assert_eq!(m.run_slice(1).unwrap(), SliceResult::Yield);
+        m.gs.push((14u128 << 64) | (1 << 60) | 1).unwrap();
+        m.gs.push(0x70 << 64).unwrap();
+        assert_eq!(m.run_slice(1).unwrap(), SliceResult::Field);
+        let error = if save {
+            m.save_state().unwrap_err()
+        } else {
+            m.gs.field_ticks = gs::FIELD_TICKS - 1;
+            m.run_slice(1).unwrap_err()
+        };
+        assert!(error.contains("unsupported GS write 0x70"), "{error}");
+        assert!(!m.gs.native_busy());
+    }
+}
+
 #[test]
 fn double_resolution_retires_one_image_per_field_in_order() {
     let mut m = rom(&[]);

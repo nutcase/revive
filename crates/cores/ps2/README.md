@@ -320,18 +320,20 @@ to four sample workers (two for horizontal 2×). They share the draw list,
 contiguous texture uploads and Metal tile preparation. Each sample keeps
 its own color, VRAM and depth for subsequent texture reads. The CPU draws
 the native plane concurrently for guest readback and save states.
-Once a complete 2× image is available, `run_slice` can yield for input
-while rendering continues. `rgb()` and
-`dimensions()` then refer to that completed image. At 1×, after a GS reset
-or resize, and before the first 2× image, the EE waits for native drawing
-before returning so callers can read the native image.
+At 1×, after two drawn fields, the GS worker finishes each field in GIF
+order while the EE starts the next one. At each field boundary the EE
+collects the previous image, even if the current field has no new draws.
+This adds one field of display latency, as in the enhanced modes.
+`rgb()` and `dimensions()` keep reporting the completed image when
+`run_slice` yields for input. A GS reset or resize discards pending
+images and synchronizes native drawing before returning.
 
 VU1 microprograms run on another worker during `run_slice`. It owns the VU1
 registers and memories, and receives VIF1 unpacks and program starts in
 order. PATH1 output keeps its place before later PATH2 and PATH3 words.
 A VU reset, a VIF1 reset and every full synchronization take the state back.
 
-GS register access, image readback, FIFO reset, field completion, BREAK,
+GS register access, image readback, FIFO reset, BREAK,
 single stepping, state saves and loads, and resolution changes synchronize
 VU1 output and native drawing. Deferred VU1 and drawing errors surface at
 the next synchronization point. Call `Machine::sync_graphics` to check for them explicitly.

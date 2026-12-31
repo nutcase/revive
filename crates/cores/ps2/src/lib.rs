@@ -80,7 +80,7 @@ pub struct Machine {
     display_2x: Option<gs::Display2x>,
     // Immutable native scanout during input polls, never part of guest state.
     #[serde(skip)]
-    native_scanout: (usize, Vec<u8>),
+    native_scanout: gs::NativeScanout,
 }
 
 impl Machine {
@@ -188,11 +188,11 @@ impl Machine {
             io: io::Io::new(),
             gs: gs::Graphics::new(),
             display_2x: None,
-            native_scanout: (0, Vec::new()),
+            native_scanout: gs::NativeScanout::default(),
         }
     }
 
-    /// Complete deferred VU1 programs, GIF commands and pending 2x scanout.
+    /// Complete deferred VU1 programs, GIF commands and pending scanout.
     /// Report faults before an otherwise recoverable operation.
     pub fn sync_graphics(&mut self) -> Result<(), String> {
         self.end_batch()?;
@@ -206,7 +206,7 @@ impl Machine {
 
     // Take all VU1 and GS state back from the workers, even after a fault.
     fn end_batch(&mut self) -> Result<(), String> {
-        self.native_scanout.0 = 0;
+        self.native_scanout.clear();
         let drained = self.sync_gif();
         let vu1 = self.io.setup[1].end_batch();
         // GS commands precede any VU1 output which is still missing.
@@ -309,18 +309,18 @@ impl Machine {
     /// Run up to a field boundary, even when the display is idle.
     /// Return a completed field or BREAK, or yield to the caller for input.
     /// At Yield, the previous scanout remains readable during threaded drawing.
-    /// The 2x scanout trails by one field. Call sync_graphics for the latest
-    /// completed 2x image or a snapshot of a partially drawn native frame.
+    /// Threaded scanout trails by one field after startup. Call sync_graphics
+    /// for the latest image or a snapshot of a partially drawn native frame.
     /// Deferred drawing errors surface at the next synchronization point.
     pub fn run_slice(&mut self, budget: u32) -> Result<SliceResult, String> {
-        if self.native_scanout.0 == 0
+        if self.native_scanout.width == 0
             && self.display_2x.is_none()
             && self.gs.frames >= 2
             && let Some(feed) = &mut self.gs.feed
         {
             feed.stale = false;
-            self.gs.pixels[..].clone_into(&mut self.native_scanout.1);
-            self.native_scanout.0 = self.gs.width;
+            self.gs.pixels[..].clone_into(&mut self.native_scanout.pixels);
+            self.native_scanout.width = self.gs.width;
         }
         self.gs.begin_slice();
         self.io.setup[1].begin_batch();
@@ -334,9 +334,13 @@ impl Machine {
         }
         // A reset or resize invalidates the scanout. Reclaim the native
         // image before exposing the new dimensions to the caller.
-        let keep_native =
-            self.native_scanout.0 != 0 && self.gs.feed.as_ref().is_some_and(|feed| !feed.stale);
-        if result != Ok(SliceResult::Yield) || (!keep_native && self.enhanced().is_none()) {
+        let keep_native = self.native_scanout.valid(&self.gs);
+        if result == Ok(SliceResult::Field) && keep_native {
+            // A final DMA tick can enqueue more VU1 output after VBlank.
+            // Keep the GS running but finish the VU1 batch as usual.
+            self.sync_gif()?;
+            self.io.setup[1].end_batch()?;
+        } else if result != Ok(SliceResult::Yield) || (!keep_native && self.enhanced().is_none()) {
             self.end_batch()?;
         }
         result
@@ -414,8 +418,8 @@ impl Machine {
     }
 
     fn native_frame(&self) -> (usize, &[u8]) {
-        if self.native_scanout.0 != 0 {
-            (self.native_scanout.0, &self.native_scanout.1)
+        if self.native_scanout.width != 0 {
+            (self.native_scanout.width, &self.native_scanout.pixels)
         } else {
             (self.gs.width, &self.gs.pixels)
         }

@@ -1066,11 +1066,18 @@ impl Machine {
 
     pub(super) fn tick_devices(&mut self) -> Result<(), String> {
         self.cop0.tick();
-        if self.gs.field_ticks == crate::gs::FIELD_TICKS - 1 {
+        let boundary = self.gs.field_ticks == crate::gs::FIELD_TICKS - 1;
+        if boundary {
             self.sync_gif()?;
         }
         let frames = self.gs.frames;
-        if self.gs.tick()? {
+        let field = if boundary && self.native_scanout.valid(&self.gs) {
+            self.native_scanout.field(&mut self.gs)?;
+            true
+        } else {
+            self.gs.tick()?
+        };
+        if field {
             let drawn = self.gs.frames != frames;
             if let Some(display) = &mut self.display_2x
                 && display.field(&mut self.gs, drawn).is_none()

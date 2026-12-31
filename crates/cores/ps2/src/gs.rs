@@ -13,7 +13,7 @@ mod metal;
 ))]
 mod neon;
 use hires::Op;
-pub(super) use hires::{Display2x, Feed};
+pub(super) use hires::{Display2x, Feed, NativeScanout};
 
 /// Initial dimensions before a guest configures DISPLAY1.
 pub const WIDTH: usize = 320;
@@ -1388,6 +1388,12 @@ impl Graphics {
         if self.field_ticks < FIELD_TICKS {
             return Ok(false);
         }
+        self.finish_field()?;
+        Ok(true)
+    }
+
+    // Apply VBlank in GIF order, whether on the EE or on the GS worker.
+    fn finish_field(&mut self) -> Result<(), String> {
         self.sync_native()?;
         self.field_ticks = 0;
         self.csr ^= 1 << 13;
@@ -1395,7 +1401,7 @@ impl Graphics {
         if self.dirty && self.remaining == 0 && self.display[0] & 3 != 0 {
             self.present();
         }
-        Ok(true)
+        Ok(())
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

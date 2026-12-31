@@ -12,15 +12,17 @@ type Batch = Vec<u128>;
 const BATCH_SIZE: usize = 2048;
 // A large filtered primitive can keep the native worker busy while
 // the EE submits a burst of GIF packets. Allow up to 8 MiB of command
-// payload for the native worker. Native readback and
-// field boundaries still fence the native queue.
+// payload for the native worker. Native readback still fences the queue.
 const QUEUE_BATCHES: usize = 256;
 
-// Each native job owns the complete GS while the EE continues. A barrier
-// returns ownership without copying VRAM or depth. No worker owns its sender.
+type FieldResult = Result<(Vec<u8>, u64), String>;
+
+// The worker owns the complete GS between Start and Sync. Field returns
+// only the display pixels and draw count, keeping VRAM and depth in place.
 enum Job {
     Start(Box<Graphics>),
     Draw(Batch),
+    Field(Vec<u8>, mpsc::Sender<FieldResult>),
     Sync(mpsc::Sender<(Box<Graphics>, Result<(), String>)>),
 }
 
@@ -39,6 +41,17 @@ fn native_worker(input: Receiver<Job>) {
                     if result.is_ok() {
                         result = gs.consume_gif(&batch);
                     }
+                }
+                Job::Field(mut pixels, reply) => {
+                    if result.is_ok() {
+                        result = gs.finish_field();
+                    }
+                    // A full fence may discard this reply. Keep any error
+                    // latched until Sync returns ownership to the EE.
+                    let _ = reply.send(result.clone().map(|_| {
+                        gs.pixels[..].clone_into(&mut pixels);
+                        (pixels, gs.frames)
+                    }));
                 }
                 Job::Sync(reply) => {
                     gs.flush_metal();
@@ -59,6 +72,50 @@ fn native_worker(input: Receiver<Job>) {
 }
 
 const DISCONNECTED: &str = "Native GS worker disconnected";
+
+// Keep one immutable display image and at most one outstanding field.
+// Resets and resizes invalidate both before the next slice is exposed.
+#[derive(Default)]
+pub(crate) struct NativeScanout {
+    pub(crate) width: usize,
+    pub(crate) pixels: Vec<u8>,
+    pending: Option<Receiver<FieldResult>>,
+}
+
+impl NativeScanout {
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+        self.width = 0;
+    }
+
+    pub(crate) fn valid(&self, gs: &Graphics) -> bool {
+        self.width != 0 && gs.feed.as_ref().is_some_and(|feed| !feed.stale)
+    }
+
+    pub(crate) fn field(&mut self, gs: &mut Graphics) -> Result<(), String> {
+        gs.start_native()?;
+        gs.submit_pending_gif()?;
+        // Retire the previous field even when the current one is idle.
+        // Return its predecessor's buffer to the worker for reuse.
+        let spare = if let Some(previous) = self.pending.take() {
+            let (pixels, frames) = previous.recv().map_err(|_| DISCONNECTED)??;
+            gs.frames = frames;
+            std::mem::replace(&mut self.pixels, pixels)
+        } else {
+            Vec::new()
+        };
+        let (send, reply) = mpsc::channel();
+        gs.feed
+            .as_ref()
+            .unwrap()
+            .native
+            .send(Job::Field(spare, send))
+            .map_err(|_| DISCONNECTED)?;
+        self.pending = Some(reply);
+        gs.field_ticks = 0;
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Feed {
@@ -128,7 +185,7 @@ impl Graphics {
         Ok(())
     }
 
-    pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
+    fn start_native(&mut self) -> Result<(), String> {
         let feed = self.feed.as_mut().unwrap();
         if !feed.busy {
             // Only these registers are observed by the EE between fences.
@@ -143,6 +200,11 @@ impl Graphics {
             let feed = self.feed.as_ref().unwrap();
             feed.native.send(Job::Start(gs)).map_err(|_| DISCONNECTED)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
+        self.start_native()?;
         let feed = self.feed.as_mut().unwrap();
         feed.pending.push(word);
         if feed.pending.len() == BATCH_SIZE {
