@@ -318,6 +318,40 @@ mod tests {
     }
 
     #[test]
+    fn grouped_pairs_preserve_mac_delay_end_and_fault_pc() {
+        let add = 0x0000_02ff_1001_0801;
+        let invalid = 0x0000_02ff_8000_07ff;
+        for n in 0..12 {
+            let mut words = vec![add; 16];
+            words[14] |= END;
+            words[n] = invalid;
+            let (vu, result) = compare(&program(0, &words), 0);
+            assert!(result.is_err());
+            assert_eq!(vu.pc as usize, n + 1);
+            // compare executes the same program twice to exercise the cache.
+            assert_eq!(vu.vi[1] as usize, n * 2);
+        }
+        // A signed subtract in the first group feeds FMAND in the
+        // second. Finish the delay slot at the end of micro RAM.
+        let words = [
+            0x0000_02ff_1001_00ff, // IADDIU vi1, vi0, 255
+            0x0020_002c_8000_033c, // SUB.w vf0, vf0, vf0 sets zero
+            NOP,
+            NOP,
+            NOP,
+            0x0000_02ff_3402_0800, // FMAND vi2, vi1
+            NOP,
+            NOP,
+            add | END,
+            add,
+        ];
+        let (vu, result) = compare(&program(2038, &words), 2038);
+        result.unwrap();
+        assert_eq!(vu.pc, 0);
+        assert_eq!(vu.vi[2] & 1, 1);
+    }
+
+    #[test]
     fn block_budget_and_fault_pc_match_single_steps() {
         let (_, r) = compare(&program(0, &[NOP, 0x0000_02ff_4000_07fe, NOP]), 0);
         assert!(r.unwrap_err().contains("instruction budget"));

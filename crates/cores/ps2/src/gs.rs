@@ -2290,12 +2290,21 @@ impl Graphics {
     fn triangle_bounds(&self, tri: Triangle) -> [i32; 4] {
         let Triangle { a, b, c, .. } = tri;
         let [left, right, top, bottom] = self.scissor;
-        let x0 = (a.x.min(b.x).min(c.x) >> 4).max(left);
-        let x1 = (a.x.max(b.x).max(c.x) >> 4)
+        // Native samples are at 8/16. The top-left rule includes the
+        // minimum and excludes the maximum: ceil((min - 8) / 16)
+        // through floor((max - 9) / 16). Keep conservative bounds when
+        // sharing a draw between sample planes with different offsets.
+        let (lo, hi) = if self.samples.is_none() && self.sample_offset == (0, 0) {
+            (7, -9)
+        } else {
+            (0, 0)
+        };
+        let x0 = ((a.x.min(b.x).min(c.x) + lo) >> 4).max(left);
+        let x1 = ((a.x.max(b.x).max(c.x) + hi) >> 4)
             .min(right)
             .min(self.width as i32 - 1);
-        let y0 = (a.y.min(b.y).min(c.y) >> 4).max(top);
-        let y1 = (a.y.max(b.y).max(c.y) >> 4)
+        let y0 = ((a.y.min(b.y).min(c.y) + lo) >> 4).max(top);
+        let y1 = ((a.y.max(b.y).max(c.y) + hi) >> 4)
             .min(bottom)
             .min((self.pixels.len() / 3 / self.width) as i32 - 1);
         [x0, x1, y0, y1]
@@ -2833,6 +2842,63 @@ mod tests {
                 index / 32 * 32 + group + index % 8
             );
             assert_eq!(palette_entry(index, false), index);
+        }
+    }
+
+    #[test]
+    fn native_triangle_bounds_match_conservative_pixel_coverage() {
+        let mut fast = Graphics::new();
+        fast.width = 16;
+        fast.pixels = vec![0; 16 * 16 * 3].into();
+        fast.state.vram = vec![0; 16 * 16 * 4].into();
+        fast.state.depth.data = vec![0; 16 * 16 * 4].into();
+        fast.state.prim = 0xb;
+        fast.state.depth.test[0] = 3 << 16;
+        fast.scissor = [1, 12, 1, 12];
+        let raster = Raster::new(&fast.state, Some((0, 16, 0)));
+        let mut reference = fast.clone();
+        let v = |x, y, z, color| Vertex {
+            x,
+            y,
+            z,
+            color,
+            stq: [0; 3],
+            uv: (0, 0),
+            fog: 0,
+        };
+        // Sweep the whole subpixel grid, including exact edges, empty
+        // triangles, scissor clipping and both halves of a shared edge.
+        for x in 0..16 {
+            for y in 0..16 {
+                for size in [1, 8, 16, 31, 64, 111] {
+                    let a = v(x, y, 1, [255, 0, 0, 128]);
+                    let b = v(x + size, y, 2, [0, 255, 0, 128]);
+                    let c = v(x, y + size, 3, [0, 0, 255, 128]);
+                    let d = v(x + size, y + size, 4, [255; 4]);
+                    for (a, b, c) in [(a, b, c), (c, b, d)] {
+                        let tri = Triangle {
+                            a,
+                            b,
+                            c,
+                            area: edge(a, b, c.x, c.y),
+                            last: c.color,
+                            flat: false,
+                        };
+                        for gs in [&mut fast, &mut reference] {
+                            gs.pixels.fill(0);
+                            gs.state.vram.fill(0);
+                            gs.state.depth.data.fill(0);
+                            gs.dirty = false;
+                        }
+                        fast.rasterize_cpu::<GENERAL>(tri, &raster);
+                        reference.rasterize_clipped::<GENERAL>(tri, &raster);
+                        assert_eq!(fast.dirty, reference.dirty);
+                        assert_eq!(fast.pixels, reference.pixels);
+                        assert_eq!(fast.state.vram, reference.state.vram);
+                        assert_eq!(fast.state.depth.data, reference.state.depth.data);
+                    }
+                }
+            }
         }
     }
 

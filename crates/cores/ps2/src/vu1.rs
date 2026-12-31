@@ -107,9 +107,35 @@ impl Vu1 {
             let delay = end || next_pc != ((self.pc + 1) & pc_mask);
             let count = if delay { 1 } else { remaining.min(block.len()) };
             remaining -= count;
+            let mut pairs = &block[..count];
+            if CACHED {
+                let mut pc = self.pc;
+                // A cached block ends at the first branch/E bit and its
+                // delay slot, or earlier at wrap/budget. Only group pairs
+                // known to fall through. Keep the MAC pipeline live across
+                // blocks because the following block may start with FMAND.
+                while pairs.len() >= 6 {
+                    let (chunk, rest) = pairs.split_first_chunk::<4>().unwrap();
+                    for op in chunk {
+                        self.mac_history = (self.mac_history << 16) | u64::from(self.vf.mac);
+                        if let Err(e) =
+                            (op.exec)(self, op.hi, op.lo, data, pc, pc_mask, &mut next_pc)
+                        {
+                            self.pc = pc + 1;
+                            return Err(e);
+                        }
+                        pc += 1;
+                    }
+                    pairs = rest;
+                }
+                if pc != self.pc {
+                    self.pc = pc;
+                    next_pc = pc + 1;
+                }
+            }
             for &Instruction {
                 lo, hi, kind, exec, ..
-            } in &block[..count]
+            } in pairs
             {
                 let pc = self.pc;
                 self.pc = next_pc;
