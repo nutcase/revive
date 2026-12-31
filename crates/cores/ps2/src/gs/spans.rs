@@ -1,6 +1,102 @@
 //! Scanline paths for compositing screen-space layers.
 use super::{Depth, Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
 
+// The native GS often receives a full-screen copy as a series of narrow
+// strips. Queue only unblended 1:1 horizontal reads with no depth effects.
+// No destination row may alias the source, even across separate strips.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Graphics {
+    pub(super) fn queue_blit(&mut self, sprite: Sprite) -> bool {
+        let r = sprite.raster;
+        let Some((base, stride, mask)) = r.target else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = sprite.bounds;
+        if !sprite.linear
+            || self.sample_offset != (0, 0)
+            || r.prim & 0x70 != 0x10
+            || mask & 0xffffff == 0xffffff
+            || r.test != 0x30000
+            || sprite.zbuf >> 32 == 0
+            || sprite.color != [128; 4]
+            || r.tex >> 20 & 63 > 1
+            || r.clamp & 15 != 5
+            || i64::from(sprite.uv[1].0) - i64::from(sprite.uv[0].0)
+                != i64::from(sprite.rect[2] - sprite.rect[0])
+            || x1 as usize > stride
+            || (x1 - x0) * (y1 - y0) < 4096
+            || base + 4 * stride * y1 as usize > r.base
+            || r.base > self.state.vram.len()
+            || sprite.u_at(x0, 0).checked_add((x1 - x0 - 1) * 16).is_none()
+        {
+            return false;
+        }
+        if self.worker_blits.len() >= 64
+            || self
+                .worker_blits
+                .first()
+                .is_some_and(|s| s.raster != r || s.bounds[1] != y0 || s.bounds[3] != y1)
+        {
+            self.flush_blits();
+        }
+        self.worker_blits.push(sprite);
+        true
+    }
+
+    #[inline]
+    pub(super) fn flush_blits(&mut self) {
+        let Some(first) = self.worker_blits.first() else {
+            return;
+        };
+        let (base, stride, mask) = first.raster.target.unwrap();
+        let [_, y0, _, y1] = first.bounds.map(|x| x as usize);
+        let width = self.width;
+        let (dst, tex) = self.state.vram.split_at_mut(first.raster.base);
+        let target = super::bands::Band {
+            y: y0,
+            color: &mut dst.as_chunks_mut::<4>().0[base / 4 + y0 * stride..base / 4 + y1 * stride],
+            rgb: &mut self.pixels.as_chunks_mut::<3>().0[y0 * width..y1 * width],
+            depth: &mut [],
+        };
+        // The read-only slice starts at the common texture base. Each
+        // band replays the strips in order, including any overlapping X.
+        let mut r = first.raster;
+        r.base = 0;
+        let draws = &self.worker_blits;
+        super::bands::render(target, stride, width, |band| {
+            for s in draws {
+                let [x0, _, x1, _] = s.bounds.map(|x| x as usize);
+                let start = s.u_at(x0 as i32, 0);
+                for (i, (out, line)) in band
+                    .color
+                    .chunks_mut(stride)
+                    .zip(band.rgb.chunks_mut(width))
+                    .enumerate()
+                {
+                    let v = s.v_at((band.y + i) as i32, 0);
+                    let column = |x| {
+                        Raster::column(
+                            r.sample(tex, x, v >> 4),
+                            r.sample(tex, x, (v >> 4) + 1),
+                            (v & 15) as u64,
+                        )
+                    };
+                    let mut left = column(start >> 4);
+                    for (j, (d, p)) in out[x0..x1].iter_mut().zip(&mut line[x0..x1]).enumerate() {
+                        let right = column((start >> 4) + j as i32 + 1);
+                        let c = Raster::mix_columns(left, right, (start & 15) as u64);
+                        left = right;
+                        *d = ((u32::from_le_bytes(*d) & mask) | (c & !mask)).to_le_bytes();
+                        p.copy_from_slice(&c.to_le_bytes()[..3]);
+                    }
+                }
+            }
+            true
+        });
+        self.worker_blits.clear();
+    }
+}
+
 impl Graphics {
     // Precompute horizontal sampling once per sprite. Overlapping
     // surfaces still need ordered reads. Z must be read-only.
@@ -462,6 +558,63 @@ impl Layer {
 mod tests {
     use super::super::{GENERAL, Vertex, edge};
     use super::*;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn overlapping_strips_run_in_order_before_local_copy() {
+        for (format, mask) in [(0, 0), (1, 0xff00_00ffu32)] {
+            let mut gs = Graphics::new();
+            gs.width = 320;
+            gs.pixels.resize(320 * 100 * 3, 77);
+            let st = &mut gs.state;
+            st.prim = 0x116;
+            st.tex0 = 1280 | (2 << 14) | (format << 20) | (7 << 26) | (7 << 30) | (1 << 34);
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.depth.test[0] = 0x30000;
+            st.depth.buffer[0] = 1 << 32;
+            st.vram = (0..(1280 * 256 + 128 * 128 * 4))
+                .map(|x| (x * 23 + x / 7) as u8)
+                .collect();
+            let mut strip = Sprite {
+                raster: Raster::new(st, Some((0, 320, mask))),
+                rect: [0, 0, 1024, 1600],
+                bounds: [0, 3, 64, 97],
+                uv: [(0, 0), (1024, 2048)],
+                frame: (5 << 16) | (u64::from(mask) << 32),
+                zbuf: 1 << 32,
+                z: 0,
+                color: [128; 4],
+                fog: 255,
+                linear: true,
+                rendered: false,
+            };
+            let mut serial = gs.clone();
+            assert!(gs.queue_blit(strip));
+            serial.draw_sprite(strip);
+            strip.rect = [512, 0, 1536, 1600];
+            strip.bounds = [32, 3, 96, 97];
+            strip.uv = [(1028, 0), (2052, 2048)];
+            assert!(gs.queue_blit(strip));
+            serial.draw_sprite(strip);
+            assert_eq!(gs.worker_blits.len(), 2);
+            for g in [&mut gs, &mut serial] {
+                g.state.upload = 15 | (1200 << 32);
+                g.state.extent = 64 | (1 << 32);
+                g.register(0x53, 2).unwrap();
+            }
+            assert!(gs.worker_blits.is_empty());
+            assert!(gs.pixels == serial.pixels);
+            assert!(gs.state.vram == serial.state.vram);
+            assert!(gs.state.depth.data == serial.state.depth.data);
+            let mut masked = strip;
+            masked.raster.target = Some((0, 320, 0xffffff));
+            masked.frame = (5 << 16) | (0xffffff << 32);
+            assert!(!gs.queue_blit(masked));
+            strip.raster.base = 0;
+            assert!(!gs.queue_blit(strip));
+        }
+    }
 
     #[test]
     fn banded_sprite_matches_serial_rows_at_nonzero_origin() {

@@ -49,6 +49,10 @@ pub(super) struct Graphics {
     worker_draws: Vec<Deferred>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[serde(skip)]
+    // Only one of worker_draws and worker_blits can be nonempty.
+    worker_blits: Vec<Sprite>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
     metal_pending: bool,
     #[serde(skip)]
     sample_offset: (i32, i32),
@@ -1334,6 +1338,8 @@ impl Graphics {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             worker_draws: Vec::new(),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            worker_blits: Vec::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_pending: false,
             sample_offset: (0, 0),
             rendered: [0; 8],
@@ -1395,6 +1401,12 @@ impl Graphics {
     }
 
     fn flush_metal(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.flush_blits();
+        self.flush_triangles();
+    }
+
+    fn flush_triangles(&mut self) {
         if self.samples.as_ref().is_some_and(|s| !s.draws.is_empty()) {
             self.flush_draws();
         }
@@ -1810,7 +1822,11 @@ impl Graphics {
         // Only submit on actual state changes. Repeated register writes
         // are common between strips sharing the same texture and depth.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if reg == 0x53 && (!self.worker_draws.is_empty() || self.metal_pending) {
+        if reg == 0x53
+            && (!self.worker_draws.is_empty()
+                || !self.worker_blits.is_empty()
+                || self.metal_pending)
+        {
             self.flush_metal();
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2106,6 +2122,8 @@ impl Graphics {
     // Top-left fill rule. FST selects affine 12.4 UV coordinates.
     // Otherwise interpolate S, T and Q before dividing by Q.
     fn triangle(&mut self, a: Vertex, mut b: Vertex, mut c: Vertex) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.flush_blits();
         if (self.frame[((self.state.prim >> 9) & 1) as usize] >> 32) & 0xffffff == 0xffffff {
             return;
         }
@@ -2493,7 +2511,9 @@ impl Graphics {
                 }
             }
         }
-        self.flush_metal();
+        // Leave compatible sprite strips pending until we know the next
+        // rectangle's source and destination. Triangles must retire first.
+        self.flush_triangles();
         // Approximate LOD with K (signed 7.4) at the base mip level.
         let tex1 = self.state.filter[(self.state.prim >> 9 & 1) as usize];
         let k = (tex1 << 20) as i64 >> 52;
@@ -2555,6 +2575,13 @@ impl Graphics {
         };
         if self.samples.is_some() {
             self.record(Op::Sprite(Box::new(sprite)));
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_worker && self.samples.is_none() && !metal::enabled() {
+            if self.queue_blit(sprite) {
+                return;
+            }
+            self.flush_blits();
         }
         self.draw_sprite(sprite);
     }

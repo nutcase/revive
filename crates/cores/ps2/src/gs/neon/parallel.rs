@@ -54,23 +54,23 @@ pub(in crate::gs) fn drain(gs: &mut Graphics) {
 }
 
 fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
-    let work: usize = draws
-        .iter()
-        .map(|d| {
-            let [l, h, t, b] = d.scissor;
-            ((h - l + 1) * (b - t + 1)) as usize
-        })
-        .sum();
-    // Sum clipped bounding boxes rather than visiting all scanlines
-    // twice. Small batches cost less on the original GS thread.
-    if work < 300_000 {
+    // Estimate the cost of a whole batch in one pass. Even small
+    // filtered primitives can share one dispatch across several bands.
+    let mut top = usize::MAX;
+    let mut bottom = 0;
+    let mut work = 0usize;
+    for d in draws {
+        let [l, h, t, b] = d.scissor;
+        top = top.min(t as usize);
+        bottom = bottom.max(b as usize);
+        work += ((h - l + 1) * (b - t + 1)) as usize;
+    }
+    if work < 8192 || bottom - top < bands::HEIGHT {
         return false;
     }
     let first = &draws[0];
     let r = &first.raster;
     let (base, stride, _) = r.target.unwrap();
-    let top = draws.iter().map(|d| d.scissor[2] as usize).min().unwrap();
-    let bottom = draws.iter().map(|d| d.scissor[3] as usize).max().unwrap();
     let start = base + 4 * stride * top;
     let end = base + 4 * stride * (bottom + 1);
     let width = gs.width;
@@ -276,6 +276,25 @@ mod tests {
                 last: [128; 4],
             },
         )
+    }
+
+    #[test]
+    fn small_clipped_triangles_share_one_dispatch_in_submission_order() {
+        let (mut gs, r, mut tri) = scene();
+        gs.scissor = [8, 39, 9, 32];
+        let mut reference = gs.clone();
+        for i in 0..12 {
+            tri.last = [237, 83, i * 9, 100];
+            reference.rasterize_cpu::<LINEAR_OVER>(tri, &r);
+            assert!(queue::<LINEAR_OVER>(&mut gs, tri, &r));
+        }
+        let draws = std::mem::take(&mut gs.worker_draws);
+        assert!(!draw(&mut gs, &draws[..1]));
+        assert!(draw(&mut gs, &draws));
+        assert!(gs.dirty);
+        assert!(gs.pixels == reference.pixels);
+        assert!(gs.state.vram == reference.state.vram);
+        assert!(gs.state.depth.data == reference.state.depth.data);
     }
 
     #[test]

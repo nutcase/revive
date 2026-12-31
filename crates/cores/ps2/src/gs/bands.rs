@@ -1,6 +1,8 @@
 //! Scoped CPU raster jobs. Each job owns the same scanlines in all writable
 //! surfaces. Sprites can omit Z when they only read it. Band order is free,
 //! but the caller must preserve primitive order within each band.
+pub(super) const HEIGHT: usize = 8;
+
 pub(super) struct Band<'a> {
     pub y: usize,
     pub color: &'a mut [[u8; 4]],
@@ -14,7 +16,6 @@ pub(super) fn render(
     width: usize,
     draw: impl Fn(Band<'_>) -> bool + Sync,
 ) -> bool {
-    const HEIGHT: usize = 8;
     use crate::parallel::LANES as WORKERS;
     let Band {
         y,
@@ -22,7 +23,13 @@ pub(super) fn render(
         rgb,
         depth,
     } = target;
-    let mut jobs: [(Vec<_>, bool); WORKERS] = std::array::from_fn(|_| (Vec::new(), false));
+    let count = rgb.len().div_ceil(width * HEIGHT);
+    let mut jobs: [(Vec<_>, bool); WORKERS] = std::array::from_fn(|i| {
+        (
+            Vec::with_capacity(count.saturating_sub(i).div_ceil(WORKERS)),
+            false,
+        )
+    });
     let mut zs = depth.chunks_mut(stride * HEIGHT);
     for (i, (color, rgb)) in color
         .chunks_mut(stride * HEIGHT)
