@@ -108,11 +108,12 @@ impl Graphics {
         let [x0, y0, x1, y1] = sprite.bounds.map(|v| v as usize);
         let alpha = sprite.color[3];
         let format = r.tex >> 20 & 63;
-        let texture_alpha = format == 0 && r.tex & (1 << 34) != 0;
+        let indexed = format == 0x13;
+        let texture_alpha = indexed || (format == 0 && r.tex & (1 << 34) != 0);
         let ztest = r.test >> 16 & 7;
         if r.prim & 0x50 != 0x50
             || !r.uses_source_over()
-            || format > 1
+            || (!indexed && (format > 1 || sprite.color[..3] != [128; 3]))
             || r.clamp & 15 != 5
             || !(1..=128).contains(&alpha)
             || !matches!(ztest, 3 | 5)
@@ -140,20 +141,42 @@ impl Graphics {
         } else {
             None
         };
-        let Some((dst, tex)) = self
-            .state
-            .vram
-            .as_chunks_mut::<4>()
-            .0
-            .split_at_mut_checked(r.base / 4)
-        else {
-            return false;
-        };
         let w = 1usize << ((r.tex >> 26) & 15);
         let h = 1usize << ((r.tex >> 30) & 15);
-        if (h - 1) * r.stride + w > tex.len() {
-            return false;
-        }
+        // Expand magnified PSMT8 once, before filtering. Both indices and
+        // palette must remain immutable throughout the sprite.
+        let expanded;
+        let (dst, tex, pitch) = if indexed {
+            let palette = (r.tex >> 37 & 0x3fff) as usize * 256;
+            if base + 4 * ((y1 - 1) * stride + x1) > palette
+                || w * h > (64 * 1024).min((x1 - x0) * (y1 - y0))
+            {
+                return false;
+            }
+            let vram = &self.state.vram;
+            expanded = (0..w * h)
+                .map(|i| r.sample_at(vram, i % w, i / w))
+                .collect::<Vec<_>>();
+            (
+                self.state.vram.as_chunks_mut::<4>().0,
+                expanded.as_slice(),
+                w,
+            )
+        } else {
+            let Some((dst, tex)) = self
+                .state
+                .vram
+                .as_chunks_mut::<4>()
+                .0
+                .split_at_mut_checked(r.base / 4)
+            else {
+                return false;
+            };
+            if (h - 1) * r.stride + w > tex.len() {
+                return false;
+            }
+            (dst, &tex[..], r.stride)
+        };
         let xs: Vec<_> = (x0..x1)
             .map(|x| {
                 let u = sprite.u_at(x as i32, dx);
@@ -180,7 +203,7 @@ impl Graphics {
         };
         let draw_row = |y: usize, out: &mut [[u8; 4]], pixels: &mut [[u8; 3]]| {
             let v = sprite.v_at(y as i32, dy);
-            let row = |j| r.coord(j, 1) * r.stride;
+            let row = |j| r.coord(j, 1) * pitch;
             let a = row(v >> 4);
             let b = row((v >> 4) + 1);
             let fy = (v & 15) as u64;
@@ -213,7 +236,9 @@ impl Graphics {
                 let right = Raster::column(tex[a + m], tex[b + m], fy);
                 let mut src = Raster::mix_columns(left, right, fx).to_le_bytes();
                 if texture_alpha {
-                    src[3] = ((u16::from(src[3]) * u16::from(alpha)) >> 7) as u8;
+                    for (channel, tint) in src.iter_mut().zip(sprite.color) {
+                        *channel = ((u16::from(*channel) * u16::from(tint)) >> 7).min(255) as u8;
+                    }
                     blend_pixel(&mut out[i], src);
                     pixels[i].copy_from_slice(&out[i][..3]);
                 } else {
@@ -776,6 +801,65 @@ mod tests {
             writes_z.raster.test = 0x3000d;
             writes_z.zbuf = 0;
             assert!(!gs.blend_scaled_rgb(&writes_z, (0, 0)));
+        }
+    }
+
+    #[test]
+    fn magnified_indexed_sprites_match_ordered_palette_reads() {
+        for (tiled, test, color, uv) in [
+            (false, 0x3000d, [90, 128, 128, 2], [(-11, 7), (258, 146)]),
+            (true, 0x3000d, [240, 32, 201, 128], [(258, 146), (-11, 7)]),
+            (false, 0x5000d, [20, 173, 221, 57], [(13, 1), (217, 95)]),
+        ] {
+            let mut gs = Graphics::new();
+            gs.pixels.fill(53);
+            let st = &mut gs.state;
+            st.prim = 0x56;
+            st.tex0 = 16 | (2 << 14) | (0x13 << 20) | (4 << 26) | (3 << 30) | (48 << 37);
+            if tiled {
+                st.pitches.insert(16, 0x8000);
+            }
+            st.filter[0] = 32;
+            st.clamp[0] = 5;
+            st.blend[0] = 0x44;
+            st.depth.test[0] = test;
+            st.depth.buffer[0] = 1 << 32;
+            st.depth.data = (0..1024u32).flat_map(|i| (i % 3).to_le_bytes()).collect();
+            st.vram = (0..(48 * 256 + 1024))
+                .map(|i| (i * 47 + i / 23) as u8)
+                .collect();
+            let sprite = Sprite {
+                raster: Raster::new(st, Some((0, 64, 0))),
+                rect: [-27, -8, 619, 220],
+                bounds: [2, 1, 35, 12],
+                uv,
+                frame: 1 << 16,
+                zbuf: st.depth.buffer[0],
+                z: 1,
+                color,
+                fog: 0,
+                linear: true,
+                rendered: false,
+            };
+            let mut reference = gs.clone();
+            assert!(gs.blend_scaled_rgb(&sprite, (0, 0)));
+            // Single-column clipping forces the ordered scalar path.
+            for x in 2..35 {
+                reference.draw_sprite(Sprite {
+                    bounds: [x, 1, x + 1, 12],
+                    ..sprite
+                });
+            }
+            assert!(gs.pixels == reference.pixels);
+            assert!(gs.state.vram == reference.state.vram);
+            assert!(gs.state.depth.data == reference.state.depth.data);
+
+            let mut alias = sprite;
+            alias.raster.tex &= !(0x3fff << 37);
+            assert!(!gs.blend_scaled_rgb(&alias, (0, 0)));
+            alias = sprite;
+            alias.raster.base = 256;
+            assert!(!gs.blend_scaled_rgb(&alias, (0, 0)));
         }
     }
 

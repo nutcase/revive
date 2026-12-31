@@ -2615,11 +2615,7 @@ impl Graphics {
             self.sample_offset
         };
 
-        if linear
-            && raster.prim & FGE == 0
-            && rgb == [128; 3]
-            && self.blend_scaled_rgb(&sprite, (dx, dy))
-        {
+        if linear && raster.prim & FGE == 0 && self.blend_scaled_rgb(&sprite, (dx, dy)) {
             return;
         }
         let double_width = linear
