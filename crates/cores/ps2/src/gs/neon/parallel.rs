@@ -12,10 +12,18 @@ pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, tri: Triangle, r: 
     // Fogged indexed draws can use the vector shader, but must keep the
     // general scalar callback if the batch is too small or aliases VRAM.
     let mode = if MODE == GENERAL {
-        if r.prim & FGE == 0 || !r.indexed_opaque() {
+        if r.prim & FGE != 0 && r.indexed_opaque() {
+            INDEXED_OPAQUE
+        } else if r.test == 0x31001
+            && r.prim & 0x130 == 0x10
+            && matches!(r.tex >> 20 & 63, 0x13 | 0x14)
+            && r.layout & 0x8000 != 0
+            && (r.prim & 0x40 == 0 || r.uses_source_over())
+        {
+            GENERAL
+        } else {
             return false;
         }
-        INDEXED_OPAQUE
     } else {
         MODE
     };
@@ -169,6 +177,7 @@ fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
         },
     };
     let render = match first.mode {
+        GENERAL => Pass::render::<GENERAL>,
         INDEXED_ADD => Pass::render::<INDEXED_ADD>,
         INDEXED_SUBTRACT => Pass::render::<INDEXED_SUBTRACT>,
         INDEXED_OPAQUE => Pass::render::<INDEXED_OPAQUE>,
@@ -309,6 +318,34 @@ mod tests {
                 last: [128; 4],
             },
         )
+    }
+
+    #[test]
+    fn tiled_framebuffer_only_draws_match_scalar_including_zero_alpha() {
+        for format in [0x13, 0x14] {
+            for blend in [false, true] {
+                let (mut gs, mut r, mut tri) = scene();
+                gs.state.depth.data.resize(320 * 237 * 4, 0);
+                gs.state.depth.test[0] = 0x31001;
+                r.test = gs.state.depth.test[0];
+                r.prim = if blend { 0x5b } else { 0x1b };
+                r.blend = 0x44;
+                r.layout = 0x8000;
+                r.tex = (r.tex & !(63 << 20)) | (format << 20);
+                tri.flat = false;
+                tri.a.color = [160, 80, 130, 0];
+                tri.b.color = [128, 90, 240, 0];
+                tri.c.color = [100, 130, 80, 121];
+                let mut reference = gs.clone();
+                reference.rasterize_cpu::<GENERAL>(tri, &r);
+                assert!(queue::<GENERAL>(&mut gs, tri, &r));
+                let draws = std::mem::take(&mut gs.worker_draws);
+                assert!(draw(&mut gs, &draws));
+                assert!(gs.pixels == reference.pixels);
+                assert!(gs.state.vram == reference.state.vram);
+                assert!(gs.state.depth.data == reference.state.depth.data);
+            }
+        }
     }
 
     #[test]

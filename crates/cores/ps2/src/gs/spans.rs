@@ -2,11 +2,24 @@
 use super::{Depth, Graphics, GsState, Raster, SUBTRACT_SOURCE, Sprite, Triangle, blend_pixel};
 
 // The native GS often receives a full-screen copy as a series of narrow
-// strips. Queue only unblended 1:1 horizontal reads with no depth effects.
+// strips. Batch unblended 1:1 reads or additive sprites with read-only depth.
 // No destination row may alias the source, even across separate strips.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Graphics {
     pub(super) fn queue_blit(&mut self, sprite: Sprite) -> bool {
+        #[cfg(all(target_feature = "neon", target_endian = "little"))]
+        if super::neon::additive::eligible(self, &sprite) {
+            if self.worker_blits.len() >= 512
+                || self
+                    .worker_blits
+                    .first()
+                    .is_some_and(|s| s.raster != sprite.raster || s.zbuf != sprite.zbuf)
+            {
+                self.flush_blits();
+            }
+            self.worker_blits.push(sprite);
+            return true;
+        }
         let r = sprite.raster;
         let Some((base, stride, mask)) = r.target else {
             return false;
@@ -48,6 +61,12 @@ impl Graphics {
         let Some(first) = self.worker_blits.first() else {
             return;
         };
+        #[cfg(all(target_feature = "neon", target_endian = "little"))]
+        if first.raster.prim & 0x40 != 0 {
+            super::neon::additive::draw(self);
+            self.worker_blits.clear();
+            return;
+        }
         let (base, stride, mask) = first.raster.target.unwrap();
         let [_, y0, _, y1] = first.bounds.map(|x| x as usize);
         let width = self.width;
@@ -580,10 +599,218 @@ impl Layer {
     }
 }
 
+impl Graphics {
+    // A projected RGB layer can sample pixels it has already written.
+    // Keep the exact scanline and pixel order, but specialize the depth,
+    // interpolation and blend equations once per triangle.
+    pub(super) fn draw_projected_rgb(
+        &mut self,
+        tri: Triangle,
+        r: &Raster,
+        dx: [i64; 3],
+        bias: [i64; 3],
+    ) -> bool {
+        let Some((base, stride, 0)) = r.target else {
+            return false;
+        };
+        let Triangle { a, b, c, area, .. } = tri;
+        // Q=1 and constant Z can be factored out only if their
+        // weighted sums are exact in f32 and f64 respectively.
+        if r.prim & 0x178 != 0x58
+            || !r.linear
+            || !r.uses_source_over()
+            || r.test != 0x71001
+            || r.tex >> 20 & 63 != 0
+            || r.tex & (1 << 34) != 0
+            || r.clamp & 15 != 10
+            || tri.flat
+            || a.z != b.z
+            || b.z != c.z
+            || area > 1 << 24
+            || area * i64::from(a.z) > 1 << 53
+            || ![a, b, c].iter().all(|v| {
+                v.color[..3] == [128; 3] && v.color[3] <= 128 && v.stq[2] == 1f32.to_bits()
+            })
+        {
+            return false;
+        }
+        let [x0, x1, y0, y1] = self.scissor;
+        let (start, z) = self.state.depth.address(r.ctx, y0 as usize * stride, a.z);
+        let end = start + 4 * ((y1 - y0) as usize * stride + x1 as usize + 1);
+        if end > self.state.depth.data.len().min(1 << 22) {
+            return false;
+        }
+        let depth = self.state.depth.data[start..end].as_chunks::<4>().0;
+        let pixels = self.pixels.as_chunks_mut::<3>().0;
+        let ram = self.state.vram.as_chunks_mut::<4>().0;
+        let sizes = r.st_scale();
+        let recip = super::color_reciprocal(area);
+        let edges = [(b, c), (c, a), (a, b)];
+        let px = x0 * 16 + 8 + self.sample_offset.0;
+        for y in y0..=y1 {
+            let py = y * 16 + 8 + self.sample_offset.1;
+            let mut weights = edges.map(|(p, q)| super::edge(p, q, px, py));
+            let span = super::covered_span(weights, dx, bias, x1 - x0 + 1);
+            if span.is_empty() {
+                continue;
+            }
+            self.dirty = true;
+            for i in 0..3 {
+                weights[i] += i64::from(span.start) * dx[i];
+            }
+            let x = (x0 + span.start) as usize;
+            let at = base / 4 + y as usize * stride + x;
+            let zs = (y - y0) as usize * stride + x;
+            let line = y as usize * self.width + x;
+            let dst = &mut pixels[line..line + span.len()];
+            for (j, p) in dst.iter_mut().enumerate() {
+                let [w0, w1, w2] = weights;
+                for i in 0..3 {
+                    weights[i] += dx[i];
+                }
+                if z <= u32::from_le_bytes(depth[zs + j]) {
+                    continue;
+                }
+                let alpha = super::color_quotient(
+                    w0 * i64::from(a.color[3])
+                        + w1 * i64::from(b.color[3])
+                        + w2 * i64::from(c.color[3]),
+                    area,
+                    recip,
+                );
+                if alpha == 0 {
+                    p.copy_from_slice(&ram[at + j][..3]);
+                    continue;
+                }
+                let uv = |k: usize| {
+                    let sum = w0 as f32 * f32::from_bits(a.stq[k])
+                        + w1 as f32 * f32::from_bits(b.stq[k])
+                        + w2 as f32 * f32::from_bits(c.stq[k]);
+                    ((sum / area as f32 * sizes[k]).floor() as i32).saturating_sub(8)
+                };
+                let (u, v) = (uv(0), uv(1));
+                // Region-clamped RGB has the same taps as RGBA. The
+                // vertex supplies alpha, so the stored alpha is ignored.
+                let color = r.bilinear::<{ super::RGBA_OVER }>(ram.as_flattened(), u, v);
+                Raster::blend_rgb(&mut ram[at + j], color, alpha, u64::from(alpha), p);
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{GENERAL, Vertex, edge};
     use super::*;
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn overlapping_additive_sprites_match_scalar_depth_clamp_and_tail() {
+        let mut gs = Graphics::new();
+        gs.width = 64;
+        gs.pixels.resize(64 * 48 * 3, 77);
+        let st = &mut gs.state;
+        st.prim = 0x56;
+        st.filter[0] = 32;
+        st.clamp[0] = 5;
+        st.blend[0] = 0x48;
+        st.depth.test[0] = 0x7000d;
+        st.depth.buffer[0] = (1 << 32) | (1 << 24);
+        st.tex0 = 64 | (1 << 14) | (0x13 << 20) | (6 << 26) | (6 << 30) | (1 << 34) | (96 << 37);
+        st.vram = (0..(96 * 256 + 1024))
+            .map(|i| (i * 31 + i / 7) as u8)
+            .collect();
+        st.depth.data = (0u32..64 * 48)
+            .flat_map(|i| (i % 7).to_le_bytes())
+            .collect();
+        let mut sprite = Sprite {
+            raster: Raster::new(st, Some((0, 64, 0))),
+            bounds: [1, 2, 60, 42],
+            rect: [16, 32, 960, 672],
+            uv: [(-8, 0), (1100, 1140)],
+            frame: 1 << 16,
+            zbuf: st.depth.buffer[0],
+            z: 0x1000004,
+            color: [160, 70, 98, 60],
+            fog: 255,
+            linear: true,
+            rendered: false,
+        };
+        let mut reference = gs.clone();
+        for i in 0..6 {
+            sprite.bounds[0] = 1 + i;
+            sprite.color[3] = (1 + i * 46) as u8;
+            assert!(gs.queue_blit(sprite));
+            reference.draw_sprite(sprite);
+        }
+        assert_eq!(gs.worker_blits.len(), 6);
+        gs.flush_blits();
+        assert!(gs.pixels == reference.pixels);
+        assert!(gs.state.vram == reference.state.vram);
+        assert!(gs.state.depth.data == reference.state.depth.data);
+        let mut alias = sprite;
+        alias.raster.base = 0;
+        assert!(!gs.queue_blit(alias));
+        sprite.zbuf = 0;
+        assert!(!gs.queue_blit(sprite));
+    }
+
+    #[test]
+    fn projected_rgb_reads_previous_pixels_in_draw_order() {
+        let mut gs = Graphics::new();
+        gs.width = 128;
+        gs.pixels.resize(128 * 96 * 3, 77);
+        gs.scissor = [1, 126, 0, 95];
+        let st = &mut gs.state;
+        st.prim = 0x5b;
+        st.filter[0] = 32;
+        st.blend[0] = 0x44;
+        st.clamp[0] = 10 | (127 << 14) | (95 << 34);
+        st.tex0 = (2 << 14) | (7 << 26) | (7 << 30);
+        st.depth.test[0] = 0x71001;
+        st.vram = (0..128 * 96 * 4).map(|i| (i * 23 + i / 11) as u8).collect();
+        st.depth.data = (0u32..128 * 96)
+            .flat_map(|i| (i % 5).to_le_bytes())
+            .collect();
+        let r = Raster::new(st, Some((0, 128, 0)));
+        let mut reference = gs.clone();
+        // Doubling all STQ components preserves the projected texel
+        // coordinates but forces the generic perspective path.
+        for (g, q) in [(&mut gs, 1.0f32), (&mut reference, 2.0)] {
+            let vertex = |x, y, alpha| Vertex {
+                x,
+                y,
+                z: 4,
+                uv: (0, 0),
+                fog: 255,
+                color: [128, 128, 128, alpha],
+                stq: [(x as f32 - 20.) / 2048. * q, (y as f32 - 3.) / 2048. * q, q]
+                    .map(f32::to_bits),
+            };
+            let a = vertex(0, 0, 128);
+            let b = vertex(2048, 0, 0);
+            let c = vertex(0, 1536, 0);
+            let tri = Triangle {
+                a,
+                b,
+                c,
+                area: edge(a, b, c.x, c.y),
+                last: c.color,
+                flat: false,
+            };
+            g.rasterize_cpu::<GENERAL>(tri, &r);
+        }
+        assert!(gs.dirty && reference.dirty);
+        assert!(gs.pixels == reference.pixels);
+        assert!(gs.state.vram == reference.state.vram);
+        assert!(gs.state.depth.data == reference.state.depth.data);
+    }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]

@@ -2357,6 +2357,9 @@ impl Graphics {
                 .texture
                 .prepare(raster, &self.state.vram, self.width, y1 as usize);
         let constant_z = tri.constant_depth();
+        if MODE == GENERAL && x1 - x0 >= 8 && self.draw_projected_rgb(tri, raster, dx, bias) {
+            return;
+        }
         let reciprocal = if flat { 0 } else { color_reciprocal(area) };
         let perspective = MODE != GENERAL || raster.prim & 0x110 == 16;
         // Filtered coordinates retain four fractional bits, relative to

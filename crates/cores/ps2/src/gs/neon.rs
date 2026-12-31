@@ -1,10 +1,13 @@
 //! Interpolate four covered samples in parallel. Overlapping texture and
 //! framebuffer accesses still retire left to right.
 use super::{
-    FGE, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT, INDEXED_SUBTRACT,
-    LINEAR_OVER, RGBA_OVER, Raster, Triangle, indexed8_column, indexed8_combine, indexed8_row,
+    FGE, GENERAL, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_REPEAT,
+    INDEXED_SUBTRACT, LINEAR_OVER, RGBA_OVER, Raster, Triangle, indexed8_column, indexed8_combine,
+    indexed8_row,
 };
 use std::arch::aarch64::*;
+#[cfg(target_os = "macos")]
+pub(in crate::gs) mod additive;
 #[cfg(target_os = "macos")]
 mod overlay;
 #[cfg(target_os = "macos")]
@@ -206,7 +209,7 @@ fn blend_pixels<const MODE: u8>(
     unsafe {
         let old = vld1q_u8(dst.as_ptr());
         let alpha = broadcast_alpha(src);
-        let sum = if MODE == INDEXED_OPAQUE {
+        let sum = if matches!(MODE, INDEXED_OPAQUE | GENERAL) {
             src
         } else if MODE == INDEXED_ADD {
             vqaddq_u8(old, modulate(src, alpha))
@@ -217,10 +220,15 @@ fn blend_pixels<const MODE: u8>(
         };
         // A failed alpha test leaves VRAM unchanged, but still copies its RGB to
         // the display. A rejected Z or Q leaves both destinations untouched.
-        let write = vandq_u8(
-            vreinterpretq_u8_u32(pass),
-            vcgtq_u8(alpha, vdupq_n_u8(reference)),
-        );
+        // The unblended FB_ONLY path also writes zero-alpha samples.
+        let write = if MODE == GENERAL {
+            vreinterpretq_u8_u32(pass)
+        } else {
+            vandq_u8(
+                vreinterpretq_u8_u32(pass),
+                vcgtq_u8(alpha, vdupq_n_u8(reference)),
+            )
+        };
         let mixed = vbslq_u8(vreinterpretq_u8_u32(vdupq_n_u32(0xff000000)), src, sum);
         let out = vbslq_u8(write, mixed, old);
         vst1q_u8(dst.as_mut_ptr(), out);
@@ -461,7 +469,8 @@ fn filter_quad<const MODE: u8>(
     u: [i32; 4],
     v: [i32; 4],
 ) -> [[u8; 4]; 4] {
-    if !r.linear
+    if MODE == GENERAL
+        || !r.linear
         || (matches!(MODE, INDEXED_CLAMP | INDEXED_REPEAT)
             && (!r.stride.is_multiple_of(128) || r.coord(i32::MAX, 0) >= r.stride))
     {
@@ -796,8 +805,11 @@ impl Shader<'_> {
                         interpolate_byte(w, [tri.a.fog, tri.b.fog, tri.c.fog], tri.area, inverse);
                     src = apply_fog(src, fog, raster.fog_color);
                 }
-                let write =
-                    blend_pixels::<MODE>(out, scan, src, pass, raster.alpha_threshold::<MODE>());
+                let write = if MODE == GENERAL && raster.prim & 0x40 != 0 {
+                    blend_pixels::<LINEAR_OVER>(out, scan, src, pass, 0)
+                } else {
+                    blend_pixels::<MODE>(out, scan, src, pass, raster.alpha_threshold::<MODE>())
+                };
                 if write_z {
                     // SAFETY: The same 16-byte Z slice was loaded above.
                     unsafe {
