@@ -27,6 +27,7 @@ enum Job {
 }
 
 fn native_worker(input: Receiver<Job>) {
+    crate::parallel::set_worker_qos();
     while let Ok(Job::Start(mut gs)) = input.recv() {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {

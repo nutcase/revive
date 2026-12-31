@@ -105,6 +105,7 @@ enum Path {
 }
 
 fn worker(jobs: Receiver<Job>, recycle: SyncSender<Vec<Write>>) {
+    crate::parallel::set_worker_qos();
     let mut blocks = super::Blocks::new(MEMORY / 8);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {

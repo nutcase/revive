@@ -5,6 +5,24 @@ use std::sync::OnceLock;
 
 pub(crate) const LANES: usize = 4;
 
+#[cfg(target_os = "macos")]
+const QOS_CLASS_USER_INITIATED: u32 = 0x19; // <sys/qos.h>
+
+/// Set once on workers whose results can block the next field.
+pub(crate) fn set_worker_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: only affects the calling thread. If macOS declines the
+        // request, the worker can continue at its existing priority.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        }
+    }
+}
+
 fn helpers() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -15,10 +33,27 @@ fn helpers() -> Option<&'static ThreadPool> {
         ThreadPoolBuilder::new()
             .num_threads(n - 1)
             .thread_name(|i| format!("ps2-render-{i}"))
+            .start_handler(|_| set_worker_qos())
             .build()
             .ok()
     })
     .as_ref()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn render_workers_request_user_initiated_qos() {
+    unsafe extern "C" {
+        fn qos_class_self() -> u32;
+    }
+    if let Some(pool) = helpers() {
+        // SAFETY: reads the QoS class of the current pool thread.
+        let classes = pool.broadcast(|_| unsafe { qos_class_self() });
+        assert_eq!(
+            classes,
+            vec![QOS_CLASS_USER_INITIATED; pool.current_num_threads()]
+        );
+    }
 }
 
 // The slice lives until the last job joins, including on unwind. No worker

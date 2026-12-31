@@ -45,6 +45,7 @@ impl Reader {
         std::thread::Builder::new()
             .name("ps2-disc".into())
             .spawn(move || {
+                crate::parallel::set_worker_qos();
                 for (first, count) in requests {
                     let mut bytes = vec![0; count as usize * SECTOR];
                     let data = read_at(&file, first, &mut bytes).ok().map(|_| bytes);
