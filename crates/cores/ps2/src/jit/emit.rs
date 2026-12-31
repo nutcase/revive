@@ -12,8 +12,8 @@ pub(super) struct Block {
 }
 
 #[derive(Default)]
-struct Emitter {
-    code: Vec<u32>,
+pub(super) struct Emitter {
+    pub(super) code: Vec<u32>,
     links: Vec<(usize, u32)>,
     host: [u32; 32],
     used: u32,
@@ -118,7 +118,7 @@ impl Emitter {
         }
         *h
     }
-    fn constant(&mut self, rd: u32, imm: u32) {
+    pub(super) fn constant(&mut self, rd: u32, imm: u32) {
         self.code.push(0x52800000 | (imm & 65535) << 5 | rd);
         if imm >> 16 != 0 {
             self.code.push(0x72a00000 | (imm >> 16) << 5 | rd);

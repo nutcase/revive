@@ -106,6 +106,10 @@ enum Path {
 
 fn worker(jobs: Receiver<Job>, recycle: SyncSender<Vec<Write>>) {
     let mut blocks = super::Blocks::new(MEMORY / 8);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        blocks.native = crate::jit::micro::Engine::configured();
+    }
     while let Ok(Job::Start(mut unit)) = jobs.recv() {
         blocks.invalidate();
         // Retire nothing past a fault. Every later program reports it too.

@@ -221,7 +221,7 @@ RAM blocks reuse the page translation and fetch each instruction after
 the preceding stores, including stores through aliases.
 
 On macOS running on Apple Silicon, the ARM64 EE recompiler is enabled by
-default. Set `REVIVE_PS2_JIT=0` to force the interpreter or `REVIVE_PS2_JIT=1`
+default. Set `REVIVE_PS2_JIT=0` to force the EE interpreter or `REVIVE_PS2_JIT=1`
 to explicitly enable the recompiler. Other platforms use the interpreter.
 
 The recompiler translates hot integer, multiply/divide,
@@ -332,6 +332,19 @@ VU1 microprograms run on another worker during `run_slice`. It owns the VU1
 registers and memories, and receives VIF1 unpacks and program starts in
 order. PATH1 output keeps its place before later PATH2 and PATH3 words.
 A VU reset, a VIF1 reset and every full synchronization take the state back.
+
+On Apple Silicon Macs the VU1 worker enables its own ARM64 JIT by default.
+Set `REVIVE_PS2_VU1_JIT=0` to disable it independently of the EE JIT.
+The worker chains complete blocks through a table indexed by the micro PC.
+When microcode changes, it clears the table and reuses compiled blocks only
+after matching the PC and the full instruction bytes. Unsupported blocks,
+split delay slots and short instruction budgets fall back to interpretation.
+The code cache stays on the worker and is excluded from save states.
+
+For debugging, `REVIVE_PS2_VU1_JIT_VERIFY=1` overrides the VU1 switch and
+disables chaining. It replays each compiled block with the interpreter and
+compares registers, delayed flags, data memory, control flow and the remaining
+instruction budget.
 
 GS register access, image readback, FIFO reset, BREAK,
 single stepping, state saves and loads, and resolution changes synchronize

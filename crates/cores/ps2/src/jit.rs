@@ -1,6 +1,7 @@
 //! ARM64 EE blocks for Apple Silicon. Native branches stay in the private
 //! arena. Guest addresses are never used as executable pointers.
 mod emit;
+pub(crate) mod micro;
 use crate::{Machine, RAM_BYTES};
 use std::{collections::HashMap, ptr::NonNull};
 

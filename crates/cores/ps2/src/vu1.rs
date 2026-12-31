@@ -2,11 +2,11 @@
 use crate::vu0::Vu0;
 mod blocks;
 pub(super) use blocks::Blocks;
-use blocks::{Instruction, Lower};
+pub(crate) use blocks::{Instruction, Lower};
 mod worker;
 pub(super) use worker::Worker;
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Vu1 {
     pub vf: Vu0,
     // Transient within execute(). No in-flight pairs survive a microprogram.
@@ -95,16 +95,30 @@ impl Vu1 {
         let mut remaining = 65536usize;
         while remaining > 0 {
             let start = usize::from(self.pc);
+            // A delay slot crossing a block boundary must execute alone.
+            let delay = end || next_pc != ((self.pc + 1) & pc_mask);
             let single;
             let block = if CACHED {
-                cache.get(code, start)
+                cache.prepare(code, start);
+                let block = cache.block(start);
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if !delay
+                    && data.len() == 16384
+                    && pc_mask == 2047
+                    && let Some(native) = &cache.native
+                    && let Some(done) = native.run(self, data, &mut remaining, block)?
+                {
+                    if done {
+                        return Ok(());
+                    }
+                    next_pc = (self.pc + 1) & pc_mask;
+                    continue;
+                }
+                block
             } else {
                 single = [Instruction::decode(&code.as_chunks::<8>().0[start])];
                 &single[..]
             };
-            // If a delay slot crosses a block boundary (including a branch
-            // in another delay slot), execute just its first pair.
-            let delay = end || next_pc != ((self.pc + 1) & pc_mask);
             let count = if delay { 1 } else { remaining.min(block.len()) };
             remaining -= count;
             let mut pairs = &block[..count];
@@ -160,7 +174,7 @@ impl Vu1 {
     // Keep this inlined so block handlers can specialize the lower operation.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         kind: Lower,
         hi: u32,

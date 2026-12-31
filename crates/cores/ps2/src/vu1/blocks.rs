@@ -8,7 +8,7 @@ type Handler = fn(&mut Vu1, u32, u32, &mut [u8], u16, u16, &mut u16) -> Result<(
 macro_rules! lower_ops {
     ($($name:ident),+ $(,)?) => {
         #[derive(Clone, Copy, PartialEq)]
-        pub(super) enum Lower { $($name,)+ }
+        pub(crate) enum Lower { $($name,)+ }
 
         impl Lower {
             fn handler(self, nop: bool) -> Handler {
@@ -157,11 +157,11 @@ impl Lower {
 // Each entry describes one pair and, for block entry points, the
 // number of contiguous pairs through the first control transfer.
 #[derive(Clone, Copy)]
-pub(super) struct Instruction {
+pub(crate) struct Instruction {
     pub(super) exec: Handler,
-    pub(super) hi: u32,
-    pub(super) lo: u32,
-    pub(super) kind: Lower,
+    pub(crate) hi: u32,
+    pub(crate) lo: u32,
+    pub(crate) kind: Lower,
     len: u16,
     generation: u32,
 }
@@ -181,7 +181,7 @@ impl Instruction {
             generation: 0,
         }
     }
-    fn terminates(self) -> bool {
+    pub(crate) fn terminates(self) -> bool {
         self.hi & (1 << 30) != 0
             || matches!(
                 self.kind,
@@ -196,6 +196,8 @@ impl Instruction {
 #[derive(Default)]
 pub(crate) struct Blocks {
     entries: Vec<Instruction>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) native: Option<Box<crate::jit::micro::Engine>>,
     generation: u32,
 }
 impl Blocks {
@@ -203,10 +205,16 @@ impl Blocks {
         Self {
             entries: vec![Instruction::default(); pairs],
             generation: 1,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            native: None,
         }
     }
 
     pub(crate) fn invalidate(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(engine) = &mut self.native {
+            engine.invalidate();
+        }
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.entries.fill(Instruction::default());
@@ -215,10 +223,14 @@ impl Blocks {
     }
 
     #[inline]
-    pub(super) fn get(&mut self, code: &[u8], start: usize) -> &[Instruction] {
+    pub(crate) fn prepare(&mut self, code: &[u8], start: usize) {
         if self.entries[start].generation != self.generation {
             self.decode(code, start);
         }
+    }
+
+    #[inline]
+    pub(crate) fn block(&self, start: usize) -> &[Instruction] {
         &self.entries[start..start + self.entries[start].len as usize]
     }
 
@@ -240,6 +252,11 @@ impl Blocks {
                 break;
             }
             delay = slot.terminates();
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(engine) = &mut self.native {
+            let end = start + len as usize;
+            engine.install(start, &code[start * 8..end * 8], &self.entries[start..end]);
         }
         self.entries[start].len = len;
         self.entries[start].generation = self.generation;
@@ -406,12 +423,17 @@ mod tests {
     fn overlapping_entries_and_rewritten_end_bits() {
         let mut cache = Blocks::new(2048);
         let mut code = program(0, &[NOP, NOP, NOP | END, NOP, NOP | END, NOP]);
-        assert_eq!(cache.get(&code, 1).len(), 3);
-        assert_eq!(cache.get(&code, 0).len(), 4);
-        assert_eq!(cache.get(&code, 1).len(), 3);
+        cache.prepare(&code, 1);
+        assert_eq!(cache.block(1).len(), 3);
+        cache.prepare(&code, 0);
+        assert_eq!(cache.block(0).len(), 4);
+        cache.prepare(&code, 1);
+        assert_eq!(cache.block(1).len(), 3);
         code[23] &= !0x40;
         cache.invalidate();
-        assert_eq!(cache.get(&code, 0).len(), 6);
-        assert_eq!(cache.get(&code, 1).len(), 5);
+        cache.prepare(&code, 0);
+        assert_eq!(cache.block(0).len(), 6);
+        cache.prepare(&code, 1);
+        assert_eq!(cache.block(1).len(), 5);
     }
 }

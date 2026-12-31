@@ -91,7 +91,7 @@ impl Emitter {
     }
 
     // v0 contains the new value. v30 holds [8,4,2,1] for the VF mask.
-    fn mask_lanes(&mut self, mask: u32, dest: u32) {
+    pub(in crate::jit) fn mask_lanes(&mut self, mask: u32, dest: u32) {
         if mask != 15 {
             self.constant(9, mask);
             self.code
@@ -127,7 +127,7 @@ impl Emitter {
         ]);
     }
 
-    fn vector_math(&mut self, op: u32, f: u32, acc: bool) {
+    pub(in crate::jit) fn vector_math(&mut self, op: u32, f: u32, acc: bool) {
         let mask = op >> 21 & 15;
         let dest = if acc { ACC } else { (op >> 6 & 31) << 10 };
         self.code.push(0x3dc001a0 | (op >> 11 & 31) << 10);
@@ -186,7 +186,14 @@ impl Emitter {
         }
     }
 
-    fn extended_vector(&mut self, op: u32, ext: u32) {
+    pub(in crate::jit) fn vector_quotient(&mut self, ext: u32) {
+        self.finite(0);
+        self.finite(1);
+        self.quotient(ext != 0x38, ext != 0x39);
+        self.code.push(0xbd0001a0 | Q);
+    }
+
+    pub(in crate::jit) fn extended_vector(&mut self, op: u32, ext: u32) {
         let fs = op >> 11 & 31;
         let ft = op >> 16 & 31;
         let mask = op >> 21 & 15;
@@ -195,10 +202,7 @@ impl Emitter {
         match ext {
             0x38..=0x3a => {
                 self.code.extend([0xbd4001a0 | s, 0xbd4001a1 | t]);
-                self.finite(0);
-                self.finite(1);
-                self.quotient(ext != 0x38, ext != 0x39);
-                self.code.push(0xbd0001a0 | Q);
+                self.vector_quotient(ext);
                 return;
             }
             0x1f => {
