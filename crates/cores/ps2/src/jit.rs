@@ -391,13 +391,13 @@ impl Machine {
             return Ok(None);
         }
         let result = self.run_guarded(pc, at, limit, Some(page));
-        if let Some((count, _)) = result {
-            // Native execution cannot access devices or change the source
-            // page. Keep PATH1 and DMA in their original tick order.
-            for _ in 1..count {
-                let done = self.tick_graphics_dma(pc)?;
-                debug_assert!(!done);
-            }
+        // The first tick already ran. Native code cannot access devices
+        // or change the guarded source page.
+        if let Some((count, _)) = result
+            && count > 1
+        {
+            self.advance_native_dma(count - 1)
+                .map_err(|e| format!("EE at {pc:#010x}: {e}"))?;
         }
         Ok(result)
     }
@@ -853,6 +853,47 @@ mod tests {
                 pc += 32;
             }
         }
+    }
+
+    #[test]
+    fn native_dma_keeps_direct_output_pending_at_page_boundary() {
+        let setup = || {
+            let mut m = machine();
+            // The fourth qword ends on the page boundary. DIRECT produces
+            // a GIF tag and a FINISH write on the third and fourth ticks.
+            let packet = [
+                0x6c01_0000u128 | (1 << 32) | (2 << 64) | (3 << 96),
+                4 | (0x5000_0002 << 96),
+                (0xe << 64) | (1 << 60) | 1,
+                0x61 << 64,
+                0,
+            ];
+            m.mem
+                .write(0x2fc0, packet.map(u128::to_le_bytes).as_flattened())
+                .unwrap();
+            m.io.write(0x1000_e000, 1).unwrap();
+            m.io.write(0x1000_9010, 0x2fc0).unwrap();
+            m.io.write(0x1000_9020, 5).unwrap();
+            m.io.write(0x1000_9000, 0x101).unwrap();
+            m
+        };
+        let (mut fast, mut reference) = (setup(), setup());
+        assert!(!fast.tick_graphics_dma(0).unwrap());
+        let (limit, page) = fast.io.native_dma_window(16).unwrap();
+        assert_eq!((limit, page), (4, 2));
+        fast.advance_native_dma(limit - 1).unwrap();
+        for _ in 0..limit {
+            assert!(!reference.tick_graphics_dma(0).unwrap());
+        }
+        assert!(fast.io.setup[1].has_path1());
+        assert_eq!(fast.io.read(0x1000_9020).unwrap(), 1);
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+        for m in [&mut fast, &mut reference] {
+            assert!(m.tick_graphics_dma(0).unwrap());
+            assert!(!m.io.setup[1].has_path1());
+            assert_eq!(m.io.read(0x1000_e010).unwrap() & 2, 2);
+        }
+        assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
     }
 
     #[test]

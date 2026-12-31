@@ -37,6 +37,11 @@ enum Write {
         at: u16,
         bytes: [u8; 16],
     },
+    Split {
+        at: u16,
+        next: u16,
+        bytes: [u8; 16],
+    },
     Packed {
         format: u8,
         offsets: [u16; 4],
@@ -59,6 +64,9 @@ impl Unit {
                     };
                     let at = usize::from(at);
                     dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                Write::Split { at, next, bytes } => {
+                    VifSetup::write_split(&mut self.data, at as usize, next as usize, bytes);
                 }
                 Write::Packed {
                     format,
@@ -223,6 +231,20 @@ impl VifSetup {
         self.enqueue_write(Write::Vector {
             at: at as u16,
             bytes: word.to_le_bytes(),
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn defer_split(
+        &mut self,
+        at: usize,
+        next: usize,
+        bytes: [u8; 16],
+    ) -> Result<bool, String> {
+        self.enqueue_write(Write::Split {
+            at: at as u16,
+            next: next as u16,
+            bytes,
         })
     }
 

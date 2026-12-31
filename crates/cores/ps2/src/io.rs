@@ -172,6 +172,44 @@ impl VifSetup {
         }
     }
 
+    // Four V4-32 words always finish exactly one vector. A cycle gap
+    // or VU memory wrap can separate its tail from the next vector.
+    #[inline(always)]
+    fn unpack_v4_32(&mut self, vif: &[u32; 2], word: u128, size: usize) -> Result<(), String> {
+        let upload = self.payload.as_mut().unwrap();
+        let at = upload.offset & (size - 4);
+        let tail = (upload.words as usize & 3) * 4;
+        if tail == 0 {
+            upload.offset = at + 16;
+            self.advance_upload(vif, 4);
+            return self.write_vector(at, size, word);
+        }
+
+        upload.offset = at + tail;
+        self.advance_upload(vif, 4);
+        // A partial first vector leaves at least one pending word.
+        let upload = self.payload.as_mut().unwrap();
+        let next = upload.offset & (size - 16);
+        upload.offset = next + (16 - tail);
+        if next == at + tail {
+            return self.write_vector(at, size, word);
+        }
+        let bytes = word.to_le_bytes();
+        if !self.defer_split(at, next, bytes)? {
+            if self.data.is_empty() {
+                self.data.resize(size, 0);
+            }
+            Self::write_split(&mut self.data, at, next, bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_split(data: &mut [u8], at: usize, next: usize, bytes: [u8; 16]) {
+        let tail = 16 - (at & 15);
+        data[at..at + tail].copy_from_slice(&bytes[..tail]);
+        data[next..next + 16 - tail].copy_from_slice(&bytes[tail..]);
+    }
+
     // A complete DMA qword contains two V4-16 vectors, or four
     // V4-8 / V2-16 vectors. Expand once before applying STCYCL gaps.
     #[inline(never)]
@@ -506,6 +544,46 @@ impl VifDma {
     }
 
     #[inline(always)]
+    fn payload_word(
+        &mut self,
+        setup: &mut VifSetup,
+        vif: &mut [u32; 2],
+        id: usize,
+        word: u128,
+    ) -> Result<(), String> {
+        let size = 4096 << (id * 2);
+        // A DIRECT qword aligned with the GIF FIFO needs no assembly.
+        if self.direct != 0 && setup.vu.parts == 0 && setup.vu.partial == 0 {
+            crate::vu1::Vu1::check_gif_len(setup.vu.gif.len() + 1)?;
+            setup.vu.gif.push(word);
+            self.direct -= 1;
+        } else if let Some(upload) = &setup.payload
+            && self.direct == 0
+            && !upload.micro
+            && upload.words >= 4
+            && upload.offset & 15 == 0
+            && matches!(setup.vu.pack & 11, 1 | 2 | 9)
+            && (setup.vu.pack & 11 != 1 || upload.words.is_multiple_of(2))
+        {
+            setup.unpack_quad(vif, word, size)?;
+        } else if let Some(upload) = &setup.payload
+            && self.direct == 0
+            && !upload.micro
+            && setup.vu.pack & (11 | MASKED_V3_32) == 0
+            && upload.words >= 4
+            // An incomplete vector must end on a 16-byte boundary.
+            && (upload.offset / 4 + upload.words as usize) & 3 == 0
+        {
+            setup.unpack_v4_32(vif, word, size)?;
+        } else {
+            for i in 0..4 {
+                self.feed(setup, vif, id, (word >> (i * 32)) as u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn tick(
         &mut self,
         mem: &mut crate::memory::Memory,
@@ -542,44 +620,7 @@ impl VifDma {
                 mem.write(Io::dma_address(self.addr)?, &gs.read_image()?)?;
             } else {
                 let word = Io::dma_word(mem, self.addr)?;
-                let size = 4096 << (id * 2);
-                // A DIRECT qword aligned with the GIF FIFO needs no assembly.
-                if self.direct != 0 && setup.vu.parts == 0 && setup.vu.partial == 0 {
-                    crate::vu1::Vu1::check_gif_len(setup.vu.gif.len() + 1)?;
-                    setup.vu.gif.push(word);
-                    self.direct -= 1;
-                } else if let Some(upload) = &setup.payload
-                    && self.direct == 0
-                    && !upload.micro
-                    && upload.words >= 4
-                    && upload.offset & 15 == 0
-                    && matches!(setup.vu.pack & 11, 1 | 2 | 9)
-                    && (setup.vu.pack & 11 != 1 || upload.words.is_multiple_of(2))
-                {
-                    setup.unpack_quad(vif, word, size)?;
-                } else if let Some(upload) = &mut setup.payload
-                    && self.direct == 0
-                    && !upload.micro
-                    && setup.vu.pack & (11 | MASKED_V3_32) == 0
-                    && upload.words >= 4
-                    && (upload.words % 4 == 0
-                        || (vif[0] & 255) == (vif[0] >> 8)
-                        || setup.vu.cycle.wrapping_add(1) != (vif[0] >> 8) as u16)
-                    && (upload.offset & (size - 4)) <= size - 16
-                {
-                    // V4-32 can straddle two vectors. A split transfer is
-                    // contiguous only if STCYCL does not skip a destination.
-                    let at = upload.offset & (size - 4);
-                    upload.offset = at + 16;
-                    // Four words cross exactly one vector boundary, even
-                    // when the first word starts in the middle of a vector.
-                    setup.advance_upload(vif, 4);
-                    setup.write_vector(at, size, word)?;
-                } else {
-                    for i in 0..4 {
-                        self.feed(setup, vif, id, (word >> (i * 32)) as u32)?;
-                    }
-                }
+                self.payload_word(setup, vif, id, word)?;
             }
             self.addr = self.addr.wrapping_add(16);
             self.count -= 1;
@@ -1048,6 +1089,42 @@ impl Machine {
         .map_err(error)
     }
 
+    // native_dma_window excludes tags, completion and page crossings.
+    // VIF can produce PATH1/2 traffic on any word, including the last:
+    // keep the final output pending for the following device tick.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn advance_native_dma(&mut self, count: u32) -> Result<(), String> {
+        let io = &mut self.io;
+        let setup = &mut io.setup[1];
+        let vif = io.vif1.ctrl & DMA_START != 0;
+        let addr = if vif { io.vif1.addr } else { io.gif_addr } as usize;
+        let bytes = &self.mem.ram[addr..addr + count as usize * 16];
+        let words = bytes.as_chunks::<16>().0;
+        if vif {
+            let dma = &mut io.vif1;
+            debug_assert!(count < dma.count);
+            for &word in words {
+                if setup.has_path1() {
+                    setup.forward(&mut self.gs)?;
+                }
+                dma.payload_word(setup, &mut io.vif[1], 1, u128::from_le_bytes(word))?;
+                dma.addr += 16;
+                dma.count -= 1;
+            }
+        } else {
+            debug_assert!(count < io.gif_count);
+            if setup.has_path1() {
+                setup.forward(&mut self.gs)?;
+            }
+            for &word in words {
+                setup.push_gif(&mut self.gs, u128::from_le_bytes(word))?;
+                io.gif_addr += 16;
+                io.gif_count -= 1;
+            }
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn tick_vif1(&mut self) -> Result<bool, String> {
         let io = &mut self.io;
@@ -1318,6 +1395,63 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_split_v4_32_matches_feed_through_gaps_and_wrap() {
+        let mut mem = crate::memory::Memory::new(vec![0; 16], vec![]);
+        let mut gs = crate::gs::Graphics::new();
+        let mut fast = VifSetup {
+            worker: Some(crate::vu1::Worker::start().unwrap()),
+            micro: 0x4000_02ff_8000_033cu64.to_le_bytes().repeat(2048),
+            ..Default::default()
+        };
+        for cycle in [0, 0x101, 0x103, 0x203, 0x305, 0x1ff] {
+            for first in 1..=3 {
+                let mut vif = [cycle, 0];
+                let mut slow = VifSetup::default();
+                let mut reference = VifDma::default();
+                fast.data = vec![0x55; 16384];
+                slow.data.clone_from(&fast.data);
+                fast.begin_batch();
+                fast.run_vu1(Some(0)).unwrap();
+                // Start at the last vector. Later ticks also split away
+                // from the memory boundary, with and without STCYCL gaps.
+                for setup in [&mut fast, &mut slow] {
+                    setup.command(&mut vif, 1, 0x6c09_43ff).unwrap();
+                    for n in 0..first {
+                        setup.command(&mut vif, 1, n).unwrap();
+                    }
+                }
+                let mut dma = VifDma {
+                    ctrl: DMA_START | 1,
+                    count: 9,
+                    ..Default::default()
+                };
+                for i in 0..9 {
+                    let words: [u32; 4] = std::array::from_fn(|lane| {
+                        let n = first + 4 * i + lane as u32;
+                        if n < 36 { 0x8000_0000 | n } else { 0 }
+                    });
+                    mem.write(0, words.map(u32::to_le_bytes).as_flattened())
+                        .unwrap();
+                    dma.addr = 0;
+                    assert_eq!(
+                        dma.tick(&mut mem, &mut gs, 1, &mut fast, &mut vif).unwrap(),
+                        i == 8
+                    );
+                    for word in words {
+                        reference.feed(&mut slow, &mut vif, 1, word).unwrap();
+                    }
+                    let progress = |s: &VifSetup| s.payload.as_ref().map(|p| (p.offset, p.words));
+                    assert_eq!(progress(&fast), progress(&slow));
+                    assert_eq!(fast.vu.cycle, slow.vu.cycle);
+                }
+                fast.end_batch().unwrap();
+                assert!(fast.payload.is_none());
+                assert!(fast.data == slow.data, "cycle {cycle:#x}, first {first}");
             }
         }
     }
