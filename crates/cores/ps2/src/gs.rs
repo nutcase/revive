@@ -601,7 +601,9 @@ impl Raster {
         let ctx = (st.prim >> 9 & 1) as usize;
         let tex = st.texture();
         let base = (tex & 0x3fff) as usize * 256;
-        let layout = if (tex >> 20) & 63 > 1 {
+        // PSMT8H samples the alpha byte of a 32-bit surface, just as in
+        // copy_indexed. A previous indexed upload may have a different pitch.
+        let layout = if !matches!((tex >> 20) & 63, 0 | 1 | 0x1b) {
             st.pitches.get(&(tex as u16 & 0x3fff)).copied().unwrap_or(0)
         } else {
             0
@@ -3542,7 +3544,7 @@ mod tests {
             .map(|i| (i * 17 + i / 1024) as u8)
             .collect();
         let mut expected = gs.state.vram.to_vec();
-        for row in expected.chunks_exact_mut(256 * 4) {
+        for row in expected.as_chunks_mut::<{ 256 * 4 }>().0 {
             for x in (1..=64).rev() {
                 row[4 * x + 3] = row[4 * (x - 1) + 3];
             }
@@ -3559,6 +3561,7 @@ mod tests {
         gs.register(0x51, (3 << 48) | (7 << 32) | (1 << 16) | 5)
             .unwrap();
         gs.state.pitches.insert(1, 512);
+        gs.state.pitches.insert(16, 512);
         gs.state.vram.resize(1024, 0);
         gs.state.vram[256 + 4 * (64 + 5) + 3] = 55;
         gs.state.vram[256 + 4 * (128 + 5) + 3] = 99;
@@ -3566,6 +3569,12 @@ mod tests {
         let at = 16 * 256 + 4 * (3 * 128 + 7);
         assert_eq!(&gs.state.vram[at..at + 4], &[0, 0, 0, 55]);
         assert_eq!(gs.state.vram[at + 4 * 128 + 3], 99);
+
+        // Sample the second copied row using the destination's TEX0 stride.
+        gs.state.vram[4 * 99..4 * 100].copy_from_slice(&[10, 20, 30, 128]);
+        gs.register(6, (3 << 30) | (7 << 26) | (0x1b << 20) | (2 << 14) | 16)
+            .unwrap();
+        assert_eq!(gs.state.sample(7, 4), [10, 20, 30, 128]);
     }
 
     #[test]
