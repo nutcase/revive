@@ -1660,7 +1660,9 @@ impl Graphics {
                 }
                 1 if (0..self.state.count)
                     .all(|i| (self.state.registers >> (i * 4)) & 15 != 14) => {}
-                2 if self.state.cursor < self.state.end => (),
+                // Both IMAGE encodings count quadwords independently of
+                // the transfer rectangle. Share the batched upload path.
+                2 | 3 => self.state.format = 2,
                 _ => return Err(format!("unsupported GIF tag {word:#034x}")),
             }
             self.remaining = loops;
@@ -1684,6 +1686,12 @@ impl Graphics {
                 }
             }
             2 => {
+                // A rectangle may finish before this tag or a later one.
+                // Drain the payload without submitting any more VRAM writes.
+                if self.state.cursor == self.state.end {
+                    self.remaining -= 1;
+                    return Ok(());
+                }
                 if self.samples.is_some() {
                     self.record_image(word);
                 }
@@ -1712,11 +1720,6 @@ impl Graphics {
                 } else {
                     16
                 });
-                if n == 0 {
-                    // The programmed rectangle can finish before the IMAGE tag does.
-                    self.remaining -= 1;
-                    return Ok(());
-                }
                 if format == 0x13 {
                     st.transfer_indexed::<true>(&mut word.to_le_bytes()[..n])?;
                     self.remaining -= 1;

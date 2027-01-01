@@ -782,6 +782,53 @@ mod tests {
     }
 
     #[test]
+    fn image2_after_completed_upload_consumes_payload_before_next_tag() {
+        let mut gs = Graphics::new();
+        let ad = (14u128 << 64) | (1 << 60);
+        // Complete a 256x256 PSMT8 transfer with a tightly packed payload.
+        gs.consume_gif(&[
+            ad | 3,
+            (0x50 << 64) | 0x1304360000000000,
+            (0x52 << 64) | (256 << 32) | 256,
+            0x53 << 64,
+            (2 << 58) | 4096,
+        ])
+        .unwrap();
+        gs.consume_gif(&vec![u128::MAX; 4096]).unwrap();
+        assert_eq!((gs.state.cursor, gs.state.end), (0x370000, 0x370000));
+        let before = gs.state.vram.clone();
+        // NLOOP=6. The nonzero NREG and register list don't affect IMAGE length.
+        gs.consume_gif(&[0x000000003f8000003f80000000008006, ad | 1, 0x61 << 64])
+            .unwrap();
+        assert_eq!(gs.remaining, 4);
+        assert_eq!(gs.csr & 2, 0);
+        gs.consume_gif(&[0, 0, 0, 0, ad | 1, 0x61 << 64]).unwrap();
+        assert_eq!(gs.remaining, 0);
+        assert_eq!(gs.csr & 2, 2);
+        assert_eq!(gs.state.cursor, 0x370000);
+        assert!(gs.state.vram == before);
+    }
+
+    #[test]
+    fn image2_uploads_partial_words_and_ignores_excess_data() {
+        for format in [2u128, 3] {
+            let mut gs = Graphics::new();
+            gs.register(0x50, 0).unwrap();
+            gs.register(0x52, (1 << 32) | 5).unwrap();
+            gs.register(0x53, 0).unwrap();
+            gs.push((format << 58) | 2).unwrap();
+            gs.push(u128::MAX).unwrap();
+            gs.push(0x44332211).unwrap();
+            gs.push((format << 58) | 1).unwrap();
+            gs.push(u128::MAX).unwrap();
+            gs.finish().unwrap();
+            assert_eq!(&gs.state.vram[..16], &[255; 16]);
+            assert_eq!(&gs.state.vram[16..], &[0x11, 0x22, 0x33, 0x44]);
+            assert_eq!(gs.state.cursor, 20);
+        }
+    }
+
+    #[test]
     fn native_image_batches_match_word_uploads_across_packet_boundaries() {
         let ad = (14u128 << 64) | (1 << 60);
         // Both tight and padded PSMT8 rows, plus a partial final PSMCT32 word.
