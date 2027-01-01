@@ -389,7 +389,7 @@ impl Raster {
 }
 
 // A flat fill or vertical gradient has one color per scanline.
-// For additive overlays also require V to be constant across the row.
+// For indexed overlays also require V to be constant across the row.
 pub(super) enum Layer {
     Solid,
     Indexed { du: i64 },
@@ -433,7 +433,10 @@ impl Layer {
             return None;
         }
         let write_z = raster.test & (1 << 16) != 0 && zbuf >> 32 == 0;
-        if raster.prim & 16 == 0 {
+        // With fixed UVs and blending, zero vertex alpha rejects every
+        // texel. Keep the solid path's RGB refresh even for rejected pixels.
+        let transparent = raster.prim & 0x140 == 0x140 && flat && tri.last[3] == 0;
+        if raster.prim & 16 == 0 || transparent {
             return (!write_z).then_some(Self::Solid);
         }
         let (x1, y1) = last_pixel;
@@ -451,12 +454,12 @@ impl Layer {
         {
             return Some(Self::Rgb { du, dv, write_z });
         }
-        // A stretched, indexed additive overlay can cover many pixels
+        // A stretched, indexed overlay can cover many pixels
         // with the same filtered texel. Only reuse it for disjoint buffers.
         let end = base + 4 * (y1 as usize * stride + x1 as usize + 1);
         if write_z
             || raster.prim & 0x140 != 0x140
-            || raster.blend != 0x48
+            || (raster.blend != 0x48 && !raster.uses_source_over())
             || !raster.linear
             || !matches!(raster.tex >> 20 & 63, 0x13 | 0x14)
             || end > raster.base
@@ -553,48 +556,51 @@ impl Layer {
                     (((u + 1) * area - 1 - num) / du + 1) as usize
                 };
                 let end = (i + count).min(pixels.len());
-                // Shading over black gives the additive contribution. Reuse
-                // it until the next 1/16-texel boundary, with the same floor
-                // division as the single-fragment path for negative UVs.
-                let mut delta = [0; 3];
-                if let Some(alpha) =
-                    raster.shade::<true>(ram, &mut delta, src, (u as i32).saturating_sub(8), v, 0)
-                {
-                    for d in &mut ram.as_chunks_mut::<4>().0[pos + i..pos + end] {
-                        for k in 0..3 {
-                            d[k] = d[k].saturating_add(delta[k]);
-                        }
-                        d[3] = alpha;
-                    }
-                }
+                // Reuse the modulated source up to the next 1/16-texel
+                // boundary. Source-over still needs each destination color.
+                let tex =
+                    raster.bilinear::<{ super::GENERAL }>(ram, (u as i32).saturating_sub(8), v);
+                let color = std::array::from_fn(|k| {
+                    ((u16::from(tex[k]) * u16::from(src[k])) >> 7).min(255) as u8
+                });
+                Self::fill(
+                    &mut ram.as_chunks_mut::<4>().0[pos + i..pos + end],
+                    raster,
+                    color,
+                );
                 num += du * (end - i) as i64;
                 i = end;
             }
         } else {
             let dst = &mut ram.as_chunks_mut::<4>().0[pos..pos + pixels.len()];
-            let alpha = i32::from(src[3]);
-            if alpha == 0 && (raster.test & 1 != 0 || raster.prim & 64 != 0) {
-                // A rejected fragment still refreshes the RGB mirror.
-            } else if raster.prim & 64 == 0 || (alpha == 128 && raster.uses_source_over()) {
-                dst.fill(src);
-            } else if matches!(raster.blend, 0x48 | SUBTRACT_SOURCE) {
-                let sign = if raster.blend == 0x48 { 1 } else { -1 };
-                let delta = src.map(|v| ((sign * i32::from(v) * alpha) >> 7) as i16);
-                for d in &mut *dst {
-                    for k in 0..3 {
-                        d[k] = (i16::from(d[k]) + delta[k]).clamp(0, 255) as u8;
-                    }
-                    d[3] = src[3];
-                }
-            } else {
-                for d in &mut *dst {
-                    blend_pixel(d, src);
-                }
-            }
+            Self::fill(dst, raster, src);
         }
         let dst = &ram.as_chunks::<4>().0[pos..pos + pixels.len()];
         for (p, d) in pixels.iter_mut().zip(dst) {
             p.copy_from_slice(&d[..3]);
+        }
+    }
+
+    #[inline]
+    fn fill(dst: &mut [[u8; 4]], raster: &Raster, src: [u8; 4]) {
+        let alpha = i32::from(src[3]);
+        if alpha == 0 && (raster.test & 1 != 0 || raster.prim & 64 != 0) {
+            // A rejected fragment still refreshes the RGB mirror.
+        } else if raster.prim & 64 == 0 || (alpha == 128 && raster.uses_source_over()) {
+            dst.fill(src);
+        } else if matches!(raster.blend, 0x48 | SUBTRACT_SOURCE) {
+            let sign = if raster.blend == 0x48 { 1 } else { -1 };
+            let delta = src.map(|v| ((sign * i32::from(v) * alpha) >> 7) as i16);
+            for d in dst {
+                for k in 0..3 {
+                    d[k] = (i16::from(d[k]) + delta[k]).clamp(0, 255) as u8;
+                }
+                d[3] = src[3];
+            }
+        } else {
+            for d in dst {
+                blend_pixel(d, src);
+            }
         }
     }
 }
@@ -1127,12 +1133,64 @@ mod tests {
     }
 
     #[test]
+    fn transparent_fixed_uv_refreshes_rgb_without_writing_vram() {
+        let mut gs = Graphics::new();
+        gs.scissor = [0, 31, 0, 7];
+        gs.state.prim = 0x154;
+        gs.state.blend[0] = 0x44;
+        gs.state.filter[0] = 32;
+        gs.state.tex0 = (0x14 << 20) | (1 << 34) | 8 | (12 << 37);
+        gs.state.vram = vec![71; 4096].into();
+        let vertex = |x, y| Vertex {
+            x,
+            y,
+            uv: (x, y),
+            color: [128, 96, 255, 0],
+            stq: [0; 3],
+            fog: 0,
+            z: 3,
+        };
+        let (a, b, c) = (vertex(0, 0), vertex(512, 0), vertex(0, 128));
+        let tri = Triangle {
+            a,
+            b,
+            c,
+            area: edge(a, b, c.x, c.y),
+            last: c.color,
+            flat: true,
+        };
+        let mut r = Raster::new(&gs.state, Some((0, 32, 0)));
+        let layer = |r: &Raster| Layer::new(tri, r, [-2048, 2048, 0], (31, 7), 0);
+        assert!(matches!(layer(&r), Some(Layer::Solid)));
+        let mut reference = gs.clone();
+        gs.rasterize_clipped::<GENERAL>(tri, &r);
+        for x in [0, 16] {
+            reference.scissor = [x, x + 15, 0, 7];
+            reference.rasterize_clipped::<GENERAL>(tri, &r);
+        }
+        assert!(gs.dirty);
+        assert_eq!(&gs.pixels[..3], &[71; 3]);
+        assert_eq!(gs.pixels, reference.pixels);
+        assert_eq!(gs.state.vram, reference.state.vram);
+        assert!(gs.state.vram.iter().all(|&v| v == 71));
+
+        // Zero alpha can write black with D=zero. Projected UVs can
+        // discard Q=0 before refreshing RGB. Both need the pixel path.
+        r.blend = super::super::SCALED_DIFFERENCE;
+        assert!(layer(&r).is_none());
+        r.blend = 0x44;
+        r.prim &= !0x100;
+        assert!(layer(&r).is_none());
+    }
+
+    #[test]
     fn clipped_gradients_and_stretched_textures_match_pixel_path() {
         for (prim, blend) in [
             (0x4c, 0x42),
             (0x4c, 0x44),
             (0x4c, 0x48),
             (0x15c, 0x48),
+            (0x15c, 0x44),
             (0x154, 0x44),
         ] {
             for offset in [(0, 0), (-4, 4), (4, -4)] {
