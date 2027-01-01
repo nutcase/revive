@@ -10,6 +10,10 @@ const LIMIT: usize = 32;
 const HOT: u8 = 7;
 const SLOTS: usize = 65536;
 const CAPACITY: usize = 32 << 20;
+// The JIT page table and undo log index the four scratchpad pages
+// immediately after RAM. These are offsets, never guest or host pointers.
+const SCRATCH_BYTES: usize = 0x4000;
+const SCRATCH_BASE: u32 = 0x7000_0000;
 
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
@@ -135,7 +139,7 @@ struct Target {
 
 #[repr(C)]
 struct Context {
-    // Page base plus bit 0 for read-only. Bit 31 means untranslated or MMIO.
+    // Bit 0: read-only. Bit 25: scratchpad. Bit 31: untranslated or MMIO.
     pages: *const u32,
     marked: *const u8,
     targets: *const Target,
@@ -150,10 +154,13 @@ struct Context {
     vi: *mut u16,
     lane_bits: u128,
     clip_bits: u128,
+    scratch: *mut u8,
 }
 
 const _: () = {
     assert!(SLOTS == 65536 && RAM_BYTES == 1 << 25);
+    assert!(SCRATCH_BYTES == 1 << 14);
+    assert!(std::mem::offset_of!(Context, scratch) == 144);
     assert!(std::mem::size_of::<Target>() == 16);
     assert!(std::mem::offset_of!(Target, address) == 8);
     assert!(std::mem::offset_of!(Undo, original) == 16);
@@ -302,7 +309,9 @@ impl Cache {
             let offset = self.arena.append(&block.code)?;
             let page = at >> 12;
             if mem.code.marked.is_empty() {
-                mem.code.marked.resize(RAM_BYTES >> 12, 0);
+                // Store guards also index the four scratchpad entries.
+                // Only RAM can host translated code, so these stay clear.
+                mem.code.marked.resize((RAM_BYTES + SCRATCH_BYTES) >> 12, 0);
             }
             mem.code.marked[page] = 1;
             self.physical.entry(page).or_default().push(pc);
@@ -363,7 +372,11 @@ impl Machine {
             target = cache.install(&mut self.mem, pc, at as usize)?;
             cache.heat[i] = HOT;
         }
-        if target.len > budget || self.regs[0] != 0 || self.mem.ram.len() != RAM_BYTES {
+        if target.len > budget
+            || self.regs[0] != 0
+            || self.mem.ram.len() != RAM_BYTES
+            || self.mem.scratch.len() != SCRATCH_BYTES
+        {
             return None;
         }
         // Reuse the physical code-page store guard across every linked
@@ -418,6 +431,7 @@ impl Machine {
         let mut ctx = Context {
             pages: cache.pages.as_ptr(),
             marked: self.mem.code.marked.as_ptr(),
+            scratch: self.mem.scratch.as_mut_ptr(),
             targets: cache.targets.as_ptr(),
             acc: [self.hi, self.lo, self.hi1, self.lo1],
             sa: self.sa,
@@ -432,7 +446,7 @@ impl Machine {
             fpu_acc: self.fpu_acc,
         };
         // SAFETY: entry and all possible successors are installed only by
-        // install(). The leaf receives exclusive GPR, FPU, VF, VI and 32 MiB RAM access,
+        // install(). The leaf receives exclusive GPR, FPU, VF, VI, RAM and scratchpad access,
         // immutable page/target tables, and borrows no pointer past return.
         let invoke = |ctx: &mut Context, regs: *mut u128, ram: *mut u8| unsafe {
             let f: unsafe extern "C" fn(*mut u128, u32, *mut Context, usize, *mut u8, u32) -> u64 =
@@ -445,11 +459,11 @@ impl Machine {
             if ctx.miss != u32::MAX {
                 let page = ctx.miss;
                 if let Ok(p) = self.cop0.translate(page, false)
-                    && (p as usize) < RAM_BYTES
                     && p & 4095 == 0
+                    && let Some(base) = native_page(p)
                 {
                     cache.pages[(page >> 12) as usize] =
-                        p | u32::from(self.cop0.translate(page, true) != Ok(p));
+                        base | u32::from(self.cop0.translate(page, true) != Ok(p));
                     if count == 0 {
                         ctx.pages = cache.pages.as_ptr();
                         ctx.miss = u32::MAX;
@@ -476,6 +490,14 @@ impl Machine {
         }
         Some((count, next))
     }
+}
+
+fn native_page(physical: u32) -> Option<u32> {
+    if physical < RAM_BYTES as u32 {
+        return Some(physical);
+    }
+    let offset = physical.wrapping_sub(SCRATCH_BASE);
+    (offset < SCRATCH_BYTES as u32).then_some(RAM_BYTES as u32 | offset)
 }
 
 #[repr(C)]
@@ -533,21 +555,28 @@ impl Registers {
 }
 
 impl Machine {
+    fn replay_span(&mut self, address: u32) -> &mut [u8; 16] {
+        let offset = address as usize;
+        if offset < RAM_BYTES {
+            &mut self.mem.ram.as_chunks_mut::<16>().0[offset >> 4]
+        } else {
+            &mut self.mem.scratch.as_chunks_mut::<16>().0[(offset - RAM_BYTES) >> 4]
+        }
+    }
+
     /// Debug mode disables chaining and journals stores. Restore precisely
     /// the touched spans, then replay using the same clock-free interpreter
     /// as run_quiet. No MMIO or COP0 operations enter these blocks.
     #[cold]
     fn verify_native(&mut self, pc: u32, count: u32, next: u32, before: Box<Registers>) {
         let native = Registers::capture(self);
-        let undo = &self.jit.0.as_ref().unwrap().undo;
+        let undo = *self.jit.0.as_ref().unwrap().undo;
         let mut writes = Vec::new();
         for store in undo.iter().take_while(|s| s.address != u32::MAX) {
-            let i = store.address as usize >> 4;
-            writes.push((i, self.mem.ram.as_chunks::<16>().0[i]));
+            writes.push((store.address, *self.replay_span(store.address)));
         }
         for store in undo[..writes.len()].iter().rev() {
-            self.mem.ram.as_chunks_mut::<16>().0[store.address as usize >> 4] =
-                store.original.to_le_bytes();
+            *self.replay_span(store.address) = store.original.to_le_bytes();
         }
         before.restore(self);
         let saved = crate::cpu::Cursor::from_machine(self);
@@ -571,11 +600,11 @@ impl Machine {
             "JIT PC {pc:#x}"
         );
         assert_eq!(Registers::capture(self), native, "JIT registers {pc:#x}");
-        for (i, bytes) in writes {
+        for (address, bytes) in writes {
             assert_eq!(
-                self.mem.ram.as_chunks::<16>().0[i],
+                *self.replay_span(address),
                 bytes,
-                "JIT store {pc:#x} at {i:#x}"
+                "JIT store {pc:#x} at {address:#x}"
             );
         }
         saved.commit(self);
@@ -642,6 +671,62 @@ mod tests {
         // In each writable mapping: 5 before the translation miss,
         // then all 6. The clean page stops before its failing store.
         assert_eq!(m.jit.0.as_ref().unwrap().retired, 2 * (5 + 6) + 5);
+    }
+
+    #[test]
+    fn scratchpad_stores_replay_at_both_edges_without_aliasing_ram() {
+        let mut m = machine();
+        m.jit.0.as_mut().unwrap().verify = true;
+        // Journal overlapping stores to the same 16-byte span. A load
+        // before the first store must see the old contents during replay.
+        let code = [
+            0x7844_0000u32, // lq r4,0(r2)
+            0x7c43_0000,    // sq r3,0(r2)
+            0xa045_000f,    // sb r5,15(r2)
+            0x7846_0000,    // lq r6,0(r2)
+        ];
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m.jit.0.as_mut().unwrap().heat[0] = HOT;
+        m.regs[3] = u128::MAX;
+        m.regs[5] = 0x42;
+        for offset in [0, 0xff0, 0x1000, 0x2000, 0x3ff0] {
+            m.regs[2] = SCRATCH_BASE as u128 + offset as u128;
+            m.mem.scratch[offset] = 0x81;
+            assert_eq!(m.run_native(0, 0, 4), Some((4, 16)));
+            assert_eq!(m.regs[4], 0x81);
+            assert_eq!(m.regs[6], (u128::MAX >> 8) | (0x42 << 120));
+            assert_eq!(m.mem.scratch[offset + 15], 0x42);
+        }
+        assert_eq!(m.mem.ram[..16], *code.map(u32::to_le_bytes).as_flattened());
+        m.regs[2] = 0x7000_4000;
+        assert_eq!(m.run_native(0, 0, 4), None);
+    }
+
+    #[test]
+    fn scratchpad_alias_obeys_tlb_write_permission_and_remapping() {
+        let mut m = machine();
+        let code = [0xac43_0000u32, 0x8c44_0000, 0x2463_0001, 0x2463_0001];
+        m.mem
+            .write(0, code.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m.regs[2] = 0x4000_0000;
+        m.regs[3] = 7;
+        m.cop0.write(10, 0x4000_0007);
+        m.jit.0.as_mut().unwrap().heat[0] = HOT;
+        for (page, expected) in [
+            (0x8000_0006, Some((4, 16))),
+            (0x8000_0002, None),
+            (0x86, Some((4, 16))),
+        ] {
+            m.cop0.write(2, page);
+            m.cop0.tlb_op(2).unwrap();
+            assert_eq!(m.run_native(0, 0, 4), expected);
+            assert_eq!(m.mem.scratch[0], 7);
+        }
+        assert_eq!(m.mem.ram[0x2000], 9);
+        assert_eq!(m.regs[4], 9);
     }
 
     #[test]
@@ -1024,13 +1109,33 @@ mod tests {
         let retired = m.jit.0.as_ref().unwrap().retired;
         m.run_quiet(6).unwrap();
         assert_eq!(m.regs[8], 166);
-        assert_eq!(m.jit.0.as_ref().unwrap().retired, retired + 4);
+        assert_eq!(m.jit.0.as_ref().unwrap().retired, retired + 6);
         m.pc = 0;
         m.next_pc = 4;
         m.write_ram(20, 9);
         m.run_quiet(8).unwrap();
         assert_eq!(m.regs[8], 182);
         assert_eq!(m.jit.0.as_ref().unwrap().calls, calls + 1);
+    }
+
+    #[test]
+    fn short_native_prefixes_never_split_a_branch_from_its_delay_slot() {
+        let mut m = machine();
+        for n in 2..=8 {
+            let pc = n * 64;
+            let mut ops = [0x2463_0001u32; 10];
+            ops[n as usize] = 0x0c00_0080; // jal 0x200
+            ops[n as usize + 1] = 0x27e4_0001; // addiu r4,ra,1
+            m.mem
+                .write(pc, ops.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            m.jit.0.as_mut().unwrap().heat[slot(pc)] = HOT;
+            m.regs[3] = 0;
+            m.regs[4] = 0;
+            m.regs[31] = 0;
+            assert_eq!(m.run_native(pc, pc, n + 1), Some((n, pc + 4 * n)));
+            assert_eq!((m.regs[3], m.regs[4], m.regs[31]), (n as u128, 0, 0));
+        }
     }
 
     #[test]

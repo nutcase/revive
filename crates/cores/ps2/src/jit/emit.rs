@@ -143,8 +143,8 @@ impl Emitter {
         }
     }
     fn address(&mut self, width: u32, store: bool, partial: bool) {
-        // Lookup by the full virtual page number. Only validated RAM page
-        // bases ever enter the table. A miss exits before dereferencing it.
+        // Lookup by the full virtual page number. Only validated RAM and
+        // scratchpad pages enter the table. A miss exits before dereference.
         self.code.extend([0xf9400211, 0x530c7d2a, 0xb86a5a2b]);
         let hit = self.jump_if(0x36f8000b); // tbz w11,#31,hit
         self.code.extend([0x12144d29, 0xb9003e09]);
@@ -179,12 +179,20 @@ impl Emitter {
             }
             self.code.push(0x33002d2b);
         }
+        // Preserve w11 as the tagged offset for the verification journal.
         self.code.push(0x8b2b4191); // add x17,x12,w11,uxtw
+        let ram = self.jump_if(0x36c8000b); // tbz w11,#25,ram
+        self.code.extend([
+            0xf9404a11, // ldr x17,[x16,#144] (scratchpad)
+            0x1200356a, // and w10,w11,#0x3fff
+            0x8b2a4231, // add x17,x17,w10,uxtw
+        ]);
+        self.patch(ram);
         if store && self.verify {
             // Save the aligned 16-byte span before each store for replay.
             self.code.extend([
-                0x121c6d6a,
-                0x8b2a418a,
+                0x12000d6a, // and w10,w11,#15
+                0xcb0a022a, // sub x10,x17,x10
                 0x3dc00141,
                 0xf940220a,
                 0x3d800541 | self.stores << 11,
@@ -765,7 +773,7 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
     e.code.extend([0x710001ff, 0x54000062]);
     e.code.extend(RET);
     let mut branched = false;
-    let mut splits = [None; 2];
+    let mut splits = [None; 4];
     while (e.n as usize) < words.len() {
         e.room(3);
         let op = u32::from_le_bytes(words[e.n as usize]);
@@ -776,8 +784,8 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
             || k == 1 && (op >> 16 & 31) & !0x13 == 0;
         // Leave room for the delay slot, even on a short IOP or DMA
         // budget. Keep cached registers live when continuing past a cut.
-        if matches!(e.n, 4 | 8) || (branch && matches!(e.n, 3 | 7)) {
-            let index = (e.n > 4) as usize;
+        if matches!(e.n, 2 | 4 | 6 | 8) || (branch && matches!(e.n, 3 | 5 | 7)) {
+            let index = ((e.n - 1) / 2) as usize;
             splits[index] = Some((e.n, e.code.len()));
             e.code.push(0x710001ff); // cmp w15,#next_cut (patched below)
             let resume = e.jump_if(0x54000002); // b.hs
