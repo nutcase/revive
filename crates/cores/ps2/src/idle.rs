@@ -50,8 +50,12 @@ impl Machine {
     #[inline(never)]
     pub(super) fn run_batch<const DMA: bool>(&mut self, limit: u32) -> Result<(u32, bool), String> {
         let mut cursor = crate::cpu::Cursor::from_machine(self);
-        // Publish the current PC even when a fetch or device access fails.
-        let result = self.execute_batch::<DMA>(limit, &mut cursor);
+        let mut clocks = crate::iop::DeviceClocks::default();
+        let result = self.execute_batch::<DMA>(limit, &mut cursor, &mut clocks);
+        // Publish device time and the current PC even on a failed instruction.
+        if let Some(iop) = &mut self.iop {
+            iop.sync_devices(&mut clocks);
+        }
         cursor.commit(self);
         result
     }
@@ -61,6 +65,7 @@ impl Machine {
         &mut self,
         limit: u32,
         cursor: &mut crate::cpu::Cursor,
+        clocks: &mut crate::iop::DeviceClocks,
     ) -> Result<(u32, bool), String> {
         // IOP writes can change instruction bytes but not EE translations.
         let mut code = crate::cpu::InstructionCache::new();
@@ -70,16 +75,20 @@ impl Machine {
             let begin = elapsed;
             let phase = u32::from(self.phase);
             let mut until = limit;
-            if let Some(iop) = &self.iop {
-                let idle = iop.idle_ticks(&self.mem, (limit - begin + phase) / 8);
+            if let Some(iop) = &mut self.iop {
+                let idle = iop.idle_ticks(&self.mem, (limit - begin + phase) / 8, clocks);
                 until = until.min(begin + idle * 8 + 7 - phase);
             }
             // At phase 7 with no idle ticks available, execute the IOP now.
             // If it armed SIF, return after the paired EE instruction.
             let mut active = false;
             let regular = begin == until;
-            if regular {
-                self.tick_iop()?;
+            if regular && let Some(iop) = &mut self.iop {
+                debug_assert_eq!(phase, 7);
+                self.phase = 0;
+                let pc = iop.pc;
+                iop.step_batched(&mut self.mem, &mut self.io, clocks)
+                    .map_err(|e| format!("IOP at {pc:#010x}: {e}"))?;
                 active = self.io.links.iter().any(crate::sif::Link::active);
                 until = if active {
                     begin + 1

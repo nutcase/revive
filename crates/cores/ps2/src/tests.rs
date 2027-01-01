@@ -1271,6 +1271,59 @@ fn idle_pair() -> Machine {
 }
 
 #[test]
+fn active_ee_preserves_iop_device_deadlines_and_mmio_order() {
+    let setup = || {
+        let mut m = idle_pair();
+        m.mem.ram[..4].fill(0);
+        let words = [
+            0x3c08_1f80u32, // lui t0,0x1f80
+            0x2409_0006,    // addiu t1,zero,6
+            0xad09_14a8,    // sw t1,Timer5 target(t0)
+            0x2409_0058,    // enable target IRQ with repeat and reset
+            0xad09_14a4,    // sw t1,Timer5 mode(t0)
+            0xad00_14a0,    // sw zero,Timer5 count(t0)
+            0x254a_0001,    // addiu t2,t2,1
+            0x8d0b_14a0,    // lw t3,Timer5 count(t0)
+            0x256c_0001,    // addiu t4,t3,1 (load delay)
+            0xac0b_0100,    // sw t3,256(zero)
+            0x0800_0006,    // j 24
+            0xac0c_0104,    // sw t4,260(zero)
+        ];
+        m.mem.iop_ram[..words.len() * 4]
+            .copy_from_slice(words.map(u32::to_le_bytes).as_flattened());
+        m.iop.as_mut().unwrap().timer4 = [0, 0x2058, 51, 0];
+        m
+    };
+    let (mut fast, mut reference) = (setup(), setup());
+    for ticks in [17, 54, 22, 6145, 13_011] {
+        assert_eq!(fast.run_quiet(ticks).unwrap(), (ticks, false));
+        for _ in 0..ticks {
+            assert!(!reference.step().unwrap());
+        }
+        assert_eq!(fast.phase, reference.phase);
+        assert_eq!(
+            fast.iop.as_ref().unwrap().timer4,
+            reference.iop.as_ref().unwrap().timer4
+        );
+        assert_eq!(fast.mem.iop_ram[256..264], reference.mem.iop_ram[256..264]);
+    }
+    assert_ne!(fast.mem.iop_ram[256..264], [0; 8]);
+    assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
+}
+
+#[test]
+fn failing_iop_instruction_retires_deferred_device_ticks() {
+    let mut m = idle_pair();
+    m.mem.ram[..4].fill(0);
+    m.mem.iop_ram[..12].fill(0);
+    m.mem.iop_ram[12..16].copy_from_slice(&0x8c08_0001u32.to_le_bytes()); // unaligned LW
+    let error = m.run_quiet(80).unwrap_err();
+    assert!(error.contains("unaligned"), "{error}");
+    // Reset jump and delay slot, three NOPs, then the faulting load.
+    assert_eq!(m.iop.as_ref().unwrap().timer4[0], 6);
+}
+
+#[test]
 fn card_reply_replaces_cached_ee_code_and_idle_branches_before_fetch() {
     for idle in [false, true] {
         let setup = || {
@@ -1324,7 +1377,13 @@ fn active_ee_batches_preserve_partial_iop_loops_and_device_ticks() {
         for _ in 0..23 {
             assert!(!m.step().unwrap());
         }
-        assert_eq!(m.iop.as_ref().unwrap().idle_ticks(&m.mem, 40), 40);
+        assert_eq!(
+            m.iop
+                .as_mut()
+                .unwrap()
+                .idle_ticks(&m.mem, 40, &mut Default::default()),
+            40
+        );
         m
     };
     let (mut fast, mut reference) = (setup(), setup());

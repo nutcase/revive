@@ -32,6 +32,14 @@ pub(super) struct Iop {
     #[serde(skip)]
     pub timer4: [u32; 4],
 }
+
+// Local to one EE batch. The event tick itself always runs through step().
+#[derive(Default)]
+pub(super) struct DeviceClocks {
+    elapsed: u32,
+    limit: u32,
+}
+
 impl Iop {
     fn timer4_divisor(mode: u32) -> u32 {
         [1, 8, 16, 256][((mode >> 13) & 3) as usize]
@@ -302,8 +310,9 @@ impl Iop {
 
     // Only called with SIF idle. No device can observe the IOP registers
     // before the first event, and the scheduler fences EE writes to IOP RAM.
-    pub fn idle_ticks(&self, mem: &Memory, limit: u32) -> u32 {
+    pub fn idle_ticks(&mut self, mem: &Memory, limit: u32, clocks: &mut DeviceClocks) -> u32 {
         if limit >= 3 && self.idle_loop(mem) {
+            self.sync_devices(clocks);
             self.quiet_ticks(limit)
         } else {
             0
@@ -328,6 +337,58 @@ impl Iop {
         }
     }
 
+    // Fetch the live word each time, even within a batch: EE stores
+    // and DMA may replace it between consecutive IOP instructions.
+    #[inline]
+    fn ram_instruction(&self, mem: &Memory) -> Option<u32> {
+        let p = kernel_alias(self.pc);
+        if p >= 0x20_0000 || p & 3 != 0 || self.at_rpc_callback() {
+            return None;
+        }
+        let op = u32::from_le_bytes(mem.iop_ram.as_chunks::<4>().0[p as usize / 4]);
+        match op >> 26 {
+            0..=15 => Some(op),
+            0x20..=0x2e => {
+                // Use the pre-load-delay base register, as in instruction().
+                let base = self.regs[(op >> 21 & 31) as usize];
+                (kernel_alias(base.wrapping_add(op as i16 as u32)) < 0x20_0000).then_some(op)
+            }
+            _ => None,
+        }
+    }
+
+    // A quiet window belongs to one EE batch with both SIF links idle.
+    // Only device clocks are deferred. RAM, PCs and load delays stay live.
+    #[inline]
+    pub fn step_batched(
+        &mut self,
+        mem: &mut Memory,
+        io: &mut Io,
+        clocks: &mut DeviceClocks,
+    ) -> Result<(), String> {
+        if clocks.elapsed == clocks.limit {
+            self.sync_devices(clocks);
+            clocks.limit = self.quiet_ticks(u32::MAX);
+        }
+        if clocks.limit != 0
+            && let Some(op) = self.ram_instruction(mem)
+        {
+            clocks.elapsed += 1;
+            let delay = std::mem::take(&mut self.delay);
+            return self.instruction(mem, io, self.pc, delay, op);
+        }
+        self.sync_devices(clocks);
+        self.step(mem, io)
+    }
+
+    #[inline]
+    pub fn sync_devices(&mut self, clocks: &mut DeviceClocks) {
+        if clocks.elapsed != 0 {
+            self.advance_devices(clocks.elapsed);
+        }
+        *clocks = DeviceClocks::default();
+    }
+
     // While the EE waits, execute RAM instructions up to the next device
     // event. Leave MMIO, COP0 and event cycles to step() with clocks current.
     pub fn run_quiet(&mut self, mem: &mut Memory, io: &mut Io, limit: u32) -> Result<u32, String> {
@@ -342,22 +403,9 @@ impl Iop {
         let mut ticks = 0;
         while ticks < bound {
             let pc = self.pc;
-            let p = kernel_alias(pc);
-            if p >= 0x20_0000 || p & 3 != 0 || self.at_rpc_callback() {
+            let Some(op) = self.ram_instruction(mem) else {
                 break;
-            }
-            let op = u32::from_le_bytes(mem.iop_ram.as_chunks::<4>().0[p as usize / 4]);
-            match op >> 26 {
-                0..=15 => {}
-                0x20..=0x2e => {
-                    // Use the pre-load-delay base register, as in instruction().
-                    let base = self.regs[(op >> 21 & 31) as usize];
-                    if kernel_alias(base.wrapping_add(op as i16 as u32)) >= 0x20_0000 {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+            };
             ticks += 1;
             let delay = std::mem::take(&mut self.delay);
             if let Err(e) = self.instruction(mem, io, pc, delay, op) {
