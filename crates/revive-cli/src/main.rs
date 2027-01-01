@@ -377,6 +377,12 @@ fn run_sdl_loop(
         }
         if let CoreInstance::PlayStation2(ps2) = core {
             if ps2.take_audio_reset() {
+                // A loaded state may hit the same fault before the next field.
+                // Treat it as a new stop even if the error text is identical.
+                if !ps2_status.is_empty() {
+                    window.set_title(&window_title)?;
+                    ps2_status.clear();
+                }
                 native_ps2_frame.pixels.clear();
                 // Flush pre-load PCM like a pause, before the first slice can yield.
                 audio.update(&sdl, core, true);
@@ -408,29 +414,8 @@ fn run_sdl_loop(
                         continue;
                     }
                     Ok(true) => {}
-                    Err(error) if ps2.fault().is_some() => {
-                        eprintln!("PS2 stopped: {error}");
-                        paused = true;
-                        hud_toast.show("PS2 stopped. Load a state to resume.");
-                    }
+                    Err(_) if ps2.fault().is_some() => paused = true,
                     Err(error) => return Err(error.into()),
-                }
-                let status = if let Some(error) = ps2.fault() {
-                    format!(" - Stopped (load a state) - {error}")
-                } else if ps2.halted() {
-                    " - BREAK".to_owned()
-                } else if ps2.waiting_for_video() {
-                    format!(
-                        " - Booting ({}s, {} sectors read)",
-                        started.elapsed().as_secs(),
-                        ps2.sectors_read()
-                    )
-                } else {
-                    String::new()
-                };
-                if status != ps2_status {
-                    window.set_title(&format!("{window_title}{status}"))?;
-                    ps2_status = status;
                 }
                 // Even a repeated field can have fresh EE memory and audio.
                 cheat_panel.invalidate_memory();
@@ -447,6 +432,42 @@ fn run_sdl_loop(
             } else {
                 core.step_frame()?;
                 core_changed = true;
+            }
+        }
+        // A deferred GS error can also surface during a save/load shortcut,
+        // before the execution loop runs. Report that stop just once.
+        if let CoreInstance::PlayStation2(ps2) = core {
+            let status = if let Some(error) = ps2.fault() {
+                let recovery = if matches!(ps2.recovery_result(), Some(Ok(_))) {
+                    format!("Recovery saved ({} to load)", state::RECOVERY_KEY)
+                } else {
+                    "Recovery save failed".to_owned()
+                };
+                let status = format!(" - Stopped - {recovery} - {error}");
+                if status != ps2_status {
+                    eprintln!("PS2 stopped: {error}");
+                    match ps2.recovery_result() {
+                        Some(Ok(path)) => eprintln!("PS2 recovery saved: {}", path.display()),
+                        Some(Err(err)) => eprintln!("PS2 recovery save failed: {err}"),
+                        None => {}
+                    }
+                    hud_toast.show(format!("PS2 stopped. {recovery}"));
+                }
+                status
+            } else if ps2.halted() {
+                " - BREAK".to_owned()
+            } else if ps2.waiting_for_video() {
+                format!(
+                    " - Booting ({}s, {} sectors read)",
+                    started.elapsed().as_secs(),
+                    ps2.sectors_read()
+                )
+            } else {
+                String::new()
+            };
+            if status != ps2_status {
+                window.set_title(&format!("{window_title}{status}"))?;
+                ps2_status = status;
             }
         }
         core_changed |= apply_cheats(core, &cheats);

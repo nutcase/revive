@@ -1387,10 +1387,12 @@ impl Graphics {
 
     // Approximate NTSC fields using one EE clock per interpreted step.
     pub fn tick(&mut self) -> Result<bool, String> {
-        self.field_ticks += 1;
-        if self.field_ticks < FIELD_TICKS {
+        if self.field_ticks < FIELD_TICKS - 1 {
+            self.field_ticks += 1;
             return Ok(false);
         }
+        // A deferred error can interrupt finish_field before VBlank. Leave
+        // this tick pending so a recovery snapshot can retry the boundary.
         self.finish_field()?;
         Ok(true)
     }

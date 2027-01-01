@@ -14,6 +14,11 @@ use std::{
 
 const MEDIA_BIOS: &str = "OpenPS2BIOS-0.8-revive-v2.bin";
 
+struct Fault {
+    error: String,
+    recovery: Result<PathBuf>,
+}
+
 pub struct Ps2Adapter {
     machine: Machine,
     slots: Slots,
@@ -27,7 +32,7 @@ pub struct Ps2Adapter {
     taps: u16,
     field_start: bool,
     halted: bool,
-    fault: Option<String>,
+    fault: Option<Fault>,
 }
 
 fn resolve_bios(iso: &Path, shared: &Path, explicit: Option<PathBuf>) -> PathBuf {
@@ -135,9 +140,9 @@ impl Ps2Adapter {
         })
     }
     pub fn set_render_scale(&mut self, scale: ps2_core::RenderScale) -> Result<()> {
-        self.machine.set_render_scale(scale).inspect_err(|e| {
-            self.fault = Some(e.clone());
-        })
+        self.machine
+            .set_render_scale(scale)
+            .inspect_err(|e| self.stop(e))
     }
     pub fn enhanced_frame_id(&self) -> Option<u64> {
         self.machine.enhanced_frame_id()
@@ -152,7 +157,28 @@ impl Ps2Adapter {
     /// A guest execution error can leave a partially executed instruction.
     /// Only a successful snapshot load can restart this machine.
     pub fn fault(&self) -> Option<&str> {
-        self.fault.as_deref()
+        self.fault.as_ref().map(|f| f.error.as_str())
+    }
+
+    /// The outcome for this specific stop, even if an older file still exists.
+    pub fn recovery_result(&self) -> Option<&Result<PathBuf>> {
+        self.fault.as_ref().map(|f| &f.recovery)
+    }
+
+    #[cold]
+    fn stop(&mut self, error: &str) {
+        if self.fault.is_some() {
+            return;
+        }
+        // Do not flush the card or write a manual slot from a faulted machine.
+        let recovery = self.machine.save_recovery_state().and_then(|raw| {
+            let data = self.snapshot_data(raw);
+            self.slots.save_recovery(&data)
+        });
+        self.fault = Some(Fault {
+            error: error.to_owned(),
+            recovery,
+        });
     }
 
     fn sample_pad(&mut self) -> (u16, (i16, i16)) {
@@ -162,8 +188,8 @@ impl Ps2Adapter {
     /// Sample at field boundaries. Keep taps shorter than one emulated field
     /// until the guest gets a chance to poll them, even on a slow host.
     pub fn step_slice(&mut self) -> Result<bool> {
-        if let Some(error) = &self.fault {
-            return Err(error.clone());
+        if let Some(error) = self.fault() {
+            return Err(error.to_owned());
         }
         if self.halted {
             return Ok(true);
@@ -175,9 +201,12 @@ impl Ps2Adapter {
             self.machine
                 .set_pad_right_stick(self.right_stick.0, self.right_stick.1);
         }
-        let result = self.machine.run_slice(350_000).inspect_err(|error| {
-            self.fault = Some(error.clone());
-        })?;
+        // The pad has already been sampled even if this first slice fails.
+        self.field_start = false;
+        let result = self
+            .machine
+            .run_slice(350_000)
+            .inspect_err(|e| self.stop(e))?;
         self.halted = result == SliceResult::Break;
         self.field_start = result != SliceResult::Yield;
         if self.field_start {
@@ -196,7 +225,9 @@ impl Ps2Adapter {
                 return Ok(());
             }
         }
-        Err("PS2 did not reach a field boundary".into())
+        let error = "PS2 did not reach a field boundary";
+        self.stop(error);
+        Err(error.into())
     }
 
     pub(super) fn set_audio_output_enabled(&mut self, enabled: bool) {
@@ -222,9 +253,14 @@ impl Ps2Adapter {
     }
 
     fn sync_graphics(&mut self) -> Result<()> {
-        self.machine
-            .sync_graphics()
-            .inspect_err(|e| self.fault = Some(e.clone()))
+        self.machine.sync_graphics().inspect_err(|e| self.stop(e))
+    }
+
+    fn snapshot_data(&self, raw: Vec<u8>) -> Vec<u8> {
+        let mut data = Vec::with_capacity(raw.len() + 2);
+        data.extend([self.halted as u8, self.field_start as u8]);
+        data.extend(raw);
+        data
     }
 
     pub fn save_state_to_slot(&mut self, slot: u8) -> Result<()> {
@@ -233,15 +269,22 @@ impl Ps2Adapter {
         }
         self.sync_graphics()?;
         self.flush_persistent_save()?;
-        let mut data = vec![self.halted as u8, self.field_start as u8];
-        data.extend(self.machine.save_state()?);
-        self.slots.save(slot, &data, None)
+        let raw = self.machine.save_state()?;
+        self.slots.save(slot, &self.snapshot_data(raw), None)
     }
 
     pub fn load_state_from_slot(&mut self, slot: u8) -> Result<()> {
+        self.load_snapshot(Some(slot))
+    }
+
+    pub fn load_recovery_state(&mut self) -> Result<()> {
+        self.load_snapshot(None)
+    }
+
+    fn load_snapshot(&mut self, slot: Option<u8>) -> Result<()> {
         // A bad slot is recoverable. A pending GS error must stop execution.
         self.sync_graphics()?;
-        self.slots.load(slot, |data| {
+        let apply = |data: &[u8]| {
             let [halted @ 0..=1, start @ 0..=1, raw @ ..] = data else {
                 return Err("Invalid PS2 state header".into());
             };
@@ -252,7 +295,11 @@ impl Ps2Adapter {
             self.taps = 0;
             self.audio_reset = true;
             Ok(())
-        })
+        };
+        match slot {
+            Some(n) => self.slots.load(n, apply),
+            None => self.slots.load_recovery(apply),
+        }
     }
 
     pub fn frame(&self) -> FrameView<'_> {
@@ -413,6 +460,8 @@ mod tests {
         assert_eq!(adapter.bios_path(), bios);
         adapter.step_frame().unwrap();
         assert!(adapter.halted());
+        assert!(adapter.recovery_result().is_none());
+        assert!(!adapter.slots.dir.join("recovery.ps2st").exists());
         adapter.step_frame().unwrap();
         let frame = adapter.frame();
         assert_eq!(frame.format, PixelFormat::Rgb24);
@@ -464,6 +513,88 @@ mod tests {
         adapter.load_state_from_slot(1).unwrap();
         assert_eq!(adapter.fault(), None);
         assert_eq!(adapter.machine.pc(), ps2_core::RESET_VECTOR);
+    }
+
+    #[test]
+    fn fault_snapshot_survives_reopening_and_keeps_manual_slots_and_card_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("fault.iso");
+        let bios = tmp.path().join(MEDIA_BIOS);
+        let mut rom = vec![0; ROM_BYTES];
+        rom[..4].copy_from_slice(&0x4c00_0000u32.to_le_bytes());
+        rom[4..8].copy_from_slice(&13u32.to_le_bytes()); // BREAK
+        fs::write(&bios, &rom).unwrap();
+        fs::write(&iso, test_disc()).unwrap();
+        let dir = tmp.path().join("slots");
+        let open = || {
+            let mut adapter = Ps2Adapter::load_with_bios(&iso, bios.clone()).unwrap();
+            adapter.slots.dir = dir.clone();
+            adapter
+        };
+        let mut adapter = open();
+        assert!(adapter.load_recovery_state().is_err());
+        assert!(adapter.fault().is_none());
+        adapter.save_state_to_slot(3).unwrap();
+        let manual = fs::read(dir.join("slot3.ps2st")).unwrap();
+        fs::write(dir.join("memory-card.ps2mc"), b"unchanged").unwrap();
+        let recovery = dir.join("recovery.ps2st");
+        assert!(adapter.write_memory_byte("ram", 42, 123));
+        let error = adapter.step_slice().unwrap_err();
+        assert!(error.contains("unsupported instruction"));
+        assert_eq!(adapter.recovery_result(), Some(&Ok(recovery.clone())));
+        let saved = fs::read(&recovery).unwrap();
+        assert!(adapter.write_memory_byte("ram", 42, 0));
+        assert_eq!(adapter.step_slice().unwrap_err(), error);
+        assert_eq!(fs::read(&recovery).unwrap(), saved);
+        assert_eq!(fs::read(dir.join("slot3.ps2st")).unwrap(), manual);
+        assert_eq!(
+            fs::read(dir.join("memory-card.ps2mc")).unwrap(),
+            b"unchanged"
+        );
+
+        fs::write(&recovery, &saved[..saved.len() - 1]).unwrap();
+        assert!(adapter.load_recovery_state().is_err());
+        assert_eq!(adapter.fault(), Some(error.as_str()));
+        fs::write(&recovery, saved).unwrap();
+        for mut instance in [adapter, open()] {
+            instance.load_recovery_state().unwrap();
+            assert!(instance.fault().is_none());
+            assert!(instance.recovery_result().is_none());
+            assert!(instance.take_audio_reset());
+            assert!(!instance.at_field_start());
+            assert_eq!(instance.machine.ram()[42], 123);
+            instance.step_frame().unwrap();
+            assert!(instance.halted());
+        }
+        rom[1234] = 1;
+        fs::write(&bios, rom).unwrap();
+        assert!(open().load_recovery_state().unwrap_err().contains("BIOS"));
+        let mut disc = test_disc();
+        disc[0] = 1;
+        fs::write(&iso, disc).unwrap();
+        assert!(open()
+            .load_recovery_state()
+            .unwrap_err()
+            .contains("Wrong ROM"));
+    }
+
+    #[test]
+    fn recovery_write_failure_does_not_mask_the_guest_fault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso = tmp.path().join("fault.iso");
+        let bios = tmp.path().join(MEDIA_BIOS);
+        let mut rom = vec![0; ROM_BYTES];
+        rom[..4].copy_from_slice(&0x4c00_0000u32.to_le_bytes());
+        fs::write(&bios, rom).unwrap();
+        fs::write(&iso, test_disc()).unwrap();
+        let mut adapter = Ps2Adapter::load_with_bios(&iso, bios).unwrap();
+        adapter.slots.dir = tmp.path().join("not-a-directory");
+        fs::write(&adapter.slots.dir, b"keep").unwrap();
+        let error = adapter.step_slice().unwrap_err();
+        assert!(error.contains("unsupported instruction"));
+        assert_eq!(adapter.fault(), Some(error.as_str()));
+        assert!(matches!(adapter.recovery_result(), Some(Err(_))));
+        assert_eq!(fs::read(&adapter.slots.dir).unwrap(), b"keep");
     }
 
     #[test]

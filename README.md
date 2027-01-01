@@ -243,6 +243,7 @@ Common controls:
 - macOS: `Cmd + Shift + 1..9` saves state slots 1..9
 - Windows/Linux: `Ctrl + 1..9` loads state slots 1..9
 - Windows/Linux: `Ctrl + Shift + 1..9` saves state slots 1..9
+- PS2 recovery: `Cmd + 0` on macOS or `Ctrl + 0` on Windows/Linux loads the last automatic error snapshot.
 
 ### Gamepad and numeric keypad
 
@@ -740,9 +741,19 @@ restore the default. Both enhanced scales ignore this option.
 
 Set `REVIVE_PERF=1` to log timings every 300 frames.
 
-On guest execution errors, Revive stops emulation and shows
-the error in the title bar. Load an earlier slot to resume or press Escape
-to quit. Saving a slot while stopped by an error is disabled.
+When PS2 emulation stops on a guest error, Revive automatically tries to
+save the stopped machine to `states/ps2/<ISO stem>/<sha256>/recovery.ps2st`.
+The title bar shows the error and whether the save succeeded. Revive checks
+that it can decode the snapshot before replacing the previous recovery file.
+This operation leaves slots 1–9 and the memory card alone. Manual saves
+remain disabled while stopped.
+
+Press **Cmd+0** on macOS or **Ctrl+0** on Windows/Linux to try recovery,
+either immediately or after reopening the same ISO with the same BIOS.
+Revive waits for your shortcut before loading. An instruction or transfer
+may have stopped partway through, so the game may stop again or display
+incorrectly. Try recovery with a fixed build or load an earlier manual slot
+if that happens. A forced quit or process crash can prevent recovery.
 
 | PS2 action | Keyboard | SDL gamepad |
 | --- | --- | --- |

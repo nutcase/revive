@@ -659,6 +659,7 @@ fn snapshot_rejects_wrong_bios_and_bad_dimensions_without_mutation() {
     assert!(other.load_state(&good).is_err());
     let pc = m.pc();
     m.gs.width = 0;
+    assert!(m.save_recovery_state().is_err());
     let bad = m.save_state().unwrap();
     m.gs.width = WIDTH;
     m.gs.pixels[0] = 123;
@@ -2319,6 +2320,22 @@ fn native_scanout_fences_snapshots_resize_and_scale_changes() {
     m.set_render_scale(RenderScale::Horizontal2x).unwrap();
     assert_eq!(&m.rgb()[..3], &[0, 0, 255]);
     assert_eq!(m.dimensions(), (4, 2));
+}
+
+#[test]
+fn recovery_after_gs_fault_at_vblank_can_finish_the_field() {
+    let mut m = rom(&[]);
+    m.set_render_scale(RenderScale::Native).unwrap();
+    m.gs.field_ticks = gs::FIELD_TICKS - 1;
+    m.gs.begin_slice();
+    m.gs.push((14u128 << 64) | (1 << 60) | 1).unwrap();
+    m.gs.push(0x70 << 64).unwrap();
+    assert!(m.run_slice(1).unwrap_err().contains("unsupported GS write"));
+    let saved = m.save_recovery_state().unwrap();
+    let mut reopened = rom(&[]);
+    reopened.load_state(&saved).unwrap();
+    assert_eq!(reopened.run_slice(1).unwrap(), SliceResult::Field);
+    assert_eq!(reopened.run_slice(1).unwrap(), SliceResult::Yield);
 }
 
 #[test]

@@ -3,6 +3,11 @@ use sdl3::keyboard::{Keycode, Mod, Scancode};
 
 use crate::hud::HudToast;
 
+#[cfg(target_os = "macos")]
+pub(crate) const RECOVERY_KEY: &str = "Cmd+0";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const RECOVERY_KEY: &str = "Ctrl+0";
+
 pub(crate) fn handle_state_key(
     core: &mut CoreInstance,
     key: Keycode,
@@ -10,9 +15,29 @@ pub(crate) fn handle_state_key(
     keymod: Mod,
     hud_toast: &mut HudToast,
 ) -> bool {
-    let Some((slot, save)) = state_key_binding(key, scancode, keymod) else {
+    let Some((slot, save)) = state_key_binding(core.system(), key, scancode, keymod) else {
         return false;
     };
+    if slot == 0 {
+        let CoreInstance::PlayStation2(ps2) = core else {
+            return false;
+        };
+        match ps2.load_recovery_state() {
+            Ok(()) => {
+                println!("Loaded PS2 recovery state");
+                hud_toast.show("Loaded recovery state");
+            }
+            Err(err) => {
+                eprintln!("Failed to load PS2 recovery state: {err}");
+                hud_toast.show(if err.starts_with("no saved state file found") {
+                    "No recovery state"
+                } else {
+                    "Recovery load failed"
+                });
+            }
+        }
+        return true;
+    }
     if !core.system().supports_save_state() {
         let system = core.system().label();
         eprintln!("save states are not available for {system}");
@@ -49,12 +74,18 @@ pub(crate) fn handle_state_key(
     true
 }
 
-fn state_key_binding(key: Keycode, scancode: Option<Scancode>, keymod: Mod) -> Option<(u8, bool)> {
+fn state_key_binding(
+    system: SystemKind,
+    key: Keycode,
+    scancode: Option<Scancode>,
+    keymod: Mod,
+) -> Option<(u8, bool)> {
     if !state_command_modifier(keymod) {
         return None;
     }
 
     let slot = match scancode {
+        Some(Scancode::_0 | Scancode::Kp0) => 0,
         Some(Scancode::_1 | Scancode::Kp1) => 1,
         Some(Scancode::_2 | Scancode::Kp2) => 2,
         Some(Scancode::_3 | Scancode::Kp3) => 3,
@@ -65,6 +96,7 @@ fn state_key_binding(key: Keycode, scancode: Option<Scancode>, keymod: Mod) -> O
         Some(Scancode::_8 | Scancode::Kp8) => 8,
         Some(Scancode::_9 | Scancode::Kp9) => 9,
         _ => match key {
+            Keycode::_0 | Keycode::Kp0 => 0,
             Keycode::_1 | Keycode::Kp1 => 1,
             Keycode::_2 | Keycode::Kp2 => 2,
             Keycode::_3 | Keycode::Kp3 => 3,
@@ -77,7 +109,11 @@ fn state_key_binding(key: Keycode, scancode: Option<Scancode>, keymod: Mod) -> O
             _ => return None,
         },
     };
-    Some((slot, state_save_modifier(keymod)))
+    let save = state_save_modifier(keymod);
+    if slot == 0 && (system != SystemKind::PlayStation2 || save) {
+        return None;
+    }
+    Some((slot, save))
 }
 
 fn state_command_modifier(keymod: Mod) -> bool {
@@ -121,6 +157,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_is_ps2_only_and_load_only() {
+        let command = if cfg!(target_os = "macos") {
+            Mod::LGUIMOD
+        } else {
+            Mod::LCTRLMOD
+        };
+        for (key, code) in [
+            (Keycode::_0, None),
+            (Keycode::Insert, Some(Scancode::Kp0)),
+            (Keycode::Kp0, None),
+        ] {
+            let bind = |system, mods| state_key_binding(system, key, code, mods);
+            assert_eq!(bind(SystemKind::PlayStation2, command), Some((0, false)));
+            assert_eq!(
+                bind(SystemKind::PlayStation2, command | Mod::LSHIFTMOD),
+                None
+            );
+            assert_eq!(bind(SystemKind::PlayStation2, Mod::NOMOD), None);
+            assert_eq!(bind(SystemKind::PlayStation, command), None);
+        }
+    }
+
+    #[test]
     fn keypad_numbers_only_select_slots_with_command() {
         #[cfg(target_os = "macos")]
         let command = Mod::LGUIMOD;
@@ -142,7 +201,8 @@ mod tests {
         {
             let slot = i as u8 + 1;
             // A transformed SDL keycode must not override the physical key.
-            let binding = |mods| state_key_binding(Keycode::Down, Some(code), mods);
+            let binding =
+                |mods| state_key_binding(SystemKind::PlayStation2, Keycode::Down, Some(code), mods);
             assert_eq!(binding(Mod::NOMOD), None);
             assert_eq!(binding(command), Some((slot, false)));
             assert_eq!(binding(command | Mod::RSHIFTMOD), Some((slot, true)));

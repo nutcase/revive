@@ -64,6 +64,21 @@ impl Slots {
     }
 
     pub fn save(&self, slot: u8, raw: &[u8], frame: Option<FrameView<'_>>) -> Result<()> {
+        self.save_at(&self.path(slot), raw, frame)
+    }
+
+    pub fn save_recovery(&self, raw: &[u8]) -> Result<PathBuf> {
+        let path = self.recovery_path();
+        self.save_at(&path, raw, None)?;
+        Ok(path)
+    }
+
+    fn recovery_path(&self) -> PathBuf {
+        self.dir
+            .join(format!("recovery.{}", self.system.state_extension()))
+    }
+
+    fn save_at(&self, path: &Path, raw: &[u8], frame: Option<FrameView<'_>>) -> Result<()> {
         let (w, h, pixels) = frame.map_or((0, 0, &[][..]), |f| (f.width, f.height, f.data));
         if self.pixel_len(w, h)? != pixels.len()
             || raw.is_empty()
@@ -81,7 +96,7 @@ impl Slots {
         bytes.extend_from_slice(pixels);
         let sum = self.checksum(&bytes[72..]);
         bytes[40..72].copy_from_slice(&sum);
-        atomic_write(&self.path(slot), &bytes)
+        atomic_write(path, &bytes)
     }
 
     fn checksum(&self, payload: &[u8]) -> [u8; 32] {
@@ -125,6 +140,26 @@ impl Slots {
             }
             Err(e) => return Err(e.to_string()),
         };
+        self.read_state(file, legacy, apply)
+    }
+
+    pub fn load_recovery(&mut self, apply: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+        let file = fs::File::open(self.recovery_path()).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "no saved state file found for recovery".to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
+        self.read_state(file, None, apply)
+    }
+
+    fn read_state(
+        &mut self,
+        file: fs::File,
+        legacy: Option<PathBuf>,
+        apply: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut data = Vec::new();
         file.take(LIMIT + 1)
             .read_to_end(&mut data)

@@ -140,8 +140,15 @@ impl Machine {
         stream.finish().map_err(|e| e.to_string())
     }
 
-    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        self.sync_graphics()?;
+    /// Best effort after an execution fault. A failed instruction can leave
+    /// incomplete device state. Never publish a snapshot our loader rejects.
+    pub fn save_recovery_state(&mut self) -> Result<Vec<u8>, String> {
+        let data = self.save_state()?;
+        self.decode_state(&data)?;
+        Ok(data)
+    }
+
+    fn decode_state(&self, data: &[u8]) -> Result<(Self, crate::card::WriteTargets), String> {
         let has_stacks = data.starts_with(STATE);
         let has_wait = has_stacks || data.starts_with(STATE_V12);
         let has_cwd = has_wait || data.starts_with(STATE_V11);
@@ -392,6 +399,12 @@ impl Machine {
         {
             return Err("Invalid PS2 machine state".into());
         }
+        Ok((next, write_targets))
+    }
+
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        self.sync_graphics()?;
+        let (mut next, write_targets) = self.decode_state(data)?;
         next.mem.rom = std::mem::take(&mut self.mem.rom);
         if let (Some(old), Some(new)) = (&mut self.iop, &mut next.iop) {
             new.drive.disc = old.drive.disc.take();

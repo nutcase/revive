@@ -83,6 +83,10 @@ pub(crate) fn print_session_banner(core: &CoreInstance, rom_path: &Path, cheat_p
         println!("Shoulders   : Q=L1 W=R1 E=L2 R=R2");
     }
     if let CoreInstance::PlayStation2(ps2) = core {
+        println!(
+            "Recovery    : {} loads the last PS2 error snapshot",
+            crate::state::RECOVERY_KEY
+        );
         println!("PS2 BIOS    : {}", ps2.bios_path().display());
         println!("PS2         : experimental, left stick, ADPCM/PCM audio, virtual card 1. Boot may take a minute.");
         println!("Buttons     : Z=Cross X=Circle A=Square S=Triangle Q/W=L1/R1 E/R=L2/R2");
