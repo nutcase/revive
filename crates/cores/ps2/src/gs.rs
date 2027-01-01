@@ -906,6 +906,17 @@ impl Raster {
         xy: (usize, usize),
         uv: (i32, i32),
     ) -> bool {
+        self.copy_row_alpha(st, pixels, xy, uv, 128)
+    }
+
+    fn copy_row_alpha(
+        &self,
+        st: &mut GsState,
+        pixels: &mut [[u8; 3]],
+        xy: (usize, usize),
+        uv: (i32, i32),
+        alpha: u8,
+    ) -> bool {
         let Some((base, stride, mask)) = self.target else {
             return false;
         };
@@ -928,6 +939,9 @@ impl Raster {
         let bytes = pixels.len() * 4;
         let format = (self.tex >> 20) & 63;
         let blend = self.prim & 0x40 != 0;
+        if alpha != 128 && (!blend || format != 1 || mask != 0) {
+            return false;
+        }
         if v & 15 != 0 {
             if blend || format > 1 {
                 return false;
@@ -988,6 +1002,31 @@ impl Raster {
         let source = source.as_chunks::<4>().0;
         let dest = dest.as_chunks_mut::<4>().0;
         let keep = (mask >> 24) as u8;
+        if alpha != 128 {
+            // PSMCT24 has an implicit texture alpha of 128. The vertex
+            // alpha is constant over the entire unfiltered row.
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let start = neon::fade_rgb24(source, dest, pixels, alpha);
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )))]
+            let start = 0;
+            for ((s, d), pixel) in source[start..]
+                .iter()
+                .zip(&mut dest[start..])
+                .zip(&mut pixels[start..])
+            {
+                blend_pixel(d, [s[0], s[1], s[2], alpha]);
+                pixel.copy_from_slice(&d[..3]);
+            }
+            return true;
+        }
         if blend && !implicit_alpha {
             for ((s, d), pixel) in source.iter().zip(dest).zip(pixels) {
                 let old = d[3];
@@ -2683,7 +2722,8 @@ impl Graphics {
             && (dx - x0) & 1 == 0;
         let unit_u = raster.prim & FGE == 0
             && rgb == [128; 3]
-            && alpha == 128
+            && (alpha == 128
+                || (!linear && raster.prim & 0x50 == 0x50 && (raster.tex >> 20 & 63) == 1))
             && i64::from(uv1.0) - i64::from(uv0.0) == i64::from(x1 - x0);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.samples.is_none()
@@ -2829,7 +2869,9 @@ impl Graphics {
             if unit_u {
                 let u = u_at(x0_px);
                 let xy = (x0_px as usize, y as usize);
-                let copied = if linear && u & 15 != 0 {
+                let copied = if alpha != 128 {
+                    raster.copy_row_alpha(st, pixels, xy, (u >> 4, v & !15), alpha)
+                } else if linear && u & 15 != 0 {
                     raster.bilinear_row(st, pixels, xy, (u, v))
                 } else {
                     raster.copy_row(st, pixels, xy, (u >> 4, if linear { v } else { v & !15 }))
@@ -3484,6 +3526,57 @@ mod tests {
                     assert_eq!(*pixel, expected);
                 }
                 assert_eq!(fast.vram, reference.vram);
+            }
+        }
+    }
+
+    #[test]
+    fn faded_rgb24_matches_scalar_with_padding_and_tail() {
+        check_faded_rgb24(0);
+    }
+
+    #[test]
+    fn faded_rgb24_matches_scalar_with_texture_alpha() {
+        // TCC=RGBA, including DECAL. Compare against the pixel shader
+        // so changes to its texture alpha rules also exercise the row path.
+        for tfx in 0..4 {
+            check_faded_rgb24((1 << 34) | (tfx << 35));
+        }
+    }
+
+    fn check_faded_rgb24(tex0_mode: u64) {
+        for alpha in [0, 1, 33, 127, 129, 255] {
+            for (src, dst) in [(0, 256), (256, 0)] {
+                let mut st = GsState {
+                    prim: 0x156,
+                    tex0: (src / 256) | (1 << 20) | (6 << 26) | tex0_mode,
+                    vram: (0..512).map(|i| (i * 71 + i / 256 * 53) as u8).collect(),
+                    ..Default::default()
+                };
+                st.depth.test[0] = 3 << 16;
+                st.depth.buffer[0] = 1 << 32;
+                let mut reference = st.clone();
+                let r = Raster::new(&st, Some((dst, 64, 0)));
+                let mut out = [[42; 3]; 35];
+                assert!(r.copy_row_alpha(&mut st, &mut out, (2, 0), (4, 0), alpha));
+                for (x, actual) in out.iter().enumerate() {
+                    let mut rgb = [42; 3];
+                    reference.draw::<false>(
+                        &r,
+                        (x + 2, 0, 0, 0),
+                        &mut rgb,
+                        [128, 128, 128, alpha],
+                        x as i32 + 4,
+                        0,
+                    );
+                    assert_eq!(
+                        *actual, rgb,
+                        "TEX0 mode {tex0_mode:#x}, alpha {alpha}, x {x}"
+                    );
+                }
+                assert_eq!(st.vram, reference.vram);
+                let overlap = Raster::new(&st, Some((src as usize, 64, 0)));
+                assert!(!overlap.copy_row_alpha(&mut st, &mut out, (2, 0), (4, 0), alpha));
             }
         }
     }

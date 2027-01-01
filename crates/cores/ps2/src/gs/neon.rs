@@ -252,6 +252,41 @@ fn blend_pixels<const MODE: u8>(
     }
 }
 
+pub(super) fn fade_rgb24(
+    src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+    pixels: &mut [[u8; 3]],
+    alpha: u8,
+) -> usize {
+    let mut done = 0;
+    for ((input, output), scan) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+        .zip(pixels.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: Each RGBA group holds 16 bytes. NEON is required by this module.
+        unsafe {
+            let rgb = vld1q_u8(input.as_ptr().cast());
+            let rgba = vbslq_u8(
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff000000)),
+                vdupq_n_u8(alpha),
+                rgb,
+            );
+            blend_pixels::<LINEAR_OVER>(
+                output.as_flattened_mut().try_into().unwrap(),
+                scan.as_flattened_mut().try_into().unwrap(),
+                rgba,
+                vdupq_n_u32(u32::MAX),
+                0,
+            );
+        }
+        done += 4;
+    }
+    done
+}
+
 // Four adjacent magnified samples often fit in a single four-texel
 // window. Build the two byte shuffles once and reuse them on each row.
 pub(super) struct ScaledQuad {
