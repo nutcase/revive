@@ -347,12 +347,12 @@ impl Graphics {
         if self.metal_batch.is_some() {
             return false;
         }
-        self.linear_upload()
+        // Sample workers replay strided uploads as individual IMAGE words.
+        self.linear_upload() || (self.samples.is_none() && self.state.upload >> 56 & 63 == 0x13)
     }
 
-    // Process contiguous IMAGE payloads in one copy, including a final
-    // partially used qword. Do not consume the following GIF tag. Strided
-    // indexed transfers and high-bit formats still use the per-word path.
+    // Copy an IMAGE payload in one pass, skipping VRAM padding between
+    // indexed rows. Consume the whole final qword but not the next GIF tag.
     fn consume_gif(&mut self, mut words: &[u128]) -> Result<(), String> {
         while let Some((&word, rest)) = words.split_first() {
             #[cfg(target_endian = "little")]
@@ -365,12 +365,16 @@ impl Graphics {
                 // the native byte layout is identical to GIF wire order.
                 let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
                 if n != 0 {
-                    if self.samples.is_some() {
-                        self.record_upload(bytes);
+                    if self.linear_upload() {
+                        if self.samples.is_some() {
+                            self.record_upload(bytes);
+                        }
+                        let at = self.state.cursor;
+                        self.state.vram[at..at + n].copy_from_slice(bytes);
+                        self.state.cursor += n;
+                    } else {
+                        self.state.upload_indexed(bytes)?;
                     }
-                    let at = self.state.cursor;
-                    self.state.vram[at..at + n].copy_from_slice(bytes);
-                    self.state.cursor += n;
                 }
                 self.remaining -= count as u16;
                 words = &words[count..];
@@ -856,6 +860,69 @@ mod tests {
                 assert_eq!(native.csr & 2, 2);
             }
         }
+    }
+
+    #[test]
+    fn strided_indexed_batches_preserve_gaps_and_resume_mid_row() {
+        let ad = (14u128 << 64) | (1 << 60);
+        for width in [3usize, 17, 65, 127] {
+            let mut gs = Graphics::new();
+            let height = 19;
+            let stride = 128;
+            let start = 256 + 2 * stride + 1;
+            let len = width * height;
+            let mut expected = vec![0x5a; start + height * stride];
+            gs.state.vram.resize(expected.len(), 0x5a);
+            gs.consume_gif(&[
+                ad | 4,
+                (0x50 << 64) | (0x13 << 56) | (2 << 48) | (1 << 32),
+                (0x51 << 64) | (2 << 48) | (1 << 32),
+                (0x52 << 64) | ((height as u128) << 32) | width as u128,
+                0x53 << 64,
+                (2 << 58) | 2,
+            ])
+            .unwrap();
+            #[cfg(target_endian = "little")]
+            assert!(gs.can_copy_upload());
+            let words = len.div_ceil(16);
+            let payload: Vec<_> = (0..words)
+                .map(|i| u128::from_le_bytes(std::array::from_fn(|j| (16 * i + j) as u8)))
+                .collect();
+            gs.consume_gif(&payload[..2]).unwrap();
+            assert_eq!(gs.state.cursor, start + 32);
+            // Continue under IMAGE2 and split the input again within its payload.
+            gs.consume_gif(&[(3 << 58) | (words - 1) as u128, payload[2]])
+                .unwrap();
+            let mut tail = payload[3..].to_vec();
+            tail.extend([u128::MAX, ad | 1, 0x61 << 64]);
+            gs.consume_gif(&tail).unwrap();
+            for i in 0..len {
+                expected[start + i / width * stride + i % width] = i as u8;
+            }
+            assert_eq!(&gs.state.vram[..], &expected);
+            assert_eq!(gs.state.cursor, start + len);
+            assert_eq!(gs.remaining, 0);
+            assert_eq!(gs.csr & 2, 2);
+        }
+    }
+
+    #[test]
+    fn strided_indexed_uploads_keep_image_words_for_sample_workers() {
+        let mut gs = Graphics::new();
+        gs.samples = Some(Box::default());
+        gs.register(0x50, (0x13 << 56) | (1 << 48)).unwrap();
+        gs.register(0x52, (2 << 32) | 11).unwrap();
+        gs.register(0x53, 0).unwrap();
+        let first = u128::from_le_bytes([1; 16]);
+        let second = u128::from_le_bytes([2; 16]);
+        gs.consume_gif(&[(2 << 58) | 2, first, second]).unwrap();
+        assert!(matches!(
+            gs.samples.as_ref().unwrap().ops.as_slice(),
+            [.., Op::Image(a), Op::Image(b)] if *a == first && *b == second
+        ));
+        assert_eq!(&gs.state.vram[11..64], &[0; 53]);
+        assert_eq!(&gs.state.vram[64..75], &[1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]);
+        assert_eq!(gs.state.cursor, 22);
     }
 
     #[test]

@@ -323,7 +323,11 @@ impl GsState {
     // PSMT8 IMAGE data is packed in both directions. The VRAM side
     // uses DBW for uploads and SBW for reads. cursor/end count payload
     // bytes, so a qword can straddle rows or end partway through one.
-    fn transfer_indexed<const UPLOAD: bool>(&mut self, bytes: &mut [u8]) -> Result<(), String> {
+    fn transfer_indexed<const UPLOAD: bool>(
+        &mut self,
+        len: usize,
+        mut copy: impl FnMut(&mut [u8], std::ops::Range<usize>),
+    ) -> Result<(), String> {
         let buffer = if UPLOAD {
             self.upload >> 32
         } else {
@@ -331,32 +335,36 @@ impl GsState {
         };
         let stride = ((buffer >> 16) & 63) as usize * 64;
         let width = (self.extent & 4095) as usize;
+        let padding = stride.saturating_sub(width);
+        let mut at = self.cursor;
+        let mut available = len;
+        if padding != 0 && width != 0 {
+            // Only the first row may start partway through a scanline.
+            let height = (self.extent >> 32 & 4095) as usize;
+            let sent = (width * height)
+                .checked_sub(self.end - self.cursor)
+                .ok_or("invalid GS indexed transfer")?;
+            at += (sent / width) * padding;
+            available = width - sent % width;
+        }
         let mut pos = 0;
-        while pos < bytes.len() {
-            let mut at = self.cursor;
-            let mut count = bytes.len() - pos;
-            if stride > width && width != 0 {
-                let height = (self.extent >> 32 & 4095) as usize;
-                let sent = (width * height)
-                    .checked_sub(self.end - self.cursor)
-                    .ok_or("invalid GS indexed transfer")?;
-                at += (sent / width) * (stride - width);
-                count = count.min(width - sent % width);
-            }
+        while pos < len {
+            let count = available.min(len - pos);
             let row = self
                 .vram
                 .get_mut(at..at + count)
                 .ok_or("GS indexed transfer outside VRAM")?;
-            let payload = &mut bytes[pos..pos + count];
-            if UPLOAD {
-                row.copy_from_slice(payload);
-            } else {
-                payload.copy_from_slice(row);
-            }
+            copy(row, pos..pos + count);
+            at += count + padding;
+            available = width;
             pos += count;
             self.cursor += count;
         }
         Ok(())
+    }
+
+    fn upload_indexed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.transfer_indexed::<true>(bytes.len(), |row, range| row.copy_from_slice(&bytes[range]))
     }
 
     fn drawable(&self) -> bool {
@@ -1682,7 +1690,7 @@ impl Graphics {
         }
         let mut word = [0; 16];
         if (st.upload >> 24) & 63 == 0x13 {
-            st.transfer_indexed::<false>(&mut word[..n])?;
+            st.transfer_indexed::<false>(n, |row, range| word[range].copy_from_slice(row))?;
             return Ok(word);
         }
         if matches!(st.upload >> 24 & 63, 1 | 0x31) {
@@ -1777,7 +1785,7 @@ impl Graphics {
                     16
                 });
                 if format == 0x13 {
-                    st.transfer_indexed::<true>(&mut word.to_le_bytes()[..n])?;
+                    st.upload_indexed(&word.to_le_bytes()[..n])?;
                     self.remaining -= 1;
                     return Ok(());
                 }
