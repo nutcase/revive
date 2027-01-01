@@ -1702,10 +1702,16 @@ impl Graphics {
         Ok(word)
     }
 
+    // Keep the common threaded path independent of the GIF decoder.
+    #[inline(always)]
     pub fn push(&mut self, word: u128) -> Result<(), String> {
         if self.feed.as_ref().is_some_and(|f| f.batching) {
             return self.queue_gif(word);
         }
+        self.decode_gif_word(word)
+    }
+
+    fn decode_gif_word(&mut self, word: u128) -> Result<(), String> {
         if self.remaining == 0 {
             let loops = word as u16 & 0x7fff;
             if loops == 0 {

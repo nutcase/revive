@@ -204,14 +204,34 @@ impl Graphics {
         Ok(())
     }
 
+    #[inline(always)]
     pub(super) fn queue_gif(&mut self, word: u128) -> Result<(), String> {
-        self.start_native()?;
+        if !self.feed.as_ref().unwrap().busy {
+            self.start_native()?;
+        }
         let feed = self.feed.as_mut().unwrap();
         feed.pending.push(word);
         if feed.pending.len() == BATCH_SIZE {
             feed.submit_gif()?;
         }
         Ok(())
+    }
+
+    // Append only when the entire DMA run fits without a submission.
+    // Leave startup, synchronous decoding and any fallible send to push()
+    // so the DMA registers still advance one accepted word at a time there.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn try_queue_gif_dma(&mut self, words: &[[u8; 16]]) -> bool {
+        let Some(feed) = &mut self.feed else {
+            return false;
+        };
+        if !feed.batching || !feed.busy || words.len() >= BATCH_SIZE - feed.pending.len() {
+            return false;
+        }
+        feed.pending
+            .extend(words.iter().copied().map(u128::from_le_bytes));
+        true
     }
 
     fn check_metal(&self) -> Result<(), String> {
@@ -1009,6 +1029,33 @@ mod tests {
         for at in [0, 3, display.width * 3, display.width * 3 + 3] {
             assert_eq!(&display.rgb[at..at + 3], &[16, 32, 64]);
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn native_dma_only_appends_complete_runs_to_an_active_batch() {
+        let mut gs = Graphics::new();
+        let tag = (14u128 << 64) | (1 << 60) | 1;
+        let finish = 0x61u128 << 64;
+        let pair = [tag.to_le_bytes(), finish.to_le_bytes()];
+        assert!(!gs.try_queue_gif_dma(&pair));
+        gs.feed = Some(Feed::start().unwrap());
+        gs.begin_slice();
+        assert!(!gs.try_queue_gif_dma(&pair));
+        gs.push(0).unwrap();
+        assert!(gs.try_queue_gif_dma(&pair));
+        assert_eq!(gs.feed.as_ref().unwrap().pending, [0, tag, finish]);
+
+        // Filling the batch can fail on submission. Leave both words
+        // to the caller, including when only the tag would fit.
+        gs.push_gif_words(&vec![0; BATCH_SIZE - 5]).unwrap();
+        for free in [2, 1] {
+            assert!(!gs.try_queue_gif_dma(&pair));
+            assert_eq!(gs.feed.as_ref().unwrap().pending.len(), BATCH_SIZE - free);
+            gs.push(0).unwrap();
+        }
+        gs.end_batch().unwrap();
+        assert_eq!(gs.read(0x1200_1000, 4).unwrap() & 2, 2);
     }
 
     #[test]

@@ -1116,6 +1116,12 @@ impl Machine {
             if setup.has_path1() {
                 setup.forward(&mut self.gs)?;
             }
+            // PATH3 must not overtake a pending VU1 program or its output.
+            if !setup.has_queued() && self.gs.try_queue_gif_dma(words) {
+                io.gif_addr += count * 16;
+                io.gif_count -= count;
+                return Ok(());
+            }
             for &word in words {
                 setup.push_gif(&mut self.gs, u128::from_le_bytes(word))?;
                 io.gif_addr += 16;

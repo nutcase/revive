@@ -99,6 +99,42 @@ fn same_state(fast: &mut Machine, reference: &mut Machine) -> Vec<u8> {
     state
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_gif_dma_respects_queued_programs_and_completion() {
+    use super::{Path, mpsc};
+
+    for queued in [false, true] {
+        let mut m = machine(true, &[]);
+        m.gs.begin_slice();
+        m.gs.push(0).unwrap();
+        let (send, output) = mpsc::sync_channel(1);
+        if queued {
+            let worker = m.io.setup[1].worker.as_mut().unwrap();
+            worker.queue.push_back(Path::Program {
+                output,
+                initial_words: Some(0),
+            });
+        }
+        let packet = [AD | 1, 0x61 << 64, 0];
+        write_quads(&mut m, 0x4000, &packet);
+        start_dma(&mut m, 0x1000_a000, 0x4000, packet.len());
+        m.advance_native_dma(2).unwrap();
+        assert_eq!(m.io.read(0x1000_a010).unwrap(), 0x4020);
+        assert_eq!(m.io.read(0x1000_a020).unwrap(), 1);
+        assert_eq!(m.io.read(0x1000_e010).unwrap() & 4, 0);
+        if queued {
+            assert_eq!(m.io.setup[1].worker.as_ref().unwrap().queue.len(), 3);
+            send.send(Ok(Vec::new())).unwrap();
+            m.io.setup[1].drain(&mut m.gs, true).unwrap();
+        }
+        assert!(m.tick_graphics_dma(0).unwrap());
+        assert_eq!(m.io.read(0x1000_e010).unwrap() & 4, 4);
+        m.gs.end_batch().unwrap();
+        assert_ne!(m.gs.read(0x1200_1000, 4).unwrap() & 2, 0);
+    }
+}
+
 #[test]
 fn full_gif_queue_resumes_before_later_programs_finish() {
     use super::{Path, QUEUED_OUTPUT, mpsc};
