@@ -1789,15 +1789,19 @@ impl Graphics {
     }
     // Local transfers use the same linear or PSMCT32-backed view as sampling.
     // Traverse in TRXPOS order because the two rectangles can overlap.
-    fn copy_indexed(&mut self, four: bool) {
+    fn copy_indexed(&mut self, format: u64) {
         let st = &mut self.state;
+        let four = format == 0x14;
+        let high_byte = format == 0x1b;
         let pos = self.trxpos;
         let width = (st.extent & 4095) as usize;
         let height = (st.extent >> 32 & 4095) as usize;
         let address = |buffer: u64, xy: u64| {
             let base = (buffer & 0x3fff) as u16;
             let layout = st.pitches.get(&base).copied().unwrap_or(0);
-            let pitch = if (1..4096).contains(&layout) {
+            // PSMT8H addresses the alpha byte of a 32-bit surface. An
+            // indexed upload's pitch or tiling does not apply to this view.
+            let pitch = if !high_byte && (1..4096).contains(&layout) {
                 layout as usize
             } else {
                 (buffer >> 16 & 63) as usize * 64
@@ -1806,7 +1810,9 @@ impl Graphics {
                 let x = ((xy as usize & 2047) + dx) & 2047;
                 let y = ((xy >> 16) as usize + dy) & 2047;
                 let linear = y * pitch + x;
-                let (byte, shift) = if layout & 0x8000 != 0 {
+                let (byte, shift) = if high_byte {
+                    (4 * linear + 3, 0)
+                } else if layout & 0x8000 != 0 {
                     indexed_word(x, y, pitch, four)
                 } else if four {
                     (linear / 2, (linear & 1) * 4)
@@ -1955,8 +1961,8 @@ impl Graphics {
             0x52 => self.state.extent = data,
             0x53 if data == 2 => {
                 let format = self.state.upload >> 24 & 63;
-                if matches!(format, 0x13 | 0x14) && format == self.state.upload >> 56 & 63 {
-                    self.copy_indexed(format == 0x14);
+                if matches!(format, 0x13 | 0x14 | 0x1b) && format == self.state.upload >> 56 & 63 {
+                    self.copy_indexed(format);
                     return Ok(());
                 }
                 let st = &mut self.state;
@@ -3519,6 +3525,44 @@ mod tests {
                 assert!(!overlap.copy_row(&mut fast, &mut pixels, (2, 0), (4, 0)));
             }
         }
+    }
+
+    #[test]
+    fn local_psmt8h_copy_moves_only_alpha_in_trxpos_order() {
+        let mut gs = Graphics::new();
+        gs.register(0x50, 0x1b0400001b040000).unwrap();
+        gs.register(0x52, 0x10000000040).unwrap();
+        // Move 64 x 256 pixels one column right, starting at the right edge.
+        gs.register(0x51, (1 << 60) | (1 << 32)).unwrap();
+        gs.state.pitches.insert(0, 0x8000);
+        gs.state.vram = (0..256 * 256 * 4)
+            .map(|i| (i * 17 + i / 1024) as u8)
+            .collect();
+        let mut expected = gs.state.vram.to_vec();
+        for row in expected.chunks_exact_mut(256 * 4) {
+            for x in (1..=64).rev() {
+                row[4 * x + 3] = row[4 * (x - 1) + 3];
+            }
+        }
+        gs.register(0x53, 2).unwrap();
+        assert_eq!(&gs.state.vram[..], expected);
+    }
+
+    #[test]
+    fn local_psmt8h_copy_uses_independent_buffer_strides_and_offsets() {
+        let mut gs = Graphics::new();
+        gs.register(0x50, 0x1b0200101b010001).unwrap();
+        gs.register(0x52, (2 << 32) | 1).unwrap();
+        gs.register(0x51, (3 << 48) | (7 << 32) | (1 << 16) | 5)
+            .unwrap();
+        gs.state.pitches.insert(1, 512);
+        gs.state.vram.resize(1024, 0);
+        gs.state.vram[256 + 4 * (64 + 5) + 3] = 55;
+        gs.state.vram[256 + 4 * (128 + 5) + 3] = 99;
+        gs.register(0x53, 2).unwrap();
+        let at = 16 * 256 + 4 * (3 * 128 + 7);
+        assert_eq!(&gs.state.vram[at..at + 4], &[0, 0, 0, 55]);
+        assert_eq!(gs.state.vram[at + 4 * 128 + 3], 99);
     }
 
     #[test]
