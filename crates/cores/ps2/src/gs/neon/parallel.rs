@@ -3,30 +3,21 @@
 //! Color and depth have the same pitch and never wrap within a job.
 use super::{Shader, overlay};
 use crate::gs::{
-    Deferred, Depth, FGE, GENERAL, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE,
-    INDEXED_OVER, INDEXED_REPEAT, INDEXED_SUBTRACT, LINEAR_OVER, RGBA_OVER, Raster, Triangle,
-    bands, covered_span, edge,
+    Deferred, Depth, GENERAL, Graphics, INDEXED_ADD, INDEXED_CLAMP, INDEXED_OPAQUE, INDEXED_OVER,
+    INDEXED_REPEAT, INDEXED_SUBTRACT, LINEAR_OVER, RGBA_OVER, Raster, Triangle, bands,
+    covered_span, edge,
 };
 
 pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, tri: Triangle, r: &Raster) -> bool {
-    // Fogged indexed draws can use the vector shader, but must keep the
-    // general scalar callback if the batch is too small or aliases VRAM.
-    let mode = if MODE == GENERAL {
-        if r.prim & FGE != 0 && r.indexed_opaque() {
-            INDEXED_OPAQUE
-        } else if r.test == 0x31001
+    if MODE == GENERAL
+        && !(r.test == 0x31001
             && r.prim & 0x130 == 0x10
             && matches!(r.tex >> 20 & 63, 0x13 | 0x14)
             && r.layout & 0x8000 != 0
-            && (r.prim & 0x40 == 0 || r.uses_source_over())
-        {
-            GENERAL
-        } else {
-            return false;
-        }
-    } else {
-        MODE
-    };
+            && (r.prim & 0x40 == 0 || r.uses_source_over()))
+    {
+        return false;
+    }
     let Some((_, stride, 0)) = r.target else {
         return false;
     };
@@ -47,12 +38,12 @@ pub(in crate::gs) fn queue<const MODE: u8>(gs: &mut Graphics, tri: Triangle, r: 
         || gs
             .worker_draws
             .first()
-            .is_some_and(|d| d.mode != mode || d.raster != *r || d.zbuf != zbuf)
+            .is_some_and(|d| d.mode != MODE || d.raster != *r || d.zbuf != zbuf)
     {
         drain(gs);
     }
     gs.worker_draws.push(Deferred {
-        mode,
+        mode: MODE,
         draw: Graphics::rasterize_clipped::<MODE>,
         tri,
         raster: *r,
@@ -272,7 +263,7 @@ impl Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gs::Vertex;
+    use crate::gs::{FGE, Vertex};
 
     fn scene() -> (Graphics, Raster, Triangle) {
         let mut gs = Graphics::new();
@@ -448,7 +439,7 @@ mod tests {
             tri.b.stq[2] = 0.72f32.to_bits();
             let mut reference = gs.clone();
             reference.rasterize_cpu::<GENERAL>(tri, &r);
-            assert!(queue::<GENERAL>(&mut gs, tri, &r));
+            assert!(queue::<INDEXED_OPAQUE>(&mut gs, tri, &r));
             let draws = std::mem::take(&mut gs.worker_draws);
             assert!(draw(&mut gs, &draws));
             assert!(gs.dirty && reference.dirty);
@@ -473,7 +464,7 @@ mod tests {
         tri.a.fog = 0;
         let mut reference = gs.clone();
         reference.rasterize_cpu::<GENERAL>(tri, &r);
-        assert!(queue::<GENERAL>(&mut gs, tri, &r));
+        assert!(queue::<INDEXED_OPAQUE>(&mut gs, tri, &r));
         let draws = std::mem::take(&mut gs.worker_draws);
         assert!(!draw(&mut gs, &draws));
         gs.draw_cpu_list(&draws);

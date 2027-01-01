@@ -431,7 +431,7 @@ impl GsState {
         write: Option<(usize, u32)>,
         pixel: &mut [u8],
         color: [u8; 4],
-        (u, v): (i32, i32),
+        (u, v, fog): (i32, i32, u8),
     ) {
         let vram = &mut self.vram;
         let mut dst = vram.as_chunks::<4>().0[at];
@@ -448,6 +448,11 @@ impl GsState {
                 });
                 src[3] = alpha as u8;
                 if MODE == INDEXED_OPAQUE {
+                    if raster.prim & FGE != 0 {
+                        for (c, channel) in src[..3].iter_mut().enumerate() {
+                            *channel = raster.fog_channel(c, i32::from(*channel), fog) as u8;
+                        }
+                    }
                     dst = src;
                 } else if matches!(MODE, INDEXED_ADD | INDEXED_SUBTRACT) {
                     for k in 0..3 {
@@ -565,6 +570,21 @@ struct Raster {
     linear: bool,
 }
 impl Raster {
+    // Apply fog after modulation, before blending. Truncate each product
+    // separately and keep both endpoints exact, as in neon::apply_fog.
+    #[inline]
+    fn fog_channel(&self, c: usize, src: i32, fog: u8) -> i32 {
+        let distant = i32::from(self.fog_color[c]);
+        match fog {
+            0 => distant,
+            255 => src,
+            _ => {
+                let f = i32::from(fog);
+                ((src * f) >> 8) + ((distant * (255 - f)) >> 8)
+            }
+        }
+    }
+
     fn indexed_opaque(&self) -> bool {
         matches!(self.target, Some((_, _, 0)))
             && self.prim & 0x150 == 0x10
@@ -848,15 +868,8 @@ impl Raster {
         }
         for c in 0..3 {
             let mut src = (tex[c] as i32 * color[c] as i32 / 128).min(255);
-            if self.prim & FGE != 0 && fog != 255 {
-                // Preserve the endpoints and apply fog to RGB before alpha blending.
-                let f = i32::from(fog);
-                let distant = i32::from(self.fog_color[c]);
-                src = if f == 0 {
-                    distant
-                } else {
-                    ((src * f) >> 8) + ((distant * (255 - f)) >> 8)
-                };
+            if self.prim & FGE != 0 {
+                src = self.fog_channel(c, src, fog);
             }
             let old = dst[c] as i32;
             dst[c] = if self.prim & 0x40 == 0 {
@@ -2250,11 +2263,11 @@ impl Graphics {
             last,
             flat,
         };
-        if raster.prim & FGE != 0 {
-            return self.rasterize::<GENERAL>(tri, &raster);
-        }
         if raster.indexed_opaque() {
             return self.rasterize::<INDEXED_OPAQUE>(tri, &raster);
+        }
+        if raster.prim & FGE != 0 {
+            return self.rasterize::<GENERAL>(tri, &raster);
         }
         // Blends that always discard zero alpha can also use GREATER 0.
         // Linear indexed source-over handles other thresholds explicitly.
@@ -2565,12 +2578,12 @@ impl Graphics {
                 };
                 let pos = 3 * (y as usize * self.width + x as usize);
                 let pixel = &mut self.pixels[pos..pos + 3];
+                let fog = if matches!(MODE, GENERAL | INDEXED_OPAQUE) && raster.prim & FGE != 0 {
+                    interp(a.fog.into(), b.fog.into(), c.fog.into()) as u8
+                } else {
+                    255
+                };
                 if MODE == GENERAL {
-                    let fog = if raster.prim & FGE != 0 {
-                        interp(a.fog.into(), b.fog.into(), c.fog.into()) as u8
-                    } else {
-                        0
-                    };
                     let xyz = (x as usize, y as usize, z, fog);
                     if raster.linear {
                         self.state.draw::<true>(raster, xyz, pixel, color, u, v);
@@ -2578,8 +2591,14 @@ impl Graphics {
                         self.state.draw::<false>(raster, xyz, pixel, color, u, v);
                     }
                 } else {
-                    self.state
-                        .textured_fragment::<MODE>(raster, at, write, pixel, color, (u, v));
+                    self.state.textured_fragment::<MODE>(
+                        raster,
+                        at,
+                        write,
+                        pixel,
+                        color,
+                        (u, v, fog),
+                    );
                 }
                 self.dirty = true;
             }
@@ -3149,11 +3168,20 @@ mod tests {
     #[test]
     fn textured_triangles_match_general_shader_and_depth() {
         for filter in [0, 0x60] {
-            check_textured_triangles(filter);
+            check_textured_triangles(filter, None);
         }
     }
 
-    fn check_textured_triangles(filter: u64) {
+    #[test]
+    fn fogged_indexed_triangles_match_general_shader_and_depth() {
+        for filter in [0, 0x60] {
+            for fog in [[0, 137, 255], [0; 3], [255; 3]] {
+                check_textured_triangles(filter, Some(fog));
+            }
+        }
+    }
+
+    fn check_textured_triangles(filter: u64, fog: Option<[u8; 3]>) {
         for (mode, format) in [
             (INDEXED_ADD, 0x13u64),
             (INDEXED_SUBTRACT, 0x13),
@@ -3168,6 +3196,9 @@ mod tests {
             (INDEXED_CLAMP, 0x13),
             (INDEXED_REPEAT, 0x13),
         ] {
+            if fog.is_some() && mode != INDEXED_OPAQUE {
+                continue;
+            }
             let tiled = matches!(mode, INDEXED_OVER | INDEXED_CLAMP | INDEXED_REPEAT);
             let indexed = mode != RGBA_OVER;
             let make = || {
@@ -3177,6 +3208,10 @@ mod tests {
                 let st = &mut gs.state;
                 st.filter[0] = filter;
                 st.prim = if mode == INDEXED_OPAQUE { 0x1b } else { 0x5b };
+                if fog.is_some() {
+                    st.prim |= FGE;
+                    st.fog_color = [33, 217, 79];
+                }
                 st.tex0 = (3 << 26) | (3 << 30) | (1 << 34);
                 if indexed {
                     st.tex0 |= (format << 20) | (1 << 37);
@@ -3231,6 +3266,10 @@ mod tests {
             let a = vertex(-9, 7, 1, -0.25, 0.0, [12, 100, 80, 0]);
             let b = vertex(986, 194, 90, 1.25, 0.6, [255, 71, 220, 255]);
             let c = vertex(7, 480, 66, 0.5, 1.5, [19, 255, 100, 123]);
+            let [a, b, c] = std::array::from_fn(|i| Vertex {
+                fog: fog.unwrap_or_default()[i],
+                ..[a, b, c][i]
+            });
             let mut fast = make();
             let mut reference = make();
             let target = reference.target();

@@ -710,6 +710,14 @@ impl Graphics {
             let q = unsafe { std::mem::transmute::<float32x4_t, [f32; 4]>(q) };
             let (u, v) = (uv(0), uv(1));
             let rgba = colors(tri, w, inverse);
+            let fog = if MODE == INDEXED_OPAQUE && raster.prim & FGE != 0 {
+                let factors =
+                    interpolate_byte(w, [tri.a.fog, tri.b.fog, tri.c.fog], tri.area, inverse);
+                // SAFETY: The vector and array have the same four u32 lanes.
+                unsafe { std::mem::transmute::<uint32x4_t, [u32; 4]>(factors) }
+            } else {
+                [255; 4]
+            };
             for lane in 0..4 {
                 if q[lane] == 0.0 {
                     continue;
@@ -727,7 +735,7 @@ impl Graphics {
                     write,
                     &mut self.pixels[pos..pos + 3],
                     rgba[lane],
-                    (u[lane], v[lane]),
+                    (u[lane], v[lane], fog[lane] as u8),
                 );
             }
             for i in 0..3 {
