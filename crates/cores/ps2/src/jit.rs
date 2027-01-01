@@ -416,7 +416,7 @@ impl Machine {
         Ok(result)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn invoke_native(&mut self, pc: u32, budget: u32, target: Target) -> Option<(u32, u32)> {
         let verify = self.jit.0.as_ref()?.verify;
         let before = if verify {
@@ -1063,6 +1063,66 @@ mod tests {
             }
             assert!(fast.save_state().unwrap() == reference.save_state().unwrap());
         }
+    }
+
+    #[test]
+    fn linked_kernel_blocks_return_at_a_noncontiguous_idle_loop() {
+        let mut m = machine();
+        for (at, ops) in [
+            (0, [0x0800_0040u32, 0x2463_0001]),  // J 0x80000100
+            (0x100, [0x0800_0080, 0x2463_0002]), // J 0x80000200
+            (0x200, [0x1000_ffff, 0]),           // B . ; NOP
+        ] {
+            m.mem
+                .write(at, ops.map(u32::to_le_bytes).as_flattened())
+                .unwrap();
+            m.jit.0.as_mut().unwrap().heat[slot(0x8000_0000 + at)] = HOT;
+        }
+        // Install the destinations first. The second jump must stay native
+        // but the self-branch must give control back to skip_idle.
+        assert_eq!(m.run_native(0x8000_0200, 0x200, 32), Some((2, 0x8000_0200)));
+        assert_eq!(m.run_native(0x8000_0100, 0x100, 2), Some((2, 0x8000_0200)));
+        m.pc = 0x8000_0000;
+        m.next_pc = m.pc + 4;
+        m.regs[3] = 0;
+        let calls = m.jit.0.as_ref().unwrap().calls;
+        assert_eq!(m.run_quiet(64).unwrap(), (6, false));
+        assert_eq!(m.jit.0.as_ref().unwrap().calls, calls + 1);
+        assert_eq!(
+            (m.pc, m.next_pc, m.delay),
+            (0x8000_0200, 0x8000_0204, false)
+        );
+        assert_eq!(m.regs[3], 3);
+    }
+
+    #[test]
+    fn linked_kernel_store_exit_preserves_the_prefix_and_restarts_the_branch() {
+        let mut m = machine();
+        // Jump to a JAL whose delay slot stores to an untranslated page.
+        // The exit must undo the link without rolling back either increment.
+        let first = [0x0800_0040u32, 0x2463_0001];
+        let second = [0x2463_0002u32, 0x0c00_0080, 0xac43_0000];
+        m.mem
+            .write(0, first.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        m.mem
+            .write(0x100, second.map(u32::to_le_bytes).as_flattened())
+            .unwrap();
+        let cache = m.jit.0.as_mut().unwrap();
+        cache.heat[slot(0x8000_0000)] = HOT;
+        cache.heat[slot(0x8000_0100)] = HOT;
+        m.regs[2] = 0x8000_2000;
+        m.regs[31] = 0x1234;
+        assert_eq!(m.run_native(0x8000_0100, 0x100, 2), None);
+        assert_eq!(m.run_native(0x8000_0000, 0, 5), Some((3, 0x8000_0104)));
+        assert_eq!((m.regs[3], m.regs[31]), (3, 0x1234));
+        assert_eq!(&m.mem.ram[0x2000..0x2004], &[0; 4]);
+        m.pc = 0x8000_0104;
+        m.next_pc = m.pc + 4;
+        m.run_quiet(2).unwrap();
+        assert_eq!((m.pc, m.regs[3]), (0x8000_0200, 3));
+        assert_eq!(m.regs[31] as u32, 0x8000_010c);
+        assert_eq!(&m.mem.ram[0x2000..0x2004], &3u32.to_le_bytes());
     }
 
     #[test]

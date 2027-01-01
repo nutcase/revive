@@ -293,6 +293,7 @@ impl Iop {
     }
 
     // A complete NOP / J back / NOP loop restores both PCs and delay flags.
+    #[inline(always)]
     fn idle_loop(&self, mem: &Memory) -> bool {
         let p = kernel_alias(self.pc) as usize;
         if self.delay
@@ -310,6 +311,7 @@ impl Iop {
 
     // Only called with SIF idle. No device can observe the IOP registers
     // before the first event, and the scheduler fences EE writes to IOP RAM.
+    #[inline(always)]
     pub fn idle_ticks(&mut self, mem: &Memory, limit: u32, clocks: &mut DeviceClocks) -> u32 {
         if limit >= 3 && self.idle_loop(mem) {
             self.sync_devices(clocks);
@@ -359,7 +361,7 @@ impl Iop {
 
     // A quiet window belongs to one EE batch with both SIF links idle.
     // Only device clocks are deferred. RAM, PCs and load delays stay live.
-    #[inline]
+    #[inline(always)]
     pub fn step_batched(
         &mut self,
         mem: &mut Memory,

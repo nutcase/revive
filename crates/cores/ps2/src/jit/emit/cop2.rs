@@ -21,9 +21,8 @@ impl Emitter {
         self.effective(op >> 21 & 31, op as i16);
         // LQC2/SQC2 fault on unaligned addresses, unlike LQ/SQ.
         self.code.push(0x72000d3f); // tst w9,#15
-        let aligned = self.jump_if(0x54000000);
-        self.bail();
-        self.patch(aligned);
+        let unaligned = self.bail();
+        self.exit_if(0x54000001, unaligned); // b.ne
         self.address(16, store, false);
         self.code.push(VU);
         if store {

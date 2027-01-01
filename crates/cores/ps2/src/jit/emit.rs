@@ -15,6 +15,10 @@ pub(super) struct Block {
 pub(super) struct Emitter {
     pub(super) code: Vec<u32>,
     links: Vec<(usize, u32)>,
+    // Keep side exits out of the fall-through path. Each fixup pairs a
+    // branch in code with its destination word in exits.
+    exits: Vec<u32>,
+    exit_fixups: Vec<(usize, usize)>,
     host: [u32; 32],
     used: u32,
     dirty: u32,
@@ -48,9 +52,16 @@ impl Emitter {
         }
     }
     fn patch(&mut self, index: usize) {
-        let delta = self.code.len() - index;
+        self.patch_to(index, self.code.len());
+    }
+    fn patch_to(&mut self, index: usize, target: usize) {
+        let delta = target - index;
         assert!(delta < 8192);
         self.code[index] |= (delta as u32) << 5;
+    }
+    fn exit_if(&mut self, op: u32, target: usize) {
+        self.exit_fixups.push((self.code.len(), target));
+        self.code.push(op);
     }
     fn jump_if(&mut self, op: u32) -> usize {
         let i = self.code.len();
@@ -62,7 +73,12 @@ impl Emitter {
         self.code.push(0x510001ef | n << 10); // sub w15,w15,#n
     }
     fn edge(&mut self, dest: u32) {
-        if !self.verify && self.pc < 0x80000000 && dest < 0x80000000 {
+        // Never link across the user/kernel boundary. A kernel branch to
+        // itself must return to the scheduler for idle-loop detection.
+        let kernel = self.pc >= 0x8000_0000;
+        let same_region = kernel == (dest >= 0x8000_0000);
+        let branch_pc = self.pc.wrapping_add(self.n * 4).wrapping_sub(8);
+        if !self.verify && same_region && !(kernel && dest == branch_pc) {
             self.links.push((self.code.len(), dest));
         }
         self.code.extend(RET);
@@ -71,8 +87,7 @@ impl Emitter {
         if !self.verify && self.pc < 0x80000000 {
             // Hash as in slot(). Check the full tag and the pointer (PC 0
             // is valid). An unaligned target cannot match an installed PC.
-            // Kernel idle-loop detection relies on returning at each
-            // kernel branch. Keep indirect user-to-kernel calls separate.
+            // Only user-to-user indirect links are allowed.
             self.code.push(0x37f8018e); // tbnz w14,#31,return
             self.code.extend([
                 0x53027dca, // lsr w10,w14,#2
@@ -92,13 +107,19 @@ impl Emitter {
     }
     // Guards precede all effects of this instruction. A delay slot guard
     // exits at the branch, which must be replayable including the link.
-    fn bail(&mut self) {
+    fn bail(&mut self) -> usize {
+        // Capture the current register allocation before emitting any
+        // more guest instructions. Reuse one exit buffer for the block.
+        std::mem::swap(&mut self.code, &mut self.exits);
+        let start = self.code.len();
         self.finish(self.n);
         if self.undo_link != 0 {
             self.code.push(0xfd000004 | self.undo_link << 11);
         }
         self.constant(14, self.pc.wrapping_add(4 * self.n));
         self.code.extend(RET);
+        std::mem::swap(&mut self.code, &mut self.exits);
+        start
     }
     fn reg(&mut self, guest: u32, write: bool) -> u32 {
         if guest == 0 {
@@ -146,20 +167,15 @@ impl Emitter {
         // Lookup by the full virtual page number. Only validated RAM and
         // scratchpad pages enter the table. A miss exits before dereference.
         self.code.extend([0xf9400211, 0x530c7d2a, 0xb86a5a2b]);
-        let hit = self.jump_if(0x36f8000b); // tbz w11,#31,hit
-        self.code.extend([0x12144d29, 0xb9003e09]);
-        let slow = self.code.len();
-        self.bail();
-        self.patch(hit);
-        let guard = |code: &mut Vec<u32>, op: u32| {
-            let delta = slow as i32 - code.len() as i32;
-            code.push(op | ((delta as u32 & 0x3fff) << 5));
-        };
+        // Only a page miss records the address. All guards resume at
+        // the same guest instruction, with the same register state.
+        self.exit_if(0x37f8000b, self.exits.len()); // tbnz w11,#31,miss
+        self.exits.extend([0x12144d29, 0xb9003e09]);
+        let slow = self.bail();
         if store {
-            guard(&mut self.code, 0x3700000b); // bit 0: clean page
+            self.exit_if(0x3700000b, slow); // bit 0: clean page
             self.code.extend([0x530c7d6a, 0xf9400611, 0x386a4a2a]);
-            let delta = slow as i32 - self.code.len() as i32;
-            self.code.push(0x3500000a | ((delta as u32 & 0x7ffff) << 5)); // cbnz w10,slow
+            self.exit_if(0x3500000a, slow); // cbnz w10,slow
         }
         if width == 16 || partial {
             // Preserve w9 for the byte index on partial transfers.
@@ -174,8 +190,7 @@ impl Emitter {
             if width > 1 {
                 self.code
                     .push(0x7200013f | (width.trailing_zeros() - 1) << 10);
-                let delta = slow as i32 - self.code.len() as i32;
-                self.code.push(0x54000001 | ((delta as u32 & 0x7ffff) << 5));
+                self.exit_if(0x54000001, slow); // b.ne
             }
             self.code.push(0x33002d2b);
         }
@@ -638,9 +653,8 @@ impl Emitter {
         };
         if checked {
             self.code.push(base | b << 16 | a << 5 | 9);
-            let skip = self.jump_if(0x54000007); // b.vc
-            self.bail();
-            self.patch(skip);
+            let overflow = self.bail();
+            self.exit_if(0x54000006, overflow); // b.vs
             let dst = self.reg(dest, true);
             self.code
                 .push((if word { 0x93407d20 } else { 0xaa0903e0 }) | dst);
@@ -769,9 +783,10 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
         verify,
         ..Default::default()
     };
-    // cmp w15,#len, b.hs body, otherwise return with the next PC intact.
-    e.code.extend([0x710001ff, 0x54000062]);
-    e.code.extend(RET);
+    // A linked block with too little budget returns with w14 intact.
+    e.code.push(0x710001ff); // cmp w15,#len
+    e.exit_if(0x54000003, 0); // b.lo
+    e.exits.extend(RET);
     let mut branched = false;
     let mut splits = [None; 4];
     while (e.n as usize) < words.len() {
@@ -788,9 +803,8 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
             let index = ((e.n - 1) / 2) as usize;
             splits[index] = Some((e.n, e.code.len()));
             e.code.push(0x710001ff); // cmp w15,#next_cut (patched below)
-            let resume = e.jump_if(0x54000002); // b.hs
-            e.bail();
-            e.patch(resume);
+            let short = e.bail();
+            e.exit_if(0x54000003, short); // b.lo
         }
         if branch {
             let slot = u32::from_le_bytes(*words.get(e.n as usize + 1)?);
@@ -823,6 +837,11 @@ pub(super) fn compile(pc: u32, bytes: &[u8], verify: bool) -> Option<Block> {
         len = len.min(prefix);
     }
     e.code[0] |= len << 10;
+    let base = e.code.len();
+    for (at, target) in std::mem::take(&mut e.exit_fixups) {
+        e.patch_to(at, base + target);
+    }
+    e.code.append(&mut e.exits);
     Some(Block {
         code: e.code,
         len,

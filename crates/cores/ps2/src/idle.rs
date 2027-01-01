@@ -107,16 +107,16 @@ impl Machine {
                 let first = elapsed;
                 stopped =
                     code.execute_block::<DMA>(self, cursor, &mut elapsed, until, &mut ticks)?;
-                // Outside DMA, kernel blocks stay sequential through the delay
-                // slot, so only they can use this PC to detect idle loops.
+                // A linked kernel chain can end at a self-branch far from
+                // its first PC. Check the actual destination in that case.
                 let last = pc.wrapping_add((elapsed - first) * 4);
                 exit = stopped
                     || ticks == 0
                     || (!DMA
                         && pc >= 0x8000_0000
                         && cursor.pc >= 0x8000_0000
-                        && cursor.pc == last.wrapping_sub(4)
-                        && !cursor.delay);
+                        && !cursor.delay
+                        && (cursor.pc == last.wrapping_sub(4) || self.at_idle_loop(cursor.pc)));
                 if exit || elapsed == until {
                     break;
                 }
@@ -137,18 +137,21 @@ impl Machine {
         Ok((elapsed, false))
     }
 
-    pub(super) fn skip_idle(&mut self, budget: u32) -> Result<(u32, bool), String> {
+    #[inline]
+    fn at_idle_loop(&self, pc: u32) -> bool {
         // Only inspect a direct kernel mapping of main RAM. A self-branch
         // followed by NOP has no state changes other than PC and delay.
-        let p = kernel_alias(self.pc) as usize;
-        if self.delay
-            || self.next_pc != self.pc.wrapping_add(4)
-            || self.pc & 3 != 0
-            || p == self.pc as usize
-            || self.mem.ram.get(p..p + 8) != Some(&0x1000_ffffu64.to_le_bytes())
-        {
+        let p = kernel_alias(pc) as usize;
+        pc & 3 == 0
+            && p != pc as usize
+            && self.mem.ram.get(p..p + 8) == Some(&0x1000_ffffu64.to_le_bytes())
+    }
+
+    pub(super) fn skip_idle(&mut self, budget: u32) -> Result<(u32, bool), String> {
+        if self.delay || self.next_pc != self.pc.wrapping_add(4) || !self.at_idle_loop(self.pc) {
             return Ok((0, false));
         }
+        let p = kernel_alias(self.pc) as usize;
         let limit = self.quiet_limit(budget);
         if limit == 0 {
             return Ok((0, false));
