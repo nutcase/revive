@@ -62,6 +62,17 @@ pub(in crate::gs) fn drain(gs: &mut Graphics) {
     gs.worker_draws = draws;
 }
 
+// Work counts clipped bounding-box pixels including overdraw. Only large
+// overlays with enough independent bands amortize the extra workers.
+fn overlay_lanes(work: usize, rows: usize) -> usize {
+    use crate::parallel::{LANES, WIDE_LANES};
+    if work >= 1 << 22 && rows >= 2 * WIDE_LANES * bands::HEIGHT {
+        WIDE_LANES
+    } else {
+        LANES
+    }
+}
+
 fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
     // Estimate the cost of a whole batch in one pass. Even small
     // filtered primitives can share one dispatch across several bands.
@@ -130,7 +141,8 @@ fn draw(gs: &mut Graphics, draws: &[Deferred]) -> bool {
     };
     let tex = &gs.texture;
     if fast {
-        gs.dirty |= bands::render(target, stride, width, |band| {
+        let lanes = overlay_lanes(work, bottom + 1 - top);
+        gs.dirty |= bands::render_with_lanes(target, stride, width, lanes, |band| {
             let mut dirty = false;
             for (i, (row, line)) in band
                 .color
@@ -359,10 +371,18 @@ mod tests {
     }
 
     #[test]
+    fn wide_overlays_require_both_work_and_height() {
+        assert_eq!(overlay_lanes((1 << 22) - 1, 384), 4);
+        assert_eq!(overlay_lanes(1 << 24, 127), 4);
+        assert_eq!(overlay_lanes(1 << 22, 128), 8);
+    }
+
+    #[test]
     fn parallel_overlays_match_ordered_draws_at_clamped_edges_and_in_gaps() {
         let (mut gs, r, mut tri) = scene();
         let mut reference = gs.clone();
-        for i in 0..36 {
+        // Exercise the wide pool, including a partial final band.
+        for i in 0..144 {
             let i = i % 24;
             tri.last = [237, 83, i * 9, if i % 3 == 0 { 0 } else { i * 10 }];
             gs.scissor = match i % 3 {
@@ -375,6 +395,14 @@ mod tests {
             assert!(queue::<LINEAR_OVER>(&mut gs, tri, &r));
         }
         let draws = std::mem::take(&mut gs.worker_draws);
+        let work = draws
+            .iter()
+            .map(|d| {
+                let [l, h, t, b] = d.scissor;
+                ((h - l + 1) * (b - t + 1)) as usize
+            })
+            .sum();
+        assert_eq!(overlay_lanes(work, 236), 8);
         assert!(draw(&mut gs, &draws));
         assert!(gs.dirty);
         assert_eq!(gs.pixels, reference.pixels);

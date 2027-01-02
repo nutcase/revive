@@ -16,7 +16,16 @@ pub(super) fn render(
     width: usize,
     draw: impl Fn(Band<'_>) -> bool + Sync,
 ) -> bool {
-    use crate::parallel::LANES as WORKERS;
+    render_with_lanes(target, stride, width, crate::parallel::LANES, draw)
+}
+
+pub(super) fn render_with_lanes(
+    target: Band<'_>,
+    stride: usize,
+    width: usize,
+    lanes: usize,
+    draw: impl Fn(Band<'_>) -> bool + Sync,
+) -> bool {
     let Band {
         y,
         color,
@@ -38,15 +47,16 @@ pub(super) fn render(
     // Claim rows on demand. Each worker owns all writes to its band and
     // replays the original draw order without holding the queue lock.
     let queue = std::sync::Mutex::new(bands);
-    let mut jobs = [false; WORKERS];
-    crate::parallel::run(&mut jobs[..count.min(WORKERS)], |changed| {
+    let mut jobs = [false; crate::parallel::WIDE_LANES];
+    let jobs = &mut jobs[..count.min(lanes)];
+    crate::parallel::run(jobs, |changed| {
         loop {
             let band = queue.lock().unwrap().next();
             let Some(band) = band else { break };
             *changed |= draw(band);
         }
     });
-    jobs.into_iter().any(|changed| changed)
+    jobs.iter().any(|&changed| changed)
 }
 
 #[cfg(test)]
