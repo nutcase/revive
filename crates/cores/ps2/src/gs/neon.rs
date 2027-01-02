@@ -354,6 +354,55 @@ impl ScaledQuad {
     }
 }
 
+// At integral U only the vertical bilinear weights contribute. Keep the
+// framebuffer alpha and publish the same RGB to the scanout buffer.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(super) fn vertical_copy(
+    out: &mut [[u8; 4]],
+    rgb: &mut [[u8; 3]],
+    top: &[[u8; 4]],
+    bottom: &[[u8; 4]],
+    fy: u8,
+) {
+    let n = out.len();
+    assert_eq!(n, rgb.len());
+    assert_eq!(n, top.len());
+    assert_eq!(n, bottom.len());
+    debug_assert!(fy < 16);
+    let end = n & !3;
+    // SAFETY: This module requires NEON. Each iteration has four complete
+    // RGBA pixels in all three rows. RGB24 receives only the first 12 bytes.
+    unsafe {
+        let weight = vdup_n_u8(fy);
+        let inverse = vdup_n_u8(16 - fy);
+        let alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000));
+        let indices =
+            vld1q_u8([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255].as_ptr());
+        let mix = |a, b| vshrn_n_u16::<4>(vmlal_u8(vmull_u8(a, inverse), b, weight));
+        for i in (0..end).step_by(4) {
+            let a = vld1q_u8(top[i..].as_ptr().cast());
+            let b = vld1q_u8(bottom[i..].as_ptr().cast());
+            let color = vcombine_u8(
+                mix(vget_low_u8(a), vget_low_u8(b)),
+                mix(vget_high_u8(a), vget_high_u8(b)),
+            );
+            let dst = out[i..].as_mut_ptr().cast();
+            vst1q_u8(dst, vbslq_u8(alpha, vld1q_u8(dst), color));
+            let packed = vqtbl1q_u8(color, indices);
+            rgb[i..i + 4]
+                .as_flattened_mut()
+                .copy_from_slice(&std::mem::transmute::<uint8x16_t, [u8; 16]>(packed)[..12]);
+        }
+    }
+    for i in end..n {
+        let column = Raster::column(top[i], bottom[i], u64::from(fy));
+        let color = Raster::mix_columns(column, 0, 0).to_le_bytes();
+        out[i][..3].copy_from_slice(&color[..3]);
+        rgb[i].copy_from_slice(&color[..3]);
+    }
+}
+
 // Linear PSMT8 with repeat on both axes. Keep the four neighbors of
 // each texel together so a quad needs four contiguous loads instead
 // of 16 dependent index and palette lookups. Only retain one texture.
@@ -456,15 +505,23 @@ impl Repeat8 {
     #[inline]
     #[target_feature(enable = "neon")]
     fn sample(&self, u: [i32; 4], v: [i32; 4]) -> [[u8; 4]; 4] {
-        let fetch = |i: usize| {
-            let x = (u[i] >> 4) as usize & ((1 << self.shift) - 1);
-            let y = ((v[i] >> 4) as usize) << self.shift;
-            let p = &self.taps[(x | y) & (self.taps.len() - 1)];
+        // Both dimensions are powers of two. Masking the low bits wraps
+        // negative coordinates too, even with a logical right shift.
+        // SAFETY: Each coordinate array fills one vector.
+        let (us, vs) = unsafe { (vld1q_u32(u.as_ptr().cast()), vld1q_u32(v.as_ptr().cast())) };
+        let x = vandq_u32(vshrq_n_u32::<4>(us), vdupq_n_u32((1 << self.shift) - 1));
+        let y = vshlq_u32(vshrq_n_u32::<4>(vs), vdupq_n_s32(self.shift as i32));
+        let indices = vandq_u32(vorrq_u32(x, y), vdupq_n_u32((self.taps.len() - 1) as u32));
+        let fetch = |index: u32| {
+            let p = &self.taps[index as usize];
             // SAFETY: Each entry holds exactly 16 bytes of RGBA data.
             unsafe { vreinterpretq_u32_u8(vld1q_u8(p.as_ptr().cast())) }
         };
         // Transpose from four taps per pixel to four pixels per tap.
-        let [a, b, c, d] = [0, 1, 2, 3].map(fetch);
+        let a = fetch(vgetq_lane_u32::<0>(indices));
+        let b = fetch(vgetq_lane_u32::<1>(indices));
+        let c = fetch(vgetq_lane_u32::<2>(indices));
+        let d = fetch(vgetq_lane_u32::<3>(indices));
         let ab = vtrnq_u32(a, b);
         let cd = vtrnq_u32(c, d);
         let lo = |a, b| {

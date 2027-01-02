@@ -86,6 +86,13 @@ impl Graphics {
             for s in draws {
                 let [x0, _, x1, _] = s.bounds.map(|x| x as usize);
                 let start = s.u_at(x0 as i32, 0);
+                // queue_blit guarantees 1:1 horizontal steps and clamp on both
+                // axes. Only take contiguous source rows that need no X clamp.
+                #[cfg(all(target_feature = "neon", target_endian = "little"))]
+                let direct = mask == 0xff00_0000
+                    && start >= 0
+                    && start & 15 == 0
+                    && (start >> 4) as usize + (x1 - x0) <= 1 << ((r.tex >> 26) & 15);
                 for (i, (out, line)) in band
                     .color
                     .chunks_mut(stride)
@@ -93,6 +100,24 @@ impl Graphics {
                     .enumerate()
                 {
                     let v = s.v_at((band.y + i) as i32, 0);
+                    #[cfg(all(target_feature = "neon", target_endian = "little"))]
+                    if direct {
+                        let src = tex.as_chunks::<4>().0;
+                        let row = |y| {
+                            let offset = r.coord(y, 1) * r.stride + (start >> 4) as usize;
+                            src.get(offset..offset + (x1 - x0))
+                        };
+                        if let (Some(top), Some(bottom)) = (row(v >> 4), row((v >> 4) + 1)) {
+                            super::neon::vertical_copy(
+                                &mut out[x0..x1],
+                                &mut line[x0..x1],
+                                top,
+                                bottom,
+                                (v & 15) as u8,
+                            );
+                            continue;
+                        }
+                    }
                     let column = |x| {
                         Raster::column(
                             r.sample(tex, x, v >> 4),
@@ -821,7 +846,12 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn overlapping_strips_run_in_order_before_local_copy() {
-        for (format, mask) in [(0, 0), (1, 0xff00_00ffu32)] {
+        for (format, mask) in [
+            (0, 0),
+            (1, 0xff00_00ffu32),
+            (0, 0xff00_0000),
+            (1, 0xff00_0000),
+        ] {
             let mut gs = Graphics::new();
             gs.width = 320;
             gs.pixels.resize(320 * 100 * 3, 77);
@@ -849,6 +879,12 @@ mod tests {
                 rendered: false,
             };
             let mut serial = gs.clone();
+            if mask == 0xff00_0000 {
+                // Integral U, 63 columns including a three-pixel tail. The
+                // second strip still uses fractional U and overlaps this one.
+                strip.bounds[0] = 1;
+                strip.uv = [(8, -80), (1032, 2144)];
+            }
             assert!(gs.queue_blit(strip));
             serial.draw_sprite(strip);
             strip.rect = [512, 0, 1536, 1600];
